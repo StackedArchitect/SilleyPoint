@@ -5,6 +5,9 @@ on:
     branches: [main, master]
   pull_request:
 
+permissions:
+  contents: read
+
 jobs:
   rust-analyzer:
     name: Rust Analyzer (cargo test & release build)
@@ -13,7 +16,19 @@ jobs:
       run:
         working-directory: extension/rust/verif-analyzer
     steps:
-      - uses: actions/checkout@v4
+      - name: Checkout SHA-256 repository
+        working-directory: ${{ github.workspace }}
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -e
+          find . -mindepth 1 -maxdepth 1 -exec rm -rf {} +
+          git init --object-format=sha256
+          trap 'git config --local --unset-all http."https://github.com/".extraheader || true' EXIT
+          git config --local http."https://github.com/".extraheader "AUTHORIZATION: basic $(printf 'x-access-token:%s' "$GH_TOKEN" | base64 -w0)"
+          git remote add origin "https://github.com/${{ github.repository }}.git"
+          git fetch --no-tags --depth=1 origin "${{ github.ref }}:refs/remotes/origin/checkedout"
+          git checkout --detach refs/remotes/origin/checkedout
       - uses: dtolnay/rust-toolchain@stable
       - uses: Swatinem/rust-cache@v2
         with:
@@ -28,7 +43,19 @@ jobs:
       run:
         working-directory: extension
     steps:
-      - uses: actions/checkout@v4
+      - name: Checkout SHA-256 repository
+        working-directory: ${{ github.workspace }}
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -e
+          find . -mindepth 1 -maxdepth 1 -exec rm -rf {} +
+          git init --object-format=sha256
+          trap 'git config --local --unset-all http."https://github.com/".extraheader || true' EXIT
+          git config --local http."https://github.com/".extraheader "AUTHORIZATION: basic $(printf 'x-access-token:%s' "$GH_TOKEN" | base64 -w0)"
+          git remote add origin "https://github.com/${{ github.repository }}.git"
+          git fetch --no-tags --depth=1 origin "${{ github.ref }}:refs/remotes/origin/checkedout"
+          git checkout --detach refs/remotes/origin/checkedout
       - uses: actions/setup-node@v4
         with:
           node-version: "22"
@@ -41,11 +68,24 @@ jobs:
 
   python-runner-doctor:
     name: Python Runner & Analyzer Smoke Check
-    needs: rust-analyzer
     runs-on: ubuntu-24.04
     steps:
-      - uses: actions/checkout@v4
+      - name: Checkout SHA-256 repository
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -e
+          find . -mindepth 1 -maxdepth 1 -exec rm -rf {} +
+          git init --object-format=sha256
+          trap 'git config --local --unset-all http."https://github.com/".extraheader || true' EXIT
+          git config --local http."https://github.com/".extraheader "AUTHORIZATION: basic $(printf 'x-access-token:%s' "$GH_TOKEN" | base64 -w0)"
+          git remote add origin "https://github.com/${{ github.repository }}.git"
+          git fetch --no-tags --depth=1 origin "${{ github.ref }}:refs/remotes/origin/checkedout"
+          git checkout --detach refs/remotes/origin/checkedout
       - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: extension/rust/verif-analyzer
       - name: Install Verilator & Python dependencies
         run: |
           sudo apt-get update
@@ -54,9 +94,8 @@ jobs:
           /tmp/verif_venv/bin/pip install --upgrade pip
           /tmp/verif_venv/bin/pip install cocotb pyuvm pytest find-libpython
       - name: Build verif-analyzer
-        run: |
-          cd extension/rust/verif-analyzer
-          cargo build --release
+        working-directory: extension/rust/verif-analyzer
+        run: cargo build --release
       - name: Verify Doctor check & Python runner
         run: |
           cat > /tmp/ci_doctor.json <<EOF
