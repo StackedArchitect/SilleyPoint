@@ -1,0 +1,238 @@
+{
+  "name": "silleypoint",
+  "displayName": "SilleyPoint — RTL-to-GDS Verification Studio",
+  "description": "Zero-CLI SystemVerilog/Verilog verification studio inside VS Code: Verilator + cocotb/pyuvm execution, native Rust AST/waveform analyzer, interactive ELK block schematic, grouped VaporView wave sync, and live cursor back-annotation.",
+  "version": "0.1.0",
+  "publisher": "StackedArchitect",
+  "license": "MIT",
+  "icon": "media/icon.png",
+  "repository": {
+    "type": "git",
+    "url": "https://github.com/StackedArchitect/SilleyPoint.git"
+  },
+  "homepage": "https://github.com/StackedArchitect/SilleyPoint#readme",
+  "bugs": {
+    "url": "https://github.com/StackedArchitect/SilleyPoint/issues"
+  },
+  "keywords": [
+    "systemverilog",
+    "verilog",
+    "verilator",
+    "cocotb",
+    "pyuvm",
+    "vaporview",
+    "waveform",
+    "schematic",
+    "rtl",
+    "asic",
+    "fpga",
+    "verification"
+  ],
+  "engines": {
+    "vscode": "^1.95.0"
+  },
+  "extensionDependencies": [
+    "Lramseyer.vaporview"
+  ],
+  "categories": [
+    "Other",
+    "Testing",
+    "Debuggers",
+    "Visualization"
+  ],
+  "activationEvents": [
+    "onView:silleypoint.panel",
+    "onCommand:silleypoint.openPanel",
+    "onCommand:silleypoint.runSimulation",
+    "onCommand:silleypoint.elaborateDesign"
+  ],
+  "main": "./dist/extension.js",
+  "extensionKind": [
+    "ui",
+    "workspace"
+  ],
+  "contributes": {
+    "viewsContainers": {
+      "activitybar": [
+        {
+          "id": "silleypoint",
+          "title": "SilleyPoint",
+          "icon": "media/icon.svg"
+        }
+      ]
+    },
+    "views": {
+      "silleypoint": [
+        {
+          "type": "webview",
+          "id": "silleypoint.panel",
+          "name": "Verification & Schematic"
+        }
+      ]
+    },
+    "commands": [
+      {
+        "command": "silleypoint.openPanel",
+        "title": "SilleyPoint: Focus Studio Panel",
+        "icon": "$(beaker)"
+      },
+      {
+        "command": "silleypoint.openAsTab",
+        "title": "SilleyPoint: Open Split Workbench Tab",
+        "icon": "$(open-preview)"
+      },
+      {
+        "command": "silleypoint.openSchematicTab",
+        "title": "SilleyPoint: Pop-Out Schematic Tab",
+        "icon": "$(circuit-board)"
+      },
+      {
+        "command": "silleypoint.elaborateDesign",
+        "title": "SilleyPoint: Elaborate & Lint Schematic",
+        "icon": "$(checklist)"
+      },
+      {
+        "command": "silleypoint.runSimulation",
+        "title": "SilleyPoint: Run Simulation",
+        "icon": "$(play)"
+      },
+      {
+        "command": "silleypoint.stopSimulation",
+        "title": "SilleyPoint: Stop Simulation",
+        "icon": "$(debug-stop)"
+      },
+      {
+        "command": "silleypoint.openWaveform",
+        "title": "SilleyPoint: Open & Sync VaporView",
+        "icon": "$(pulse)"
+      },
+      {
+        "command": "silleypoint.reapplyNets",
+        "title": "SilleyPoint: Re-apply Relevant Nets to VaporView",
+        "icon": "$(sync)"
+      },
+      {
+        "command": "silleypoint.runDoctor",
+        "title": "SilleyPoint: Run Toolchain Health Doctor",
+        "icon": "$(heart)"
+      },
+      {
+        "command": "silleypoint.installToolchain",
+        "title": "SilleyPoint: Install / Bootstrap RTL Toolchain",
+        "icon": "$(tools)"
+      }
+    ],
+    "menus": {
+      "view/title": [
+        {
+          "command": "silleypoint.runSimulation",
+          "when": "view == silleypoint.panel",
+          "group": "navigation@1"
+        },
+        {
+          "command": "silleypoint.elaborateDesign",
+          "when": "view == silleypoint.panel",
+          "group": "navigation@2"
+        },
+        {
+          "command": "silleypoint.openSchematicTab",
+          "when": "view == silleypoint.panel",
+          "group": "navigation@3"
+        },
+        {
+          "command": "silleypoint.openWaveform",
+          "when": "view == silleypoint.panel",
+          "group": "navigation@4"
+        },
+        {
+          "command": "silleypoint.openAsTab",
+          "when": "view == silleypoint.panel",
+          "group": "navigation@5"
+        }
+      ]
+    },
+    "configuration": {
+      "title": "SilleyPoint",
+      "properties": {
+        "silleypoint.wslDistro": {
+          "type": "string",
+          "default": "Ubuntu",
+          "description": "WSL2 distribution name (Windows hosts) containing Verilator, cocotb, and pyuvm."
+        },
+        "silleypoint.pythonVenvPath": {
+          "type": "string",
+          "default": "",
+          "description": "Optional path to Python virtual environment with cocotb and pyuvm. Leave empty to auto-detect (.venv, ~/verif_venv, ~/.venv, or python3 on PATH)."
+        },
+        "silleypoint.verilatorBin": {
+          "type": "string",
+          "default": "verilator",
+          "description": "Verilator executable name or path inside WSL2/Linux/macOS."
+        },
+        "silleypoint.defaultTraceFormat": {
+          "type": "string",
+          "enum": [
+            "fst",
+            "vcd"
+          ],
+          "default": "fst",
+          "description": "Default waveform dump format generated by Verilator."
+        },
+        "silleypoint.autoOpenVaporView": {
+          "type": "boolean",
+          "default": true,
+          "description": "Automatically open or reload the waveform file in VaporView after simulation."
+        },
+        "silleypoint.autoPopulateNets": {
+          "type": "boolean",
+          "default": true,
+          "description": "Automatically import structured clocks, top ports, FSMs, and relevant nets into VaporView."
+        },
+        "silleypoint.preserveCustomNets": {
+          "type": "boolean",
+          "default": true,
+          "description": "Preserve manually added VaporView signals in a Pinned/Manual group across re-runs."
+        },
+        "silleypoint.maxSignals": {
+          "type": "number",
+          "default": 40,
+          "minimum": 5,
+          "maximum": 300,
+          "description": "Maximum number of relevant nets auto-populated into VaporView."
+        },
+        "silleypoint.simulationTimeoutSec": {
+          "type": "number",
+          "default": 120,
+          "minimum": 0,
+          "maximum": 3600,
+          "description": "Simulation timeout in seconds (0 = unlimited)."
+        },
+        "silleypoint.traceStructs": {
+          "type": "boolean",
+          "default": true,
+          "description": "Pass --trace-structs to Verilator for rich SystemVerilog struct/enum waveforms."
+        },
+        "silleypoint.enableTiming": {
+          "type": "boolean",
+          "default": false,
+          "description": "Pass --timing to Verilator for SystemVerilog delay/timing constructs."
+        }
+      }
+    }
+  },
+  "scripts": {
+    "compile": "node esbuild.js",
+    "watch": "node esbuild.js --watch",
+    "typecheck": "tsc --noEmit"
+  },
+  "dependencies": {
+    "@vscode/codicons": "^0.0.44",
+    "elkjs": "^0.11.1"
+  },
+  "devDependencies": {
+    "@types/node": "^22.0.0",
+    "@types/vscode": "^1.95.0",
+    "esbuild": "^0.25.0",
+    "typescript": "^5.7.0"
+  }
+}

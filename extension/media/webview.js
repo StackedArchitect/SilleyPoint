@@ -1,0 +1,1427 @@
+(function () {
+  const vscode = acquireVsCodeApi();
+  const mode = document.body.dataset.mode || "full";
+
+  const PIPELINE_STAGES = [
+    "verilating",
+    "elaborating",
+    "compiling",
+    "simulating",
+    "analyzing",
+    "vaporview",
+  ];
+
+  const state = {
+    meta: null,
+    analysis: null,
+    renderedAnalysisVersion: -1,
+    activeScopeId: "",
+    schemMode: "detailed",
+    heatmap: false,
+    showLiveValues: true,
+    liveValues: {},
+    liveCursorText: "",
+    netFilterCat: "all",
+    netSearch: "",
+    schemSearchTimer: null,
+    currentSelection: null,
+    doctorDismissed: false,
+    doctorExplicit: false,
+  };
+
+  function $(id) {
+    return document.getElementById(id);
+  }
+
+  function escapeHtml(s) {
+    return String(s || "")
+      .replace(/&/g, "&amp;")
+      .replace(/</g, "&lt;")
+      .replace(/>/g, "&gt;")
+      .replace(/"/g, "&quot;");
+  }
+
+  function basename(p) {
+    if (!p) return "";
+    return String(p).split(/[\\/]/).pop() || p;
+  }
+
+  // ---------- Initialize Schematic Controller ----------
+  let schematicCtrl = null;
+  const viewportEl = $("schematicViewport");
+  if (viewportEl && window.VerifSchematic && window.VerifSchematic.SchematicController) {
+    schematicCtrl = new window.VerifSchematic.SchematicController(viewportEl, {
+      onSelect: (sel) => {
+        state.currentSelection = sel;
+        updateInspector(sel);
+      },
+      onOpenScope: (scopeId) => {
+        setScope(scopeId);
+      },
+      onAddNet: (instancePath, kind) => {
+        vscode.postMessage({ type: "addNetToVaporView", instancePath, kind });
+      },
+      onOpenLocation: (filePath, line) => {
+        vscode.postMessage({ type: "openLocation", filePath, line });
+      },
+    });
+  }
+
+  // ---------- Tab Management ----------
+  function setActiveTab(tabName) {
+    if (mode === "schematic-only") return;
+    if (mode === "workbench" && window.innerWidth >= 960 && tabName === "schematic") {
+      return;
+    }
+    document.querySelectorAll(".tab-btn").forEach((btn) => {
+      btn.classList.toggle("active", btn.dataset.tab === tabName);
+    });
+    document.querySelectorAll(".tab-panel").forEach((panel) => {
+      panel.classList.toggle("active", panel.dataset.panel === tabName);
+    });
+    if (tabName === "schematic" && schematicCtrl) {
+      requestAnimationFrame(() => schematicCtrl.fitView());
+    }
+  }
+
+  document.querySelectorAll(".tab-btn").forEach((btn) => {
+    btn.addEventListener("click", () => {
+      const tab = btn.dataset.tab;
+      if (tab) setActiveTab(tab);
+    });
+  });
+
+  // ---------- Toolbar Buttons & Tooltips ----------
+  const tooltipBar = $("tooltipBar");
+  const defaultTooltip = "Hover any toolbar button to see its action.";
+  document.querySelectorAll(".icon-btn[data-tooltip]").forEach((btn) => {
+    const tip = btn.getAttribute("data-tooltip") || defaultTooltip;
+    btn.addEventListener("mouseenter", () => {
+      if (tooltipBar) {
+        tooltipBar.textContent = tip;
+        tooltipBar.classList.add("is-active");
+      }
+    });
+    btn.addEventListener("focus", () => {
+      if (tooltipBar) {
+        tooltipBar.textContent = tip;
+        tooltipBar.classList.add("is-active");
+      }
+    });
+    const resetTip = () => {
+      if (tooltipBar) {
+        tooltipBar.textContent =
+          (state.meta && state.meta.running && state.meta.stageDetail) || defaultTooltip;
+        tooltipBar.classList.remove("is-active");
+      }
+    };
+    btn.addEventListener("mouseleave", resetTip);
+    btn.addEventListener("blur", resetTip);
+  });
+
+  $("btnRun")?.addEventListener("click", () => {
+    vscode.postMessage({ type: "runSimulation", cleanBuild: false });
+  });
+  $("btnElaborate")?.addEventListener("click", () => {
+    vscode.postMessage({ type: "elaborate" });
+  });
+  $("btnStop")?.addEventListener("click", () => {
+    vscode.postMessage({ type: "stopSimulation" });
+  });
+  $("btnCleanRun")?.addEventListener("click", () => {
+    vscode.postMessage({ type: "runSimulation", cleanBuild: true });
+  });
+  $("btnQuickGenTb")?.addEventListener("click", () => {
+    const topModule =
+      ($("topModuleSelect") && $("topModuleSelect").value) ||
+      (state.meta && state.meta.config && state.meta.config.topModule) ||
+      "";
+    const framework = ($("tbFrameworkSelect") && $("tbFrameworkSelect").value) || "pyuvm";
+    vscode.postMessage({ type: "generateTestbench", topModule, framework });
+  });
+  $("btnPopSchematic")?.addEventListener("click", () => {
+    vscode.postMessage({ type: "openSchematicTab" });
+  });
+  $("btnPopOutTab")?.addEventListener("click", () => {
+    vscode.postMessage({ type: "openSchematicTab" });
+  });
+  $("btnOpenWorkbench")?.addEventListener("click", () => {
+    vscode.postMessage({ type: "openWorkbenchTab" });
+  });
+  $("btnOpenWave")?.addEventListener("click", () => {
+    vscode.postMessage({ type: "openWaveform" });
+  });
+  $("btnReapplyChip")?.addEventListener("click", () => {
+    vscode.postMessage({ type: "reapplyNets" });
+  });
+  $("btnApplyNets")?.addEventListener("click", () => {
+    vscode.postMessage({ type: "reapplyNets" });
+  });
+  $("btnDoctor")?.addEventListener("click", () => {
+    state.doctorExplicit = true;
+    state.doctorDismissed = false;
+    vscode.postMessage({ type: "runDoctor" });
+  });
+  $("btnOpenSettings")?.addEventListener("click", () => {
+    vscode.postMessage({ type: "openSettings" });
+  });
+
+  // ---------- Setup Actions & Form Bindings ----------
+  $("presetSelect")?.addEventListener("change", (ev) => {
+    const presetId = ev.target.value;
+    if (presetId) {
+      vscode.postMessage({ type: "selectPreset", presetId });
+    }
+  });
+  $("btnSaveProfile")?.addEventListener("click", () => {
+    vscode.postMessage({ type: "saveProfile" });
+  });
+  $("btnUploadFiles")?.addEventListener("click", () => {
+    vscode.postMessage({ type: "uploadFiles" });
+  });
+  $("btnUploadFolder")?.addEventListener("click", () => {
+    vscode.postMessage({ type: "uploadFolder" });
+  });
+  $("btnImportF")?.addEventListener("click", () => {
+    vscode.postMessage({ type: "importFilelist" });
+  });
+  $("btnAddInc")?.addEventListener("click", () => {
+    vscode.postMessage({ type: "addIncludeDir" });
+  });
+  $("btnRescan")?.addEventListener("click", () => {
+    vscode.postMessage({ type: "rescan" });
+  });
+  $("btnBrowseTb")?.addEventListener("click", () => {
+    vscode.postMessage({ type: "browseTestbench" });
+  });
+  $("btnGenTb")?.addEventListener("click", () => {
+    const topModule =
+      ($("topModuleSelect") && $("topModuleSelect").value) ||
+      (state.meta && state.meta.config && state.meta.config.topModule) ||
+      "";
+    const framework = ($("tbFrameworkSelect") && $("tbFrameworkSelect").value) || "pyuvm";
+    vscode.postMessage({ type: "generateTestbench", topModule, framework });
+  });
+
+  const dropzone = $("dropzone");
+  if (dropzone) {
+    dropzone.addEventListener("click", () => {
+      vscode.postMessage({ type: "uploadFiles" });
+    });
+    dropzone.addEventListener("dragover", (ev) => {
+      ev.preventDefault();
+      dropzone.classList.add("drag-over");
+    });
+    dropzone.addEventListener("dragleave", () => {
+      dropzone.classList.remove("drag-over");
+    });
+    dropzone.addEventListener("drop", async (ev) => {
+      ev.preventDefault();
+      dropzone.classList.remove("drag-over");
+      const files = Array.from((ev.dataTransfer && ev.dataTransfer.files) || []);
+      const allowed = new Set([".v", ".sv", ".svh", ".vh", ".py", ".f"]);
+      const payload = [];
+      for (const f of files.slice(0, 64)) {
+        const dotIdx = f.name.lastIndexOf(".");
+        const ext = dotIdx >= 0 ? f.name.slice(dotIdx).toLowerCase() : "";
+        if (!allowed.has(ext)) continue;
+        const nativePath = typeof f.path === "string" ? f.path : undefined;
+        let content;
+        if (!nativePath && f.size <= 4_500_000) {
+          content = await f.text();
+        }
+        payload.push({ name: f.name, path: nativePath, content });
+      }
+      if (payload.length > 0) {
+        vscode.postMessage({ type: "dropFiles", files: payload });
+      }
+    });
+  }
+
+  function splitCsv(val) {
+    return String(val || "")
+      .split(",")
+      .map((s) => s.trim())
+      .filter(Boolean);
+  }
+
+  function splitSpace(val) {
+    return String(val || "")
+      .trim()
+      .split(/\s+/)
+      .filter(Boolean);
+  }
+
+  function pushConfigUpdate(patch) {
+    if (!state.meta) return;
+    state.meta.config = { ...state.meta.config, ...patch };
+    vscode.postMessage({ type: "updateConfig", config: patch });
+  }
+
+  $("topModuleSelect")?.addEventListener("change", (ev) => {
+    pushConfigUpdate({ topModule: ev.target.value });
+  });
+  $("testFileSelect")?.addEventListener("change", (ev) => {
+    pushConfigUpdate({ testFilePath: ev.target.value, testcase: "" });
+    renderDesignAndTbCard();
+  });
+  $("testcaseSelect")?.addEventListener("change", (ev) => {
+    pushConfigUpdate({ testcase: ev.target.value });
+  });
+  $("traceFormatSelect")?.addEventListener("change", (ev) => {
+    pushConfigUpdate({ traceFormat: ev.target.value });
+  });
+  $("chkAutoVapor")?.addEventListener("change", (ev) => {
+    pushConfigUpdate({ autoOpenVaporView: ev.target.checked });
+  });
+  $("chkAutoPopulate")?.addEventListener("change", (ev) => {
+    pushConfigUpdate({ autoPopulateNets: ev.target.checked });
+  });
+  $("chkPreserveNets")?.addEventListener("change", (ev) => {
+    pushConfigUpdate({ preserveCustomNets: ev.target.checked });
+  });
+  $("chkTraceStructs")?.addEventListener("change", (ev) => {
+    pushConfigUpdate({ traceStructs: ev.target.checked });
+  });
+  $("chkTiming")?.addEventListener("change", (ev) => {
+    pushConfigUpdate({ timing: ev.target.checked });
+  });
+  $("chkNoFatal")?.addEventListener("change", (ev) => {
+    pushConfigUpdate({ noFatal: ev.target.checked });
+  });
+  $("inputTimescale")?.addEventListener("change", (ev) => {
+    pushConfigUpdate({ timescale: ev.target.value.trim() || "1ns/1ps" });
+  });
+  $("inputMaxSignals")?.addEventListener("change", (ev) => {
+    const n = parseInt(ev.target.value, 10);
+    if (Number.isFinite(n)) pushConfigUpdate({ maxSignals: Math.max(5, Math.min(300, n)) });
+  });
+  $("inputTimeoutSec")?.addEventListener("change", (ev) => {
+    const n = parseInt(ev.target.value, 10);
+    if (Number.isFinite(n)) pushConfigUpdate({ timeoutSec: Math.max(0, Math.min(3600, n)) });
+  });
+  $("inputSeed")?.addEventListener("change", (ev) => {
+    pushConfigUpdate({ seed: ev.target.value.trim() });
+  });
+  $("inputIncludes")?.addEventListener("change", (ev) => {
+    pushConfigUpdate({ includeDirs: splitCsv(ev.target.value) });
+  });
+  $("inputLibDirs")?.addEventListener("change", (ev) => {
+    pushConfigUpdate({ libDirs: splitCsv(ev.target.value) });
+  });
+  $("inputDefines")?.addEventListener("change", (ev) => {
+    pushConfigUpdate({ defines: splitCsv(ev.target.value) });
+  });
+  $("inputParams")?.addEventListener("change", (ev) => {
+    pushConfigUpdate({ parameters: splitCsv(ev.target.value) });
+  });
+  $("inputExtraArgs")?.addEventListener("change", (ev) => {
+    pushConfigUpdate({ extraVerilatorArgs: splitSpace(ev.target.value) });
+  });
+
+  // ---------- Schematic Controls ----------
+  $("btnToggleTree")?.addEventListener("click", () => {
+    const split = $("schematicSplit");
+    if (!split) return;
+    const isOpen = split.classList.toggle("tree-open");
+    $("btnToggleTree")?.classList.toggle("active-toggle", isOpen);
+    requestAnimationFrame(() => schematicCtrl?.fitView());
+  });
+
+  $("btnSchemMode")?.addEventListener("click", () => {
+    state.schemMode = state.schemMode === "detailed" ? "structural" : "detailed";
+    const btn = $("btnSchemMode");
+    if (btn) {
+      btn.textContent = state.schemMode === "detailed" ? "Detailed RTL" : "Structural";
+      btn.classList.toggle("active-toggle", state.schemMode === "structural");
+    }
+    renderActiveSchematic(true);
+  });
+
+  $("btnHeatmap")?.addEventListener("click", () => {
+    state.heatmap = !state.heatmap;
+    $("btnHeatmap")?.classList.toggle("active-toggle", state.heatmap);
+    renderActiveSchematic(true);
+  });
+
+  $("btnLiveVals")?.addEventListener("click", () => {
+    state.showLiveValues = !state.showLiveValues;
+    $("btnLiveVals")?.classList.toggle("active-toggle", state.showLiveValues);
+    if (schematicCtrl) {
+      schematicCtrl.setLiveValues(state.liveValues, state.showLiveValues);
+    }
+  });
+
+  $("btnZoomIn")?.addEventListener("click", () => schematicCtrl?.zoomIn());
+  $("btnZoomOut")?.addEventListener("click", () => schematicCtrl?.zoomOut());
+  $("btnZoomFit")?.addEventListener("click", () => schematicCtrl?.fitView());
+
+  $("btnExportSchem")?.addEventListener("click", async (ev) => {
+    ev.stopPropagation();
+    if (!schematicCtrl) return;
+    const existing = document.getElementById("schemExportPopover");
+    if (existing) {
+      existing.remove();
+      return;
+    }
+    const btn = $("btnExportSchem");
+    if (!btn) return;
+    const pop = document.createElement("div");
+    pop.id = "schemExportPopover";
+    pop.className = "export-popover";
+    pop.innerHTML = `
+      <button class="btn-secondary" data-fmt="svg">Export SVG (Vector)</button>
+      <button class="btn-secondary" data-fmt="png">Export PNG (@2x)</button>
+    `;
+    const rect = btn.getBoundingClientRect();
+    pop.style.top = `${Math.round(rect.bottom + 4)}px`;
+    pop.style.right = `${Math.max(8, Math.round(window.innerWidth - rect.right))}px`;
+
+    const doExport = async (fmt) => {
+      pop.remove();
+      const scopeName = (schematicCtrl.getActiveScopeId() || "schematic").replace(/[^\w.-]+/g, "_");
+      if (fmt === "svg") {
+        const svg = schematicCtrl.exportSvgMarkup();
+        if (svg) {
+          vscode.postMessage({ type: "saveSchematicExport", format: "svg", defaultName: scopeName, data: svg });
+        }
+      } else {
+        const png = await schematicCtrl.exportPngDataUrl(2);
+        if (png) {
+          vscode.postMessage({ type: "saveSchematicExport", format: "png", defaultName: scopeName, data: png });
+        }
+      }
+    };
+    pop.querySelectorAll("button").forEach((b) => {
+      b.addEventListener("click", (e) => {
+        e.stopPropagation();
+        void doExport(b.getAttribute("data-fmt"));
+      });
+    });
+    const closeOnce = () => {
+      document.getElementById("schemExportPopover")?.remove();
+      window.removeEventListener("click", closeOnce);
+    };
+    setTimeout(() => window.addEventListener("click", closeOnce), 0);
+    document.body.appendChild(pop);
+  });
+
+  $("schemScopeSelect")?.addEventListener("change", (ev) => {
+    setScope(ev.target.value);
+  });
+
+  $("chkHideClkRst")?.addEventListener("change", () => {
+    renderActiveSchematic(true);
+  });
+
+  $("schemSearch")?.addEventListener("input", () => {
+    if (state.schemSearchTimer) clearTimeout(state.schemSearchTimer);
+    state.schemSearchTimer = setTimeout(() => renderActiveSchematic(false), 120);
+  });
+
+  $("btnSchemAction")?.addEventListener("click", () => {
+    const sel = state.currentSelection;
+    if (!sel) return;
+    if (sel.kind === "node" && sel.targetScopeId) {
+      setScope(sel.targetScopeId);
+    } else if (sel.instancePath) {
+      vscode.postMessage({
+        type: "addNetToVaporView",
+        instancePath: sel.instancePath,
+        kind: sel.signalKind || "wire",
+      });
+    } else if (sel.filePath) {
+      vscode.postMessage({ type: "openLocation", filePath: sel.filePath, line: sel.line || 1 });
+    }
+  });
+
+  // ---------- Nets Filter & Clear Log ----------
+  $("netSearchInput")?.addEventListener("input", (ev) => {
+    state.netSearch = ev.target.value.trim().toLowerCase();
+    renderNetsList();
+  });
+
+  document.querySelectorAll(".cat-pill[data-cat]").forEach((pill) => {
+    pill.addEventListener("click", () => {
+      document.querySelectorAll(".cat-pill").forEach((p) => p.classList.remove("active"));
+      pill.classList.add("active");
+      state.netFilterCat = pill.getAttribute("data-cat") || "all";
+      renderNetsList();
+    });
+  });
+
+  $("btnClearLog")?.addEventListener("click", () => {
+    const box = $("logBox");
+    if (box) box.innerHTML = "";
+  });
+
+  // ---------- Rendering Functions ----------
+  function renderStatusAndChrome() {
+    const meta = state.meta;
+    if (!meta) return;
+
+    const running = Boolean(meta.running);
+    if ($("btnRun")) $("btnRun").disabled = running;
+    if ($("btnElaborate")) $("btnElaborate").disabled = running;
+    if ($("btnCleanRun")) $("btnCleanRun").disabled = running;
+    if ($("btnStop")) $("btnStop").disabled = !running;
+
+    const hasSchematics = Boolean(
+      state.analysis &&
+        state.analysis.schematics &&
+        Object.keys(state.analysis.schematics).length > 0
+    );
+    const hasWave = Boolean(
+      (meta.lastResult && meta.lastResult.waveformPath) ||
+        (meta.history && meta.history.some((h) => Boolean(h.waveformPath)))
+    );
+
+    if ($("btnPopSchematic")) $("btnPopSchematic").disabled = !hasSchematics;
+    if ($("btnOpenWave")) $("btnOpenWave").disabled = !hasWave;
+    if ($("btnReapplyChip")) {
+      $("btnReapplyChip").style.display =
+        hasWave && state.analysis && (state.analysis.relevant_nets || []).length > 0
+          ? "inline-block"
+          : "none";
+    }
+
+    const pill = $("statusPill");
+    if (pill) {
+      const labelMap = {
+        idle: "Idle",
+        running: "Running",
+        pass: "PASS",
+        fail: "FAIL",
+        stopped: "Stopped",
+        error: "Error",
+      };
+      const st = running ? "running" : meta.status || "idle";
+      pill.textContent = labelMap[st] || st;
+      pill.className = `status-pill ${st}`;
+    }
+
+    const statusMeta = $("statusMeta");
+    if (statusMeta) {
+      if (running && meta.stageDetail) {
+        statusMeta.textContent = meta.stageDetail;
+      } else if (state.analysis && state.analysis.mode === "elaborate") {
+        const modCnt = Object.keys(state.analysis.schematics || {}).length;
+        statusMeta.textContent = `Elaborated ${modCnt} scope(s) in ${state.analysis.analyze_ms || 0}ms`;
+      } else if (meta.lastResult) {
+        const total = (meta.lastResult.testResults || []).length;
+        const pass = (meta.lastResult.testResults || []).filter((t) => t.status === "pass").length;
+        statusMeta.textContent = `${meta.lastResult.passed ? "PASS" : "FAIL"} (${pass}/${total}) • ${Number(meta.lastResult.durationSec || 0).toFixed(2)}s`;
+      } else {
+        const pr = meta.activeProjectRoot ? basename(meta.activeProjectRoot) : "No workspace";
+        statusMeta.textContent = `Project: ${pr}`;
+      }
+    }
+
+    const vvBadge = $("vaporviewBadge");
+    if (vvBadge) {
+      const sync = meta.vaporviewSync;
+      if (sync && sync.status && sync.status !== "idle") {
+        vvBadge.style.display = "inline-block";
+        vvBadge.className = `vv-sync-badge ${sync.status}`;
+        vvBadge.title = sync.message || "";
+        vvBadge.textContent =
+          sync.status === "synced"
+            ? `Wave ${sync.addedCount} nets`
+            : sync.status === "partial"
+            ? `Wave partial (${sync.addedCount})`
+            : sync.status === "failed"
+            ? "Wave sync err"
+            : "Wave skipped";
+      } else {
+        vvBadge.style.display = "none";
+      }
+    }
+
+    updatePipelineStepper(meta.stage || "idle", running, meta.status);
+    updateTabBadges();
+  }
+
+  function updatePipelineStepper(stage, running, status) {
+    const steps = document.querySelectorAll(".pipe-step[data-stage]");
+    if (!steps.length) return;
+
+    const activeIdx = PIPELINE_STAGES.indexOf(stage);
+    const isDone = stage === "done" || (!running && status === "pass");
+    const isErr = stage === "error" || (!running && status === "fail");
+
+    steps.forEach((stepEl) => {
+      const s = stepEl.getAttribute("data-stage") || "";
+      const idx = PIPELINE_STAGES.indexOf(s);
+      stepEl.classList.remove("done", "active", "error");
+      if (isDone) {
+        stepEl.classList.add("done");
+      } else if (running && activeIdx >= 0) {
+        if (idx < activeIdx) stepEl.classList.add("done");
+        else if (idx === activeIdx) stepEl.classList.add("active");
+      } else if (isErr) {
+        if (activeIdx >= 0) {
+          if (idx < activeIdx) stepEl.classList.add("done");
+          else if (idx === activeIdx) stepEl.classList.add("error");
+        } else if (idx === 0) {
+          stepEl.classList.add("error");
+        }
+      }
+    });
+  }
+
+  function updateTabBadges() {
+    const schemCnt =
+      state.analysis && state.analysis.schematics
+        ? Object.keys(state.analysis.schematics).length
+        : 0;
+    const netCnt =
+      state.analysis && Array.isArray(state.analysis.relevant_nets)
+        ? state.analysis.relevant_nets.filter((n) => n.selected).length
+        : 0;
+    const diagCnt =
+      state.meta && Array.isArray(state.meta.diagnostics) ? state.meta.diagnostics.length : 0;
+
+    if ($("schemCountBadge")) $("schemCountBadge").textContent = String(schemCnt);
+    if ($("netsCountBadge")) $("netsCountBadge").textContent = String(netCnt);
+    const diagBadge = $("diagCountBadge");
+    if (diagBadge) {
+      diagBadge.textContent = String(diagCnt);
+      diagBadge.style.display = diagCnt > 0 ? "inline-block" : "none";
+    }
+  }
+
+  function renderPresetAndBanners() {
+    const meta = state.meta;
+    if (!meta || mode === "schematic-only") return;
+
+    const presets = (meta.scan && meta.scan.presets) || [];
+    const presetCard = $("presetCard");
+    const presetSelect = $("presetSelect");
+    if (presetCard && presetSelect) {
+      if (presets.length > 0) {
+        presetCard.style.display = "block";
+        presetSelect.innerHTML = "";
+        for (const p of presets) {
+          const opt = document.createElement("option");
+          opt.value = p.id;
+          opt.textContent = `${p.name} (${p.rtlCount} RTL, ${p.testCount} TB${p.topModule ? `, top: ${p.topModule}` : ""})`;
+          presetSelect.appendChild(opt);
+        }
+        presetSelect.value = meta.scan.activePresetId || presets[0].id;
+      } else {
+        presetCard.style.display = "none";
+      }
+    }
+
+    // Validation banner
+    const valBanner = $("validationBanner");
+    const issues = meta.validationIssues || [];
+    if (valBanner) {
+      if (issues.length === 0) {
+        valBanner.style.display = "none";
+        valBanner.innerHTML = "";
+      } else {
+        valBanner.style.display = "block";
+        valBanner.className = `validation-banner${
+          issues.some((i) => i.severity === "error") ? " has-errors" : ""
+        }`;
+        valBanner.innerHTML = issues
+          .map(
+            (iss) => `
+          <div class="val-item">
+            <div>
+              <div><span class="val-sev ${iss.severity}">${escapeHtml(iss.severity)}</span>${escapeHtml(iss.message)}</div>
+              ${iss.detail ? `<div class="val-detail">${escapeHtml(iss.detail)}</div>` : ""}
+            </div>
+            ${
+              iss.quickFixId
+                ? `<button class="btn-secondary btn-quick-fix" data-fix="${escapeHtml(iss.quickFixId)}">${escapeHtml(iss.quickFixLabel || "Fix")}</button>`
+                : ""
+            }
+          </div>`
+          )
+          .join("");
+        valBanner.querySelectorAll(".btn-quick-fix").forEach((btn) => {
+          btn.addEventListener("click", () => {
+            vscode.postMessage({
+              type: "quickFix",
+              quickFixId: btn.getAttribute("data-fix"),
+            });
+          });
+        });
+      }
+    }
+
+    // Doctor banner
+    const docBanner = $("doctorBanner");
+    const doc = meta.doctorReport;
+    if (docBanner) {
+      const hasProblems =
+        doc &&
+        (!doc.verilator_ok ||
+          !doc.cocotb_ok ||
+          !doc.analyzer_ok ||
+          (doc.issues && doc.issues.length > 0));
+      const shouldShow = doc && !state.doctorDismissed && (state.doctorExplicit || hasProblems);
+      if (!shouldShow) {
+        docBanner.style.display = "none";
+      } else {
+        docBanner.style.display = "block";
+        const pills = [
+          {
+            label: `Verilator ${(doc.verilator_version || "").replace(/^Verilator\s+/i, "").split(/\s+/)[0] || ""}`.trim(),
+            ok: doc.verilator_ok,
+          },
+          { label: `Python ${doc.python_version || ""}`, ok: doc.python_ok },
+          { label: `cocotb ${doc.cocotb_version || ""}`, ok: doc.cocotb_ok },
+          { label: `pyuvm ${doc.pyuvm_version || "missing"}`, ok: doc.pyuvm_ok },
+          { label: "libpython", ok: doc.libpython_ok },
+          { label: "ccache", ok: doc.ccache_ok },
+          { label: "verif-analyzer", ok: doc.analyzer_ok },
+          { label: `VaporView ${doc.vaporview_version || ""}`, ok: doc.vaporview_ok },
+        ];
+        docBanner.innerHTML = `
+          <div class="card-header" style="margin-bottom:4px;">
+            <span class="card-title">Toolchain Health Doctor</span>
+            <div class="toolbar-inline">
+              ${
+                hasProblems
+                  ? `<button id="btnInstallToolchain" class="btn-secondary" title="Open integrated terminal to bootstrap Verilator, cocotb, pyuvm & Rust analyzer">Install / Repair</button>`
+                  : ""
+              }
+              <button id="btnDismissDoc" class="mini-icon-btn" title="Hide">×</button>
+            </div>
+          </div>
+          <div class="doctor-grid">
+            ${pills
+              .map(
+                (p) =>
+                  `<span class="doc-pill ${p.ok ? "ok" : "bad"}">${p.ok ? "✓" : "✗"} ${escapeHtml(p.label.trim())}</span>`
+              )
+              .join("")}
+          </div>
+          ${
+            doc.issues && doc.issues.length > 0
+              ? `<div class="val-detail" style="margin-top:5px;">${doc.issues.map((i) => `• ${escapeHtml(i)}`).join("<br/>")}</div>`
+              : `<div class="val-detail" style="margin-top:5px;color:#56d364;">All core simulation &amp; waveform tools look healthy.</div>`
+          }`;
+        $("btnInstallToolchain")?.addEventListener("click", () => {
+          vscode.postMessage({ type: "installToolchain" });
+        });
+        $("btnDismissDoc")?.addEventListener("click", () => {
+          state.doctorDismissed = true;
+          state.doctorExplicit = false;
+          docBanner.style.display = "none";
+        });
+      }
+    }
+  }
+
+  function renderRtlList() {
+    const meta = state.meta;
+    const listEl = $("rtlFileList");
+    if (!meta || !listEl || mode === "schematic-only") return;
+
+    const cfg = meta.config || {};
+    const checkedFiles = cfg.rtlFiles || [];
+    const scannedFiles = (meta.scan && meta.scan.rtlFiles) || [];
+    const modules = (meta.scan && meta.scan.modules) || [];
+
+    const checkedNorm = new Set(checkedFiles.map((f) => f.toLowerCase()));
+    const uncheckedFiles = scannedFiles.filter((f) => !checkedNorm.has(f.toLowerCase()));
+
+    const rolesByFile = new Map();
+    for (const m of modules) {
+      const key = String(m.filePath || "").toLowerCase();
+      const bucket = rolesByFile.get(key) || [];
+      bucket.push(m);
+      rolesByFile.set(key, bucket);
+    }
+
+    if (checkedFiles.length === 0 && uncheckedFiles.length === 0) {
+      listEl.innerHTML = `
+        <div class="val-detail" style="padding:4px 2px;">No RTL sources in workspace. Upload local files/folders, drop them above, or start with a built-in demo:</div>
+        <div class="demo-quick-row">
+          <button id="btnDemoRouter" class="btn-secondary">Load AXI Router Demo</button>
+          <button id="btnDemoFifo" class="btn-secondary">Load FIFO UVM Demo</button>
+        </div>`;
+      $("btnDemoRouter")?.addEventListener("click", () => {
+        vscode.postMessage({ type: "loadDemo", demoId: "sample_axi_router" });
+      });
+      $("btnDemoFifo")?.addEventListener("click", () => {
+        vscode.postMessage({ type: "loadDemo", demoId: "sample_fifo_uvm" });
+      });
+      return;
+    }
+
+    listEl.innerHTML = "";
+    const addRow = (fp, idx, isChecked) => {
+      const mods = rolesByFile.get(fp.toLowerCase()) || [];
+      let role = "RTL";
+      let roleCls = "rtl";
+      if (mods.some((m) => m.name === cfg.topModule)) {
+        role = "TOP";
+        roleCls = "top";
+      } else if (mods.some((m) => m.kind === "package")) {
+        role = "PKG";
+        roleCls = "pkg";
+      } else if (mods.some((m) => m.kind === "interface")) {
+        role = "IF";
+        roleCls = "if";
+      }
+
+      const row = document.createElement("div");
+      row.className = `file-item${isChecked ? "" : " unchecked"}`;
+      row.innerHTML = `
+        <input type="checkbox" class="rtl-chk" ${isChecked ? "checked" : ""} title="${isChecked ? "Included in compile" : "Excluded from compile"}" />
+        <span class="file-role ${roleCls}">${role}</span>
+        <span class="file-name" title="${escapeHtml(fp)}">${isChecked ? `${idx + 1}. ` : ""}${escapeHtml(basename(fp))}</span>
+        <div class="file-actions">
+          ${
+            isChecked
+              ? `<button class="mini-icon-btn btn-rtl-up" title="Move earlier in compile order">↑</button>
+                 <button class="mini-icon-btn btn-rtl-dn" title="Move later in compile order">↓</button>`
+              : ""
+          }
+          <button class="mini-icon-btn btn-rtl-rm" title="Remove from workspace list">×</button>
+        </div>`;
+
+      row.querySelector(".rtl-chk")?.addEventListener("change", (ev) => {
+        vscode.postMessage({
+          type: "toggleRtlFile",
+          filePath: fp,
+          checked: Boolean(ev.target.checked),
+        });
+      });
+      row.querySelector(".file-name")?.addEventListener("click", () => {
+        vscode.postMessage({ type: "openFile", filePath: fp });
+      });
+      row.querySelector(".btn-rtl-up")?.addEventListener("click", () => {
+        vscode.postMessage({ type: "reorderRtl", filePath: fp, direction: "up" });
+      });
+      row.querySelector(".btn-rtl-dn")?.addEventListener("click", () => {
+        vscode.postMessage({ type: "reorderRtl", filePath: fp, direction: "down" });
+      });
+      row.querySelector(".btn-rtl-rm")?.addEventListener("click", () => {
+        vscode.postMessage({ type: "removeRtl", filePath: fp });
+      });
+
+      listEl.appendChild(row);
+    };
+
+    checkedFiles.forEach((fp, idx) => addRow(fp, idx, true));
+    uncheckedFiles.forEach((fp, idx) => addRow(fp, idx, false));
+  }
+
+  function renderDesignAndTbCard() {
+    const meta = state.meta;
+    if (!meta || mode === "schematic-only") return;
+    const cfg = meta.config || {};
+    const scan = meta.scan || {};
+
+    const topSel = $("topModuleSelect");
+    if (topSel) {
+      const mods = (scan.modules || []).filter((m) => m.kind !== "package");
+      const names = Array.from(new Set(mods.map((m) => m.name)));
+      if (cfg.topModule && !names.includes(cfg.topModule)) {
+        names.unshift(cfg.topModule);
+      }
+      topSel.innerHTML = "";
+      if (names.length === 0) {
+        const opt = document.createElement("option");
+        opt.value = "";
+        opt.textContent = "(no modules detected)";
+        topSel.appendChild(opt);
+      } else {
+        for (const n of names) {
+          const opt = document.createElement("option");
+          opt.value = n;
+          const m = mods.find((x) => x.name === n);
+          opt.textContent = m && m.kind === "interface" ? `${n} (interface)` : n;
+          topSel.appendChild(opt);
+        }
+      }
+      topSel.value = cfg.topModule || names[0] || "";
+    }
+
+    const tbSel = $("testFileSelect");
+    const testFiles = scan.testFiles || [];
+    if (tbSel) {
+      tbSel.innerHTML = "";
+      const emptyOpt = document.createElement("option");
+      emptyOpt.value = "";
+      emptyOpt.textContent = testFiles.length ? "-- Select Python Testbench --" : "(no .py testbench found)";
+      tbSel.appendChild(emptyOpt);
+
+      for (const tf of testFiles) {
+        const opt = document.createElement("option");
+        opt.value = tf.filePath;
+        opt.textContent = `${basename(tf.filePath)} (${tf.tests.length} tests${tf.hasSyntaxError ? ", syntax err" : ""})`;
+        tbSel.appendChild(opt);
+      }
+      if (cfg.testFilePath && !testFiles.some((tf) => tf.filePath === cfg.testFilePath)) {
+        const opt = document.createElement("option");
+        opt.value = cfg.testFilePath;
+        opt.textContent = basename(cfg.testFilePath);
+        tbSel.appendChild(opt);
+      }
+      tbSel.value = cfg.testFilePath || "";
+    }
+
+    const tcSel = $("testcaseSelect");
+    if (tcSel) {
+      const activeTf = testFiles.find((tf) => tf.filePath === cfg.testFilePath);
+      tcSel.innerHTML = "";
+      const allOpt = document.createElement("option");
+      allOpt.value = "";
+      allOpt.textContent = "All testcases in file";
+      tcSel.appendChild(allOpt);
+      for (const t of (activeTf && activeTf.tests) || []) {
+        const opt = document.createElement("option");
+        opt.value = t.name;
+        opt.textContent = `${t.name} [${t.kind}]`;
+        tcSel.appendChild(opt);
+      }
+      tcSel.value = cfg.testcase || "";
+    }
+  }
+
+  function syncSettingsInputs() {
+    const meta = state.meta;
+    if (!meta || mode === "schematic-only") return;
+    const cfg = meta.config || {};
+
+    const setValIfIdle = (id, val) => {
+      const el = $(id);
+      if (el && document.activeElement !== el) el.value = val;
+    };
+    const setChk = (id, checked) => {
+      const el = $(id);
+      if (el) el.checked = Boolean(checked);
+    };
+
+    setValIfIdle("traceFormatSelect", cfg.traceFormat || "fst");
+    setValIfIdle("inputTimescale", cfg.timescale || "1ns/1ps");
+    setChk("chkAutoVapor", cfg.autoOpenVaporView !== false);
+    setChk("chkAutoPopulate", cfg.autoPopulateNets !== false);
+    setChk("chkPreserveNets", cfg.preserveCustomNets !== false);
+    setChk("chkTraceStructs", cfg.traceStructs !== false);
+    setChk("chkTiming", cfg.timing);
+    setChk("chkNoFatal", cfg.noFatal);
+    setValIfIdle("inputMaxSignals", String(cfg.maxSignals ?? 40));
+    setValIfIdle("inputTimeoutSec", String(cfg.timeoutSec ?? 120));
+    setValIfIdle("inputSeed", cfg.seed || "");
+    setValIfIdle("inputIncludes", (cfg.includeDirs || []).join(", "));
+    setValIfIdle("inputLibDirs", (cfg.libDirs || []).join(", "));
+    setValIfIdle("inputDefines", (cfg.defines || []).join(", "));
+    setValIfIdle("inputParams", (cfg.parameters || []).join(", "));
+    setValIfIdle("inputExtraArgs", (cfg.extraVerilatorArgs || []).join(" "));
+  }
+
+  // ---------- Hierarchy Tree, Breadcrumbs & Schematic ----------
+  function findScopePathInHierarchy(node, targetScopeId, trail) {
+    if (!node) return null;
+    const nextTrail = [...trail, { instanceName: node.instance_name, scopeId: node.scope_id, moduleName: node.module_name }];
+    if (node.scope_id === targetScopeId) return nextTrail;
+    for (const ch of node.children || []) {
+      const found = findScopePathInHierarchy(ch, targetScopeId, nextTrail);
+      if (found) return found;
+    }
+    return null;
+  }
+
+  function renderHierarchyTree() {
+    const content = $("schemTreeContent");
+    if (!content) return;
+    const analysis = state.analysis;
+    if (!analysis || !analysis.hierarchy) {
+      content.innerHTML = `<div class="val-detail" style="padding:6px;">No elaborated hierarchy yet.</div>`;
+      return;
+    }
+
+    content.innerHTML = "";
+    const renderNode = (node, depth) => {
+      const row = document.createElement("div");
+      row.className = `tree-row${node.scope_id === state.activeScopeId ? " active" : ""}`;
+      row.style.paddingLeft = `${6 + depth * 12}px`;
+
+      const left = document.createElement("div");
+      left.style.minWidth = "0";
+      left.style.overflow = "hidden";
+      left.style.textOverflow = "ellipsis";
+      left.style.whiteSpace = "nowrap";
+      left.innerHTML = `${escapeHtml(node.instance_name)}<span class="tree-mod-tag">${escapeHtml(node.module_name)}</span>`;
+
+      const right = document.createElement("div");
+      right.style.display = "flex";
+      right.style.alignItems = "center";
+      right.style.gap = "4px";
+      right.style.flexShrink = "0";
+      if (node.is_interface) {
+        right.innerHTML = `<span class="tree-if-pill">IF</span>`;
+      } else if (typeof node.signal_count === "number") {
+        right.innerHTML = `<span class="tree-sig-count">${node.signal_count}s</span>`;
+      }
+
+      row.appendChild(left);
+      row.appendChild(right);
+      row.addEventListener("click", () => {
+        setScope(node.scope_id);
+      });
+      content.appendChild(row);
+
+      for (const ch of node.children || []) {
+        renderNode(ch, depth + 1);
+      }
+    };
+
+    renderNode(analysis.hierarchy, 0);
+  }
+
+  function renderBreadcrumbs() {
+    const bar = $("schemBreadcrumbs");
+    if (!bar) return;
+    const analysis = state.analysis;
+    if (!analysis || !analysis.hierarchy || !state.activeScopeId) {
+      bar.innerHTML = `<span class="crumb-sep">No scope</span>`;
+      return;
+    }
+    const trail = findScopePathInHierarchy(analysis.hierarchy, state.activeScopeId, []) || [
+      { instanceName: state.activeScopeId, scopeId: state.activeScopeId, moduleName: "" },
+    ];
+    bar.innerHTML = "";
+    trail.forEach((item, idx) => {
+      if (idx > 0) {
+        const sep = document.createElement("span");
+        sep.className = "crumb-sep";
+        sep.textContent = "›";
+        bar.appendChild(sep);
+      }
+      const btn = document.createElement("button");
+      btn.className = `crumb-btn${idx === trail.length - 1 ? " active" : ""}`;
+      btn.textContent = item.instanceName;
+      btn.title = item.moduleName || item.scopeId;
+      btn.addEventListener("click", () => setScope(item.scopeId));
+      bar.appendChild(btn);
+    });
+  }
+
+  function populateScopeSelect() {
+    const sel = $("schemScopeSelect");
+    const schematics = (state.analysis && state.analysis.schematics) || {};
+    const keys = Object.keys(schematics);
+    if (!sel) return;
+    sel.innerHTML = "";
+    if (keys.length === 0) {
+      const opt = document.createElement("option");
+      opt.value = "";
+      opt.textContent = "(No elaborated scopes)";
+      sel.appendChild(opt);
+      return;
+    }
+    for (const k of keys) {
+      const sc = schematics[k];
+      const opt = document.createElement("option");
+      opt.value = k;
+      opt.textContent = `${k} (${sc.module_name}${sc.is_interface ? " [IF]" : ""})`;
+      sel.appendChild(opt);
+    }
+    if (!state.activeScopeId || !schematics[state.activeScopeId]) {
+      const top = state.analysis.top_module;
+      state.activeScopeId = top && schematics[top] ? top : keys[0];
+      vscode.postMessage({ type: "setActiveScope", scopeId: state.activeScopeId });
+    }
+    sel.value = state.activeScopeId;
+  }
+
+  function setScope(scopeId) {
+    const schematics = (state.analysis && state.analysis.schematics) || {};
+    if (!schematics[scopeId]) return;
+    state.activeScopeId = scopeId;
+    if ($("schemScopeSelect")) $("schemScopeSelect").value = scopeId;
+    vscode.postMessage({ type: "setActiveScope", scopeId });
+    renderBreadcrumbs();
+    renderHierarchyTree();
+    renderActiveSchematic(false);
+  }
+
+  function renderActiveSchematic(preserveTransform) {
+    const analysis = state.analysis;
+    if (!schematicCtrl) return;
+    const schematics = (analysis && analysis.schematics) || {};
+    const scope = state.activeScopeId ? schematics[state.activeScopeId] : null;
+    if (!scope) {
+      schematicCtrl.clear();
+      return;
+    }
+    const hideClkRst = Boolean($("chkHideClkRst") && $("chkHideClkRst").checked);
+    const searchQuery = ($("schemSearch") && $("schemSearch").value) || "";
+    void schematicCtrl.renderScope(scope, {
+      mode: state.schemMode,
+      hideClkRst,
+      searchQuery,
+      heatmap: state.heatmap,
+      showLiveValues: state.showLiveValues,
+      liveValues: state.liveValues,
+      preserveTransform,
+    });
+  }
+
+  function updateInspector(sel) {
+    const textEl = $("schemInspectorText");
+    const btnEl = $("btnSchemAction");
+    if (!textEl || !btnEl) return;
+    if (!sel) {
+      textEl.textContent =
+        "Click a block or wire to inspect; double-click submodule to drill down or net to add to VaporView.";
+      btnEl.style.display = "none";
+      return;
+    }
+    const valStr = sel.liveValue ? ` | @cursor = ${sel.liveValue}` : "";
+    const pathStr = sel.instancePath ? ` [${sel.instancePath}]` : "";
+    textEl.textContent = `${sel.label}: ${sel.subtitle}${pathStr}${valStr}`;
+
+    if (sel.kind === "node" && sel.targetScopeId) {
+      btnEl.textContent = "Drill Down";
+      btnEl.style.display = "inline-block";
+    } else if (sel.instancePath) {
+      btnEl.textContent = "+ VaporView";
+      btnEl.style.display = "inline-block";
+    } else if (sel.filePath) {
+      btnEl.textContent = "Open Source";
+      btnEl.style.display = "inline-block";
+    } else {
+      btnEl.style.display = "none";
+    }
+  }
+
+  // ---------- Relevant Nets Panel ----------
+  function renderNetsList() {
+    const listEl = $("netsList");
+    if (!listEl || mode === "schematic-only") return;
+    const nets = (state.analysis && state.analysis.relevant_nets) || [];
+    if (nets.length === 0) {
+      listEl.innerHTML = `<div class="val-detail" style="padding:6px;">Run Elaborate &amp; Lint or Run Simulation to analyze relevant nets.</div>`;
+      return;
+    }
+
+    const q = state.netSearch;
+    const cat = state.netFilterCat;
+    const filtered = nets.filter((n) => {
+      const dead = Boolean(n.is_dead) || n.toggle_count === 0;
+      if (cat === "selected" && !n.selected) return false;
+      if (cat === "dead" && !dead) return false;
+      if (
+        cat !== "all" &&
+        cat !== "selected" &&
+        cat !== "dead" &&
+        n.category !== cat
+      ) {
+        return false;
+      }
+      if (q) {
+        const hay = `${n.instance_path} ${n.reason} ${n.role_group || ""}`.toLowerCase();
+        if (!hay.includes(q)) return false;
+      }
+      return true;
+    });
+
+    if (filtered.length === 0) {
+      listEl.innerHTML = `<div class="val-detail" style="padding:6px;">No nets match the active filter.</div>`;
+      return;
+    }
+
+    // Group by role_group preserving score order
+    const groups = new Map();
+    for (const n of filtered) {
+      const gName = n.role_group || "Relevant Internals";
+      const arr = groups.get(gName) || [];
+      arr.push(n);
+      groups.set(gName, arr);
+    }
+
+    listEl.innerHTML = "";
+    for (const [gName, items] of groups.entries()) {
+      const hdr = document.createElement("div");
+      hdr.className = "net-group-header";
+      hdr.innerHTML = `<span>${escapeHtml(gName)}</span><span>${items.length}</span>`;
+      listEl.appendChild(hdr);
+
+      for (const n of items) {
+        const dead = Boolean(n.is_dead) || n.toggle_count === 0;
+        const row = document.createElement("div");
+        row.className = "net-row";
+        row.innerHTML = `
+          <label style="display:flex;align-items:center;cursor:pointer;">
+            <input type="checkbox" ${n.selected ? "checked" : ""} ${n.pinned ? "disabled" : ""} />
+          </label>
+          <div class="net-main">
+            <div class="net-title-line">
+              <span class="net-dot" style="background:${escapeHtml(n.color || "#4ec9b0")}"></span>
+              <span class="net-path" title="${escapeHtml(n.instance_path)}">${escapeHtml(n.instance_path)}${n.width > 1 ? `[${n.width - 1}:0]` : ""}</span>
+              ${n.pinned ? `<span class="net-badge pinned">PIN</span>` : ""}
+              ${dead ? `<span class="net-badge dead">0t</span>` : ""}
+            </div>
+            <div class="net-meta-line">${n.toggle_count} toggles • score ${Number(n.score || 0).toFixed(1)} • ${escapeHtml(n.reason)}</div>
+          </div>
+          <button class="btn-ghost" title="Add signal immediately to open VaporView">+ Wave</button>`;
+
+        const chk = row.querySelector('input[type="checkbox"]');
+        chk?.addEventListener("change", (ev) => {
+          n.selected = ev.target.checked;
+          vscode.postMessage({
+            type: "toggleNetSelection",
+            instancePath: n.instance_path,
+            selected: n.selected,
+          });
+          updateTabBadges();
+        });
+
+        row.querySelector("button")?.addEventListener("click", () => {
+          vscode.postMessage({
+            type: "addNetToVaporView",
+            instancePath: n.instance_path,
+            kind: n.category === "clk_rst" ? "clock" : "bus",
+          });
+        });
+
+        listEl.appendChild(row);
+      }
+    }
+  }
+
+  // ---------- Console: Test Results, Diagnostics, Run Diff, History ----------
+  function renderConsoleExtras() {
+    const meta = state.meta;
+    if (!meta || mode === "schematic-only") return;
+
+    // 1. Test Results & Time-Jump
+    const resCard = $("resultsCard");
+    const resCont = $("resultsContent");
+    const res = meta.lastResult;
+    if (resCard && resCont) {
+      const tests = (res && res.testResults) || [];
+      if (tests.length === 0) {
+        resCard.style.display = "none";
+      } else {
+        resCard.style.display = "block";
+        resCont.innerHTML = "";
+        for (const t of tests) {
+          const row = document.createElement("div");
+          row.className = "test-row";
+          const canJump = Boolean(res.waveformPath && (typeof t.simTimeNs === "number" || t.status === "fail"));
+          const targetNs = typeof t.simTimeNs === "number" ? t.simTimeNs : 0;
+          row.innerHTML = `
+            <div class="test-row-top">
+              <div>
+                <span class="test-badge ${t.status}">${t.status}</span>
+                <strong>${escapeHtml(t.name)}</strong>
+                ${typeof t.simTimeNs === "number" ? `<span class="val-detail" style="margin-left:5px;">@ ${t.simTimeNs}ns</span>` : ""}
+              </div>
+              ${canJump ? `<button class="btn-secondary btn-jump-wave">Jump @ ${targetNs}ns</button>` : ""}
+            </div>
+            ${t.failureMessage ? `<div class="test-fail-msg">${escapeHtml(t.failureMessage)}</div>` : ""}`;
+          row.querySelector(".btn-jump-wave")?.addEventListener("click", () => {
+            vscode.postMessage({
+              type: "jumpToTime",
+              timeNs: targetNs,
+              startNs: t.simStartNs,
+            });
+          });
+          resCont.appendChild(row);
+        }
+      }
+    }
+
+    // 2. Diagnostics
+    const diagCard = $("diagnosticsCard");
+    const diagCont = $("diagnosticsContent");
+    const diags = meta.diagnostics || [];
+    if (diagCard && diagCont) {
+      if (diags.length === 0) {
+        diagCard.style.display = "none";
+      } else {
+        diagCard.style.display = "block";
+        diagCont.innerHTML = "";
+        for (const d of diags) {
+          const row = document.createElement("div");
+          row.className = `diag-row ${d.severity}`;
+          row.innerHTML = `
+            <div><strong>${escapeHtml(d.code || d.severity)}</strong> • ${escapeHtml(basename(d.filePath))}:${d.line}:${d.column || 1}</div>
+            <div class="val-detail">${escapeHtml(d.message)}</div>`;
+          row.addEventListener("click", () => {
+            vscode.postMessage({ type: "openLocation", filePath: d.filePath, line: d.line });
+          });
+          diagCont.appendChild(row);
+        }
+      }
+    }
+
+    // 3. Run-to-Run Signal Diff
+    const diffCard = $("diffCard");
+    const diffCont = $("diffContent");
+    const diff = state.analysis && state.analysis.run_diff;
+    if (diffCard && diffCont) {
+      if (!diff) {
+        diffCard.style.display = "none";
+      } else {
+        diffCard.style.display = "block";
+        const topDeltas = (diff.top_deltas || []).slice(0, 8);
+        diffCont.innerHTML = `
+          <div class="val-detail">Signals: ${diff.prev_total_signals} → ${diff.curr_total_signals} • Newly active: ${diff.newly_active.length} • Newly dead: ${diff.newly_dead.length}</div>
+          ${
+            topDeltas.length > 0
+              ? topDeltas
+                  .map(
+                    (d) =>
+                      `<div class="history-row"><span class="net-path">${escapeHtml(d.instance_path)}</span><span>${d.prev_toggles} → ${d.curr_toggles} (${d.delta >= 0 ? "+" : ""}${d.delta})</span></div>`
+                  )
+                  .join("")
+              : ""
+          }`;
+      }
+    }
+
+    // 4. Recent Runs History
+    const histEl = $("historyList");
+    const hist = meta.history || [];
+    if (histEl) {
+      if (hist.length === 0) {
+        histEl.innerHTML = `<div class="val-detail">No completed runs recorded yet.</div>`;
+      } else {
+        histEl.innerHTML = "";
+        for (const h of hist) {
+          const row = document.createElement("div");
+          row.className = "history-row";
+          row.innerHTML = `
+            <div style="min-width:0;overflow:hidden;text-overflow:ellipsis;white-space:nowrap;">
+              <span class="test-badge ${h.passed ? "pass" : "fail"}">${h.passed ? "PASS" : "FAIL"}</span>
+              <span>${escapeHtml(h.topModule || "?")} / ${escapeHtml(h.testModule)}</span>
+              <span class="val-detail">• ${h.timestamp} • ${Number(h.durationSec || 0).toFixed(1)}s</span>
+            </div>
+            ${h.waveformPath ? `<button class="btn-ghost">Wave</button>` : ""}`;
+          row.querySelector("button")?.addEventListener("click", () => {
+            vscode.postMessage({ type: "openWaveform", path: h.waveformPath });
+          });
+          histEl.appendChild(row);
+        }
+      }
+    }
+  }
+
+  function appendLogLines(lines) {
+    const box = $("logBox");
+    if (!box || !lines || lines.length === 0) return;
+
+    const frag = document.createDocumentFragment();
+    for (const raw of lines) {
+      const div = document.createElement("div");
+      const text = String(raw || "");
+      let cls = "log-line";
+      if (/error|fatal|failed|traceback/i.test(text)) cls += " is-err";
+      else if (/warn|%warning/i.test(text)) cls += " is-warn";
+      else if (/\[vaporview\]|\[verif_runner\]/i.test(text)) cls += " is-vv";
+      div.className = cls;
+      div.textContent = text;
+      frag.appendChild(div);
+    }
+    box.appendChild(frag);
+
+    while (box.childElementCount > 1200) {
+      box.removeChild(box.firstElementChild);
+    }
+
+    const chk = $("chkAutoScroll");
+    if (!chk || chk.checked) {
+      box.scrollTop = box.scrollHeight;
+    }
+  }
+
+  // ---------- Extension Message Dispatcher ----------
+  window.addEventListener("message", (event) => {
+    const msg = event.data;
+    if (!msg || typeof msg.type !== "string") return;
+
+    switch (msg.type) {
+      case "metaState": {
+        state.meta = msg;
+        renderStatusAndChrome();
+        renderPresetAndBanners();
+        renderRtlList();
+        renderDesignAndTbCard();
+        syncSettingsInputs();
+        renderConsoleExtras();
+        if (msg.preferredTab) {
+          setActiveTab(msg.preferredTab);
+        }
+        break;
+      }
+      case "analysisUpdate": {
+        const nextVer = typeof msg.analysisVersion === "number" ? msg.analysisVersion : -1;
+        state.analysis = msg.analysis || null;
+        if (nextVer !== state.renderedAnalysisVersion) {
+          state.renderedAnalysisVersion = nextVer;
+          populateScopeSelect();
+          renderBreadcrumbs();
+          renderHierarchyTree();
+          renderActiveSchematic(false);
+          renderNetsList();
+        }
+        renderConsoleExtras();
+        renderStatusAndChrome();
+        break;
+      }
+      case "stageProgress": {
+        if (state.meta) {
+          state.meta.stage = msg.stage;
+          state.meta.stageDetail = msg.detail || "";
+          renderStatusAndChrome();
+        }
+        break;
+      }
+      case "validation": {
+        if (state.meta) {
+          state.meta.validationIssues = msg.issues || [];
+          renderPresetAndBanners();
+        }
+        break;
+      }
+      case "doctorReport": {
+        if (state.meta) {
+          state.meta.doctorReport = msg.report || null;
+          renderPresetAndBanners();
+        }
+        break;
+      }
+      case "liveValues": {
+        state.liveValues = msg.values || {};
+        const badge = $("liveCursorBadge");
+        if (badge) {
+          if (typeof msg.time === "number") {
+            badge.style.display = "inline-block";
+            badge.textContent = `@ ${msg.time}${msg.units || ""}`;
+          } else {
+            badge.style.display = "none";
+          }
+        }
+        if (schematicCtrl) {
+          schematicCtrl.setLiveValues(state.liveValues, state.showLiveValues);
+        }
+        break;
+      }
+      case "clearLog": {
+        const box = $("logBox");
+        if (box) box.innerHTML = "";
+        break;
+      }
+      case "log":
+        appendLogLines([msg.line]);
+        break;
+      case "logBatch":
+        appendLogLines(msg.lines || []);
+        break;
+    }
+  });
+
+  vscode.postMessage({ type: "ready" });
+})();

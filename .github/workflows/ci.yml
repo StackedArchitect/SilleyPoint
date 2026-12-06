@@ -1,0 +1,68 @@
+name: SilleyPoint CI
+
+on:
+  push:
+    branches: [main, master]
+  pull_request:
+
+jobs:
+  rust-analyzer:
+    name: Rust Analyzer (cargo test & release build)
+    runs-on: ubuntu-latest
+    defaults:
+      run:
+        working-directory: extension/rust/verif-analyzer
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: extension/rust/verif-analyzer
+      - run: cargo test
+      - run: cargo build --release
+
+  extension:
+    name: VS Code Extension (typecheck, bundle & VSIX check)
+    runs-on: ubuntu-latest
+    defaults:
+      run:
+        working-directory: extension
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: "22"
+          cache: npm
+          cache-dependency-path: extension/package-lock.json
+      - run: npm ci
+      - run: npm run typecheck
+      - run: npm run compile
+      - run: npx --yes @vscode/vsce package --no-dependencies --out /tmp/silleypoint-ci.vsix
+
+  python-runner-doctor:
+    name: Python Runner & Analyzer Smoke Check
+    needs: rust-analyzer
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - name: Install Verilator & Python dependencies
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y verilator ccache python3-venv python3-dev
+          python3 -m venv /tmp/verif_venv
+          /tmp/verif_venv/bin/pip install --upgrade pip
+          /tmp/verif_venv/bin/pip install cocotb pyuvm pytest find-libpython
+      - name: Build verif-analyzer
+        run: |
+          cd extension/rust/verif-analyzer
+          cargo build --release
+      - name: Verify Doctor check & Python runner
+        run: |
+          cat > /tmp/ci_doctor.json <<EOF
+          {
+            "mode": "doctor",
+            "analyzer_bin": "$(pwd)/extension/rust/verif-analyzer/target/release/verif-analyzer"
+          }
+          EOF
+          /tmp/verif_venv/bin/python extension/resources/run_sim.py /tmp/ci_doctor.json

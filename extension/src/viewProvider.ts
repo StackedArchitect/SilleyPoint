@@ -1,0 +1,1930 @@
+import * as crypto from "crypto";
+import * as fs from "fs";
+import * as path from "path";
+import * as vscode from "vscode";
+import {
+  loadProfileFile,
+  publishDiagnostics,
+  sanitizeUploadFilename,
+  saveProfileFile,
+  validateProjectConfig,
+} from "./preflight";
+import {
+  orderSystemVerilogFiles,
+  parseFilelist,
+  scanWorkspaceDirectory,
+} from "./rtlParser";
+import { loadAnalysisJson, SimulationRunner } from "./simRunner";
+import { generateStarterTestbench } from "./tbGenerator";
+import {
+  DesignAnalysis,
+  DiagnosticEntry,
+  DoctorReport,
+  PipelineStage,
+  RunHistoryEntry,
+  SchematicScope,
+  SimulationConfig,
+  SimulationResult,
+  ValidationIssue,
+  VaporViewSyncInfo,
+  WorkspaceScanResult,
+} from "./types";
+import {
+  addNetToVaporView,
+  getVaporViewApi,
+  jumpVaporViewToTime,
+  openAndPopulateVaporView,
+  queryValuesAtTime,
+} from "./vaporviewBridge";
+import { hostToWslPath, isWindowsHost, wslToHostPath } from "./wslBridge";
+
+const CONFIG_STATE_KEY = "silleypoint.projectConfig";
+const HISTORY_STATE_KEY = "silleypoint.runHistory";
+const PRESET_STATE_KEY = "silleypoint.activePresetId";
+const EXTERNAL_FILES_STATE_KEY = "silleypoint.externalFiles";
+
+export class SilleyPointController implements vscode.WebviewViewProvider, vscode.Disposable {
+  public static readonly viewType = "silleypoint.panel";
+
+  private sidebarView?: vscode.WebviewView;
+  private editorPanel?: vscode.WebviewPanel;
+  private schematicPanel?: vscode.WebviewPanel;
+  private readonly runner: SimulationRunner;
+  private readonly diagCollection: vscode.DiagnosticCollection;
+  private vaporViewDisposables: vscode.Disposable[] = [];
+  private markerPollAttached = false;
+  private markerDebounce?: NodeJS.Timeout;
+
+  private scanResult: WorkspaceScanResult = {
+    workspaceRoot: "",
+    rtlFiles: [],
+    headerFiles: [],
+    pythonFiles: [],
+    filelistFiles: [],
+    modules: [],
+    testFiles: [],
+    presets: [],
+  };
+  private externalFiles: string[] = [];
+  private activePresetId = "";
+  private config: SimulationConfig;
+  private status: "idle" | "running" | "pass" | "fail" | "stopped" = "idle";
+  private stage: PipelineStage = "idle";
+  private stageDetail = "";
+  private lastResult: SimulationResult | null = null;
+  private analysis: DesignAnalysis | null = null;
+  private analysisVersion = 0;
+  private validationIssues: ValidationIssue[] = [];
+  private diagnostics: DiagnosticEntry[] = [];
+  private doctorReport: DoctorReport | null = null;
+  private vaporviewSync: VaporViewSyncInfo = {
+    status: "idle",
+    message: "",
+    addedCount: 0,
+    preservedCount: 0,
+  };
+  private history: RunHistoryEntry[] = [];
+  private logs: string[] = [];
+  private currentSchematicScopeId = "";
+  private userClearedRtl = false;
+
+  constructor(private readonly context: vscode.ExtensionContext) {
+    this.runner = new SimulationRunner(context.extensionPath);
+    this.diagCollection = vscode.languages.createDiagnosticCollection("SilleyPoint");
+
+    const vsCfg = vscode.workspace.getConfiguration("silleypoint");
+    this.config = {
+      rtlFiles: [],
+      includeDirs: [],
+      libDirs: [],
+      libExts: [".v", ".sv"],
+      defines: [],
+      parameters: [],
+      topModule: "",
+      testFilePath: "",
+      testcase: "",
+      traceFormat: vsCfg.get<"fst" | "vcd">("defaultTraceFormat", "fst"),
+      traceStructs: vsCfg.get<boolean>("traceStructs", true),
+      timing: vsCfg.get<boolean>("enableTiming", false),
+      noFatal: false,
+      timescale: "1ns/1ps",
+      seed: "",
+      timeoutSec: vsCfg.get<number>("simulationTimeoutSec", 120),
+      maxSignals: vsCfg.get<number>("maxSignals", 40),
+      extraVerilatorArgs: [],
+      plusargs: [],
+      autoOpenVaporView: vsCfg.get<boolean>("autoOpenVaporView", true),
+      autoPopulateNets: vsCfg.get<boolean>("autoPopulateNets", true),
+      preserveCustomNets: vsCfg.get<boolean>("preserveCustomNets", true),
+    };
+
+    const savedCfg = context.workspaceState.get<Partial<SimulationConfig>>(CONFIG_STATE_KEY);
+    if (savedCfg) {
+      this.applySanitizedConfig(savedCfg, false);
+    }
+    this.history = context.workspaceState.get<RunHistoryEntry[]>(HISTORY_STATE_KEY, []);
+    this.activePresetId = context.workspaceState.get<string>(PRESET_STATE_KEY, "");
+    this.externalFiles = context.workspaceState
+      .get<string[]>(EXTERNAL_FILES_STATE_KEY, [])
+      .filter((f) => typeof f === "string" && fs.existsSync(f));
+
+    this.refreshWorkspaceScan();
+    this.loadExistingAnalysis();
+    void this.attachVaporViewMarkerWatcher();
+    void this.runHealthDoctor(false);
+  }
+
+  public dispose(): void {
+    if (this.markerDebounce) clearTimeout(this.markerDebounce);
+    this.diagCollection.dispose();
+    for (const d of this.vaporViewDisposables) {
+      d.dispose();
+    }
+    this.vaporViewDisposables = [];
+  }
+
+  public getWorkspaceRoot(): string {
+    return vscode.workspace.workspaceFolders?.[0]?.uri.fsPath || "";
+  }
+
+  private getActiveProjectRoot(): string {
+    if (this.activePresetId && this.scanResult.presets.length > 0) {
+      const p = this.scanResult.presets.find((pr) => pr.id === this.activePresetId);
+      if (p) return p.rootDir;
+    }
+    return this.getWorkspaceRoot();
+  }
+
+  private loadExistingAnalysis(): void {
+    const projectRoot = this.getActiveProjectRoot() || this.getWorkspaceRoot();
+    if (!projectRoot) return;
+    const vsCfg = vscode.workspace.getConfiguration("silleypoint");
+    const distro = vsCfg.get<string>("wslDistro", "Ubuntu") || "Ubuntu";
+    const existing = loadAnalysisJson(path.join(projectRoot, "sim_out", "analysis.json"), distro);
+    if (existing) {
+      this.analysis = existing;
+      this.analysisVersion++;
+    }
+  }
+
+  private async attachVaporViewMarkerWatcher(): Promise<void> {
+    if (this.markerPollAttached) return;
+    try {
+      const vvApi = await getVaporViewApi();
+      if (!vvApi?.onDidSetMarker) return;
+      this.markerPollAttached = true;
+      const sub = vvApi.onDidSetMarker((ev) => {
+        if (this.markerDebounce) clearTimeout(this.markerDebounce);
+        this.markerDebounce = setTimeout(() => {
+          void this.handleVaporViewMarkerUpdate(ev.uri, ev.time, ev.units);
+        }, 70);
+      });
+      this.vaporViewDisposables.push(sub);
+    } catch {
+      // VaporView may not be active yet; will retry lazily
+    }
+  }
+
+  private async handleVaporViewMarkerUpdate(
+    uriStr: string,
+    time: number,
+    units: string
+  ): Promise<void> {
+    if (!this.analysis?.schematics) return;
+    const scopeId =
+      this.currentSchematicScopeId && this.analysis.schematics[this.currentSchematicScopeId]
+        ? this.currentSchematicScopeId
+        : this.analysis.top_module && this.analysis.schematics[this.analysis.top_module]
+        ? this.analysis.top_module
+        : Object.keys(this.analysis.schematics)[0];
+    if (!scopeId) return;
+
+    const scope = this.analysis.schematics[scopeId];
+    const paths = new Set<string>();
+    for (const e of scope.edges || []) {
+      if (e.instance_path) paths.add(e.instance_path);
+    }
+    for (const n of scope.nodes || []) {
+      for (const p of n.pins || []) {
+        if (p.instance_path) paths.add(p.instance_path);
+      }
+    }
+    const queryList = Array.from(paths).slice(0, 180);
+    if (queryList.length === 0) return;
+
+    const values = await queryValuesAtTime(uriStr, time, queryList);
+    if (Object.keys(values).length > 0) {
+      this.broadcast({
+        type: "liveValues",
+        time,
+        units,
+        values,
+      });
+    }
+  }
+
+  public resolveWebviewView(webviewView: vscode.WebviewView): void {
+    this.sidebarView = webviewView;
+    webviewView.webview.options = {
+      enableScripts: true,
+      localResourceRoots: [vscode.Uri.joinPath(this.context.extensionUri, "media")],
+    };
+    webviewView.webview.html = this.getHtml(webviewView.webview, "full");
+    this.attachMessageHandler(webviewView.webview);
+
+    webviewView.onDidDispose(() => {
+      if (this.sidebarView === webviewView) {
+        this.sidebarView = undefined;
+      }
+    });
+  }
+
+  public openInEditorTab(): void {
+    if (this.editorPanel) {
+      this.editorPanel.reveal(vscode.ViewColumn.One);
+      return;
+    }
+    const panel = vscode.window.createWebviewPanel(
+      "silleypoint.tab",
+      "SilleyPoint Workbench",
+      vscode.ViewColumn.One,
+      {
+        enableScripts: true,
+        retainContextWhenHidden: true,
+        localResourceRoots: [vscode.Uri.joinPath(this.context.extensionUri, "media")],
+      }
+    );
+    this.editorPanel = panel;
+    panel.webview.html = this.getHtml(panel.webview, "workbench");
+    this.attachMessageHandler(panel.webview);
+    panel.onDidDispose(() => {
+      if (this.editorPanel === panel) {
+        this.editorPanel = undefined;
+      }
+    });
+  }
+
+  public openSchematicTab(): void {
+    if (this.schematicPanel) {
+      this.schematicPanel.reveal(vscode.ViewColumn.One);
+      this.postFullStateTo(this.schematicPanel.webview);
+      return;
+    }
+    const panel = vscode.window.createWebviewPanel(
+      "silleypoint.schematicTab",
+      "SilleyPoint Block Schematic",
+      vscode.ViewColumn.One,
+      {
+        enableScripts: true,
+        retainContextWhenHidden: true,
+        localResourceRoots: [vscode.Uri.joinPath(this.context.extensionUri, "media")],
+      }
+    );
+    this.schematicPanel = panel;
+    panel.webview.html = this.getHtml(panel.webview, "schematic-only");
+    this.attachMessageHandler(panel.webview);
+    panel.onDidDispose(() => {
+      if (this.schematicPanel === panel) {
+        this.schematicPanel = undefined;
+      }
+    });
+  }
+
+  public refreshWorkspaceScan(): void {
+    const wsRoot = this.getWorkspaceRoot();
+    const globalScan = scanWorkspaceDirectory(wsRoot, this.externalFiles);
+
+    // Pick initial preset cleanly when workspace hosts subprojects (e.g. examples/ sample designs)
+    if (globalScan.presets.length > 0) {
+      if (!this.activePresetId || !globalScan.presets.some((p) => p.id === this.activePresetId)) {
+        // Default to first runnable subproject unless root itself directly owns files
+        const rootPreset = globalScan.presets.find((p) => p.id === "__root__");
+        this.activePresetId = (rootPreset || globalScan.presets[0]).id;
+        void this.context.workspaceState.update(PRESET_STATE_KEY, this.activePresetId);
+      }
+    } else {
+      this.activePresetId = "";
+    }
+
+    const activePreset = globalScan.presets.find((p) => p.id === this.activePresetId);
+    const effectiveRoot = activePreset ? activePreset.rootDir : wsRoot;
+    const scopedScan =
+      activePreset && activePreset.id !== "__root__"
+        ? scanWorkspaceDirectory(effectiveRoot, this.externalFiles)
+        : globalScan;
+
+    this.scanResult = {
+      ...scopedScan,
+      workspaceRoot: wsRoot,
+      presets: globalScan.presets,
+      activePresetId: this.activePresetId,
+    };
+
+    const existingRtl = (this.config.rtlFiles || []).filter((f) => fs.existsSync(f));
+    if (existingRtl.length === 0 && !this.userClearedRtl) {
+      const profile = effectiveRoot ? loadProfileFile(effectiveRoot) : null;
+      if (profile) {
+        this.applySanitizedConfig(profile, false);
+      } else if (activePreset?.filelistPath) {
+        const parsed = parseFilelist(activePreset.filelistPath);
+        this.config.rtlFiles = orderSystemVerilogFiles(parsed.rtlFiles);
+        this.config.includeDirs = parsed.includeDirs;
+        this.config.libDirs = parsed.libDirs;
+        this.config.defines = parsed.defines;
+      } else {
+        this.config.rtlFiles = [...this.scanResult.rtlFiles];
+      }
+    } else if (existingRtl.length > 0) {
+      this.config.rtlFiles = orderSystemVerilogFiles(existingRtl);
+    }
+
+    const headerDirs = Array.from(new Set(this.scanResult.headerFiles.map((h) => path.dirname(h))));
+    for (const hd of headerDirs) {
+      if (!this.config.includeDirs.includes(hd)) {
+        this.config.includeDirs.push(hd);
+      }
+    }
+
+    const rtlSet = new Set(this.config.rtlFiles.map((f) => path.normalize(f).toLowerCase()));
+    const validMods = this.scanResult.modules.filter(
+      (m) => m.kind === "module" && rtlSet.has(path.normalize(m.filePath).toLowerCase())
+    );
+    if (!this.config.topModule || !validMods.some((m) => m.name === this.config.topModule)) {
+      const instantiated = new Set<string>();
+      for (const m of validMods) {
+        for (const inst of m.instantiatedModules || []) instantiated.add(inst);
+      }
+      const rootMod = validMods.find((m) => !instantiated.has(m.name)) || validMods[0];
+      if (rootMod) {
+        this.config.topModule = rootMod.name;
+      }
+    }
+
+    if (!this.config.testFilePath || !fs.existsSync(this.config.testFilePath)) {
+      const preferred =
+        this.scanResult.testFiles.find((t) => t.tests.length > 0) ||
+        this.scanResult.testFiles[0];
+      this.config.testFilePath = preferred?.filePath || "";
+    }
+
+    this.saveConfig();
+    this.recomputeValidation();
+    this.postMetaState();
+  }
+
+  private selectPreset(presetId: string): void {
+    const preset = this.scanResult.presets.find((p) => p.id === presetId);
+    if (!preset) return;
+    this.activePresetId = presetId;
+    this.userClearedRtl = false;
+    void this.context.workspaceState.update(PRESET_STATE_KEY, presetId);
+
+    this.config.rtlFiles = [];
+    this.config.includeDirs = [];
+    this.config.libDirs = [];
+    this.config.defines = [];
+    this.config.parameters = [];
+    this.config.topModule = "";
+    this.config.testFilePath = "";
+    this.config.testcase = "";
+
+    const prof = loadProfileFile(preset.rootDir);
+    if (prof) {
+      this.applySanitizedConfig(prof, false);
+    } else if (preset.filelistPath) {
+      const parsed = parseFilelist(preset.filelistPath);
+      this.config.rtlFiles = orderSystemVerilogFiles(parsed.rtlFiles);
+      this.config.includeDirs = parsed.includeDirs;
+      this.config.libDirs = parsed.libDirs;
+      this.config.defines = parsed.defines;
+    }
+
+    this.refreshWorkspaceScan();
+    this.analysis = null;
+    this.loadExistingAnalysis();
+    this.postMetaState();
+    this.postAnalysisState();
+  }
+
+  private recomputeValidation(): void {
+    this.validationIssues = validateProjectConfig(this.config, this.scanResult, "sim");
+  }
+
+  public async runHealthDoctor(showToast = true): Promise<void> {
+    const tmpRoot = path.join(this.context.globalStorageUri.fsPath, "doctor");
+    const projectRoot = this.getActiveProjectRoot() || this.getWorkspaceRoot() || undefined;
+    const report = await this.runner.runDoctor(tmpRoot, projectRoot);
+    this.doctorReport = report;
+    this.broadcast({ type: "doctorReport", report });
+
+    if (showToast) {
+      if (report.issues.length === 0) {
+        vscode.window.showInformationMessage(
+          `Toolchain OK — Verilator (${report.verilator_version}), cocotb ${report.cocotb_version}, pyuvm ${report.pyuvm_version}, VaporView ${report.vaporview_version}.`
+        );
+      } else {
+        vscode.window.showWarningMessage(
+          `Toolchain Doctor found ${report.issues.length} issue(s): ${report.issues[0]}`
+        );
+      }
+    }
+  }
+
+  public async runElaborate(): Promise<void> {
+    if (this.runner.isRunning()) {
+      vscode.window.showWarningMessage("A Verilator/simulation job is already running.");
+      return;
+    }
+
+    const elabIssues = validateProjectConfig(this.config, this.scanResult, "elaborate");
+    this.validationIssues = elabIssues;
+    this.postMetaState();
+    const fatal = elabIssues.find((i) => i.severity === "error");
+    if (fatal) {
+      vscode.window.showErrorMessage(`Cannot elaborate: ${fatal.message}`);
+      return;
+    }
+
+    await vscode.workspace.saveAll(false);
+    this.logs = [];
+    this.status = "running";
+    this.stage = "elaborating";
+    this.stageDetail = "Verilator lint & AST elaboration";
+    this.broadcast({ type: "clearLog" });
+    this.postMetaState();
+
+    const appendLine = (line: string) => {
+      this.logs.push(line);
+      if (this.logs.length > 4000) this.logs.shift();
+      this.broadcast({ type: "log", line });
+    };
+
+    const projectRoot = this.getActiveProjectRoot() || this.getWorkspaceRoot() || undefined;
+    const orderedRtl = orderSystemVerilogFiles(this.config.rtlFiles);
+    const res = await this.runner.run(
+      projectRoot,
+      { ...this.config, rtlFiles: orderedRtl },
+      "elaborate",
+      appendLine,
+      (st, detail) => {
+        this.stage = st;
+        this.stageDetail = detail || "";
+        this.broadcast({ type: "stageProgress", stage: st, detail: detail || "" });
+      }
+    );
+
+    this.lastResult = res;
+    this.diagnostics = res.diagnostics || [];
+    publishDiagnostics(this.diagCollection, this.diagnostics);
+
+    if (res.analysis) {
+      this.analysis = res.analysis;
+      this.analysisVersion++;
+    }
+    this.status = res.cancelled ? "stopped" : res.passed ? "pass" : "fail";
+    this.stage = res.passed ? "done" : "error";
+
+    const hasSchematic = Boolean(
+      this.analysis?.schematics && Object.keys(this.analysis.schematics).length > 0
+    );
+    const preferredTab = hasSchematic ? "schematic" : "console";
+    this.postMetaState(preferredTab);
+    this.postAnalysisState();
+
+    if (res.passed) {
+      vscode.window.setStatusBarMessage(
+        `Elaborated ${this.config.topModule} in ${res.durationSec.toFixed(2)}s`,
+        4000
+      );
+    } else {
+      vscode.window.showErrorMessage(
+        `Elaboration/Lint failed (${this.diagnostics.length} diagnostic(s)). Check Console.`
+      );
+    }
+  }
+
+  public async runSimulation(cleanBuild = false): Promise<void> {
+    if (this.runner.isRunning()) {
+      vscode.window.showWarningMessage("A simulation is already running.");
+      return;
+    }
+
+    const simIssues = validateProjectConfig(this.config, this.scanResult, "sim");
+    this.validationIssues = simIssues;
+    this.postMetaState();
+
+    const fatalNoTb = simIssues.find((i) => i.id === "no-tb");
+    if (fatalNoTb && this.config.topModule && simIssues.filter((i) => i.severity === "error").length === 1) {
+      const action = await vscode.window.showWarningMessage(
+        "No testbench (.py) is selected. Generate a starter pyuvm testbench now?",
+        "Generate pyuvm Testbench",
+        "Cancel"
+      );
+      if (action === "Generate pyuvm Testbench") {
+        await this.generateTestbench(this.config.topModule, "pyuvm");
+        this.recomputeValidation();
+      } else {
+        return;
+      }
+    }
+
+    const fatal = this.validationIssues.find((i) => i.severity === "error");
+    if (fatal) {
+      vscode.window.showErrorMessage(`Validation blocked run: ${fatal.message}`);
+      return;
+    }
+
+    await vscode.workspace.saveAll(false);
+
+    this.logs = [];
+    this.status = "running";
+    this.stage = "verilating";
+    this.stageDetail = "Preparing build";
+    this.vaporviewSync = {
+      status: "idle",
+      message: "Pending simulation completion...",
+      addedCount: 0,
+      preservedCount: 0,
+    };
+    this.broadcast({ type: "clearLog" });
+    this.postMetaState("console");
+
+    const appendLine = (line: string) => {
+      this.logs.push(line);
+      if (this.logs.length > 4000) this.logs.shift();
+      this.broadcast({ type: "log", line });
+    };
+
+    const projectRoot = this.getActiveProjectRoot() || this.getWorkspaceRoot() || undefined;
+    const orderedRtl = orderSystemVerilogFiles(this.config.rtlFiles);
+    const runCfg: SimulationConfig = { ...this.config, rtlFiles: orderedRtl, cleanBuild };
+    const result = await this.runner.run(
+      projectRoot,
+      runCfg,
+      "sim",
+      appendLine,
+      (st, detail) => {
+        this.stage = st;
+        this.stageDetail = detail || "";
+        this.broadcast({ type: "stageProgress", stage: st, detail: detail || "" });
+      }
+    );
+
+    this.lastResult = result;
+    this.diagnostics = result.diagnostics || [];
+    publishDiagnostics(this.diagCollection, this.diagnostics);
+
+    if (result.analysis) {
+      this.analysis = result.analysis;
+      this.analysisVersion++;
+    }
+    this.status = result.cancelled ? "stopped" : result.passed ? "pass" : "fail";
+
+    const testMod = this.config.testFilePath
+      ? path.basename(this.config.testFilePath, ".py")
+      : "test";
+    const passCount = result.testResults.filter((t) => t.status === "pass").length;
+    const failCount = result.testResults.filter((t) => t.status === "fail").length;
+
+    const entry: RunHistoryEntry = {
+      id: `${Date.now()}`,
+      timestamp: new Date().toLocaleTimeString(),
+      topModule: this.config.topModule,
+      testModule: testMod,
+      testcase: this.config.testcase,
+      passed: result.passed,
+      total: result.testResults.length,
+      failures: failCount,
+      durationSec: result.durationSec,
+      waveformPath: result.waveformPath,
+      resultsXmlPath: result.resultsXmlPath,
+    };
+
+    this.history = [entry, ...this.history].slice(0, 12);
+    await this.context.workspaceState.update(HISTORY_STATE_KEY, this.history);
+
+    if (result.waveformPath && this.config.autoOpenVaporView) {
+      this.stage = "vaporview";
+      this.stageDetail = "Syncing grouped netlist to VaporView";
+      this.broadcast({ type: "stageProgress", stage: "vaporview", detail: this.stageDetail });
+
+      const syncRes = await openAndPopulateVaporView({
+        waveformPath: result.waveformPath,
+        sessionFilePath: result.vaporviewSessionPath,
+        topModule: this.config.topModule,
+        relevantNets: this.analysis?.relevant_nets || [],
+        autoPopulate: this.config.autoPopulateNets,
+        preserveCustomNets: this.config.preserveCustomNets,
+        forcePopulate: true,
+      });
+      this.vaporviewSync = syncRes;
+      appendLine(`[VAPORVIEW] ${syncRes.message}`);
+      void this.attachVaporViewMarkerWatcher();
+
+      if (syncRes.status === "failed") {
+        vscode.window.showWarningMessage(syncRes.message);
+      }
+    }
+
+    this.stage = result.passed ? "done" : "error";
+    const hasSchematic = Boolean(
+      this.analysis?.schematics && Object.keys(this.analysis.schematics).length > 0
+    );
+    const preferredTab =
+      !result.passed && !result.cancelled ? "console" : hasSchematic ? "schematic" : "console";
+
+    this.postMetaState(preferredTab);
+    this.postAnalysisState();
+
+    if (result.cancelled) {
+      vscode.window.showInformationMessage("Simulation stopped.");
+    } else if (result.timedOut) {
+      vscode.window.showErrorMessage(`Simulation timed out after ${this.config.timeoutSec}s.`);
+    } else if (result.passed) {
+      vscode.window.showInformationMessage(
+        `Simulation PASSED (${passCount}/${result.testResults.length} tests in ${result.durationSec.toFixed(2)}s).`
+      );
+    } else {
+      vscode.window.showErrorMessage(
+        `Simulation FAILED (${failCount} failed). Click a failure timestamp to jump VaporView.`
+      );
+    }
+  }
+
+  public stopSimulation(): void {
+    if (this.runner.isRunning()) {
+      this.runner.stop();
+      this.status = "stopped";
+      this.stage = "idle";
+      this.postMetaState();
+    }
+  }
+
+  public async reapplyNetsToVaporView(): Promise<void> {
+    const wavePath = this.findLatestWaveformPath();
+    if (!wavePath) {
+      vscode.window.showInformationMessage("No waveform file found yet. Run a simulation first.");
+      return;
+    }
+    const sessPath = path.join(path.dirname(wavePath), "dump.vaporview.json");
+    const outcome = await openAndPopulateVaporView({
+      waveformPath: wavePath,
+      sessionFilePath: fs.existsSync(sessPath) ? sessPath : undefined,
+      topModule: this.config.topModule,
+      relevantNets: this.analysis?.relevant_nets || [],
+      autoPopulate: true,
+      preserveCustomNets: this.config.preserveCustomNets,
+      forcePopulate: true,
+    });
+    this.vaporviewSync = outcome;
+    this.postMetaState();
+    if (outcome.status === "failed") {
+      vscode.window.showWarningMessage(outcome.message);
+    } else {
+      vscode.window.showInformationMessage(outcome.message);
+    }
+  }
+
+  public async openLatestWaveform(): Promise<void> {
+    const wavePath = this.findLatestWaveformPath();
+    if (!wavePath) {
+      vscode.window.showInformationMessage(
+        "No waveform file (.fst or .vcd) found yet. Run a simulation first."
+      );
+      return;
+    }
+    const sessPath = path.join(path.dirname(wavePath), "dump.vaporview.json");
+    const outcome = await openAndPopulateVaporView({
+      waveformPath: wavePath,
+      sessionFilePath: fs.existsSync(sessPath) ? sessPath : undefined,
+      topModule: this.config.topModule,
+      relevantNets: this.analysis?.relevant_nets || [],
+      autoPopulate: this.config.autoPopulateNets,
+      preserveCustomNets: this.config.preserveCustomNets,
+      forcePopulate: true,
+    });
+    this.vaporviewSync = outcome;
+    this.postMetaState();
+    void this.attachVaporViewMarkerWatcher();
+  }
+
+  private findLatestWaveformPath(): string | undefined {
+    if (this.lastResult?.waveformPath && fs.existsSync(this.lastResult.waveformPath)) {
+      return this.lastResult.waveformPath;
+    }
+    const root = this.getActiveProjectRoot() || this.getWorkspaceRoot();
+    if (root) {
+      for (const name of ["dump.fst", "dump.vcd"]) {
+        const candidate = path.join(root, "sim_out", name);
+        if (fs.existsSync(candidate)) {
+          return candidate;
+        }
+      }
+    }
+    return undefined;
+  }
+
+  private isAuthorizedFilePath(candidate: string): boolean {
+    if (!candidate || typeof candidate !== "string" || candidate.includes("\0")) {
+      return false;
+    }
+    const norm = path.normalize(path.resolve(candidate)).toLowerCase();
+    const roots = [
+      this.getWorkspaceRoot(),
+      this.getActiveProjectRoot(),
+      this.context.globalStorageUri.fsPath,
+    ]
+      .filter(Boolean)
+      .map((r) => path.normalize(path.resolve(r)).toLowerCase() + path.sep);
+
+    if (roots.some((r) => norm.startsWith(r) || norm + path.sep === r)) {
+      return true;
+    }
+
+    const explicit = new Set(
+      [
+        ...(this.config.rtlFiles || []),
+        ...(this.config.includeDirs || []),
+        this.config.testFilePath,
+        ...this.externalFiles,
+        ...this.history.map((h) => h.waveformPath || ""),
+      ]
+        .filter(Boolean)
+        .map((p) => path.normalize(path.resolve(p)).toLowerCase())
+    );
+    return explicit.has(norm);
+  }
+
+  private applySanitizedConfig(raw: unknown, persist = true): void {
+    if (!raw || typeof raw !== "object" || Array.isArray(raw)) return;
+    const obj = raw as Record<string, unknown>;
+    const strArr = (v: unknown) =>
+      Array.isArray(v) ? v.filter((x): x is string => typeof x === "string" && x.length > 0 && !x.includes("\0")) : undefined;
+
+    const rtl = strArr(obj.rtlFiles);
+    if (rtl !== undefined) this.config.rtlFiles = rtl;
+    const inc = strArr(obj.includeDirs);
+    if (inc !== undefined) this.config.includeDirs = inc;
+    const lib = strArr(obj.libDirs);
+    if (lib !== undefined) this.config.libDirs = lib;
+    const libExts = strArr(obj.libExts);
+    if (libExts !== undefined) this.config.libExts = libExts;
+    const defs = strArr(obj.defines);
+    if (defs !== undefined) this.config.defines = defs;
+    const params = strArr(obj.parameters);
+    if (params !== undefined) this.config.parameters = params;
+    const extraArgs = strArr(obj.extraVerilatorArgs);
+    if (extraArgs !== undefined) this.config.extraVerilatorArgs = extraArgs;
+    const plus = strArr(obj.plusargs);
+    if (plus !== undefined) this.config.plusargs = plus;
+
+    if (typeof obj.topModule === "string") this.config.topModule = obj.topModule.trim();
+    if (typeof obj.testFilePath === "string" && !obj.testFilePath.includes("\0")) {
+      this.config.testFilePath = obj.testFilePath;
+    }
+    if (typeof obj.testcase === "string") this.config.testcase = obj.testcase.trim();
+    if (obj.traceFormat === "fst" || obj.traceFormat === "vcd" || obj.traceFormat === "none") {
+      this.config.traceFormat = obj.traceFormat;
+    }
+    if (typeof obj.traceStructs === "boolean") this.config.traceStructs = obj.traceStructs;
+    if (typeof obj.timing === "boolean") this.config.timing = obj.timing;
+    if (typeof obj.noFatal === "boolean") this.config.noFatal = obj.noFatal;
+    if (typeof obj.timescale === "string") this.config.timescale = obj.timescale.trim() || "1ns/1ps";
+    if (typeof obj.seed === "string") this.config.seed = obj.seed.trim();
+    if (typeof obj.timeoutSec === "number" && Number.isFinite(obj.timeoutSec)) {
+      this.config.timeoutSec = Math.max(0, Math.min(3600, Math.round(obj.timeoutSec)));
+    }
+    if (typeof obj.maxSignals === "number" && Number.isFinite(obj.maxSignals)) {
+      this.config.maxSignals = Math.max(5, Math.min(300, Math.round(obj.maxSignals)));
+    }
+    if (typeof obj.autoOpenVaporView === "boolean") this.config.autoOpenVaporView = obj.autoOpenVaporView;
+    if (typeof obj.autoPopulateNets === "boolean") this.config.autoPopulateNets = obj.autoPopulateNets;
+    if (typeof obj.preserveCustomNets === "boolean") this.config.preserveCustomNets = obj.preserveCustomNets;
+
+    if (persist) {
+      this.saveConfig();
+    }
+  }
+
+  private async importLocalFiles(
+    items: Array<{ name: string; srcPath?: string; content?: string }>,
+    fromDialog: boolean
+  ): Promise<void> {
+    if (!items || items.length === 0) return;
+
+    const baseRoot =
+      this.getActiveProjectRoot() ||
+      this.getWorkspaceRoot() ||
+      path.join(this.context.globalStorageUri.fsPath, "uploaded_project");
+    const rootNorm = path.normalize(path.resolve(baseRoot)).toLowerCase() + path.sep;
+
+    const hasExternalOnDisk = items.some(
+      (i) => i.srcPath && fs.existsSync(i.srcPath) && !path.normalize(path.resolve(i.srcPath)).toLowerCase().startsWith(rootNorm)
+    );
+    const hasMemoryOnly = items.some((i) => !i.srcPath || !fs.existsSync(i.srcPath));
+
+    let copyIntoProject = !hasExternalOnDisk || hasMemoryOnly;
+    if (hasExternalOnDisk && fromDialog) {
+      const modePick = await vscode.window.showQuickPick(
+        [
+          {
+            label: "Copy into Project Folder (Recommended)",
+            detail: `Copies into ${path.basename(baseRoot)}/{rtl,inc,tb} for isolated builds`,
+            copy: true,
+          },
+          {
+            label: "Reference in Place (Link PC Path)",
+            detail: "Reads files directly from their current folder on your PC",
+            copy: false,
+          },
+        ],
+        { placeHolder: "How should uploaded files outside the project be imported?" }
+      );
+      if (!modePick) return;
+      copyIntoProject = modePick.copy;
+    }
+
+    let conflictPolicy: "ask" | "overwrite" | "rename" | "skip" = "ask";
+    const nextRtl = new Set(this.config.rtlFiles);
+    let lastPy = "";
+    const filelistWarnings: string[] = [];
+
+    const resolveTargetDest = (fileName: string, ext: string) => {
+      const safe = sanitizeUploadFilename(fileName);
+      const subDir =
+        ext === ".py"
+          ? "tb"
+          : ext === ".svh" || ext === ".vh"
+          ? "inc"
+          : ext === ".f"
+          ? "."
+          : "rtl";
+      const destDir = path.join(baseRoot, subDir);
+      fs.mkdirSync(destDir, { recursive: true });
+      return { destDir, candidate: path.join(destDir, safe), safe };
+    };
+
+    const uniqueRenamed = (dir: string, filename: string): string => {
+      const ext = path.extname(filename);
+      const stem = path.basename(filename, ext);
+      let idx = 1;
+      let cand = path.join(dir, `${stem}_${idx}${ext}`);
+      while (fs.existsSync(cand)) {
+        idx++;
+        cand = path.join(dir, `${stem}_${idx}${ext}`);
+      }
+      return cand;
+    };
+
+    for (const item of items) {
+      const ext = path.extname(item.name).toLowerCase();
+      if (![".v", ".sv", ".svh", ".vh", ".vlt", ".py", ".f"].includes(ext)) {
+        vscode.window.showWarningMessage(
+          `Skipped unsupported file '${item.name}'. Allowed: .v, .sv, .svh, .vh, .vlt, .py, .f`
+        );
+        continue;
+      }
+
+      let finalPath = "";
+      const existsOnDisk = item.srcPath && fs.existsSync(item.srcPath);
+      const alreadyInsideRoot =
+        existsOnDisk &&
+        path.normalize(path.resolve(item.srcPath!)).toLowerCase().startsWith(rootNorm);
+
+      if (alreadyInsideRoot || (!copyIntoProject && existsOnDisk)) {
+        finalPath = item.srcPath!;
+        if (!alreadyInsideRoot && !this.externalFiles.includes(finalPath)) {
+          this.externalFiles.push(finalPath);
+        }
+      } else {
+        const { destDir, candidate, safe } = resolveTargetDest(item.name, ext);
+        let targetPath = candidate;
+        if (fs.existsSync(targetPath)) {
+          if (conflictPolicy === "ask") {
+            const pick = await vscode.window.showWarningMessage(
+              `'${safe}' already exists in ${path.basename(destDir)}/. How would you like to handle conflicts?`,
+              { modal: true },
+              "Overwrite",
+              "Rename Copy",
+              "Skip",
+              "Overwrite All",
+              "Skip All"
+            );
+            if (!pick) break;
+            if (pick === "Overwrite All") conflictPolicy = "overwrite";
+            else if (pick === "Skip All") {
+              conflictPolicy = "skip";
+              continue;
+            } else if (pick === "Skip") continue;
+            else if (pick === "Rename Copy") targetPath = uniqueRenamed(destDir, safe);
+          } else if ((conflictPolicy as string) === "rename") {
+            targetPath = uniqueRenamed(destDir, safe);
+          } else if (conflictPolicy === "skip") {
+            continue;
+          }
+        }
+
+        if (existsOnDisk) {
+          fs.copyFileSync(item.srcPath!, targetPath);
+        } else {
+          fs.writeFileSync(targetPath, item.content || "", "utf-8");
+        }
+        finalPath = targetPath;
+      }
+
+      if (ext === ".v" || ext === ".sv" || ext === ".vlt") {
+        nextRtl.add(finalPath);
+      } else if (ext === ".svh" || ext === ".vh") {
+        const incDir = path.dirname(finalPath);
+        if (!this.config.includeDirs.includes(incDir)) {
+          this.config.includeDirs.push(incDir);
+        }
+      } else if (ext === ".py") {
+        lastPy = finalPath;
+      } else if (ext === ".f") {
+        const parsed = parseFilelist(finalPath);
+        filelistWarnings.push(...parsed.warnings);
+        for (const r of parsed.rtlFiles) {
+          nextRtl.add(r);
+          if (!path.normalize(path.resolve(r)).toLowerCase().startsWith(rootNorm)) {
+            if (!this.externalFiles.includes(r)) this.externalFiles.push(r);
+          }
+        }
+        this.config.includeDirs = Array.from(
+          new Set([...this.config.includeDirs, ...parsed.includeDirs])
+        );
+        this.config.libDirs = Array.from(
+          new Set([...(this.config.libDirs || []), ...parsed.libDirs])
+        );
+        this.config.defines = Array.from(new Set([...this.config.defines, ...parsed.defines]));
+      }
+    }
+
+    await this.context.workspaceState.update(EXTERNAL_FILES_STATE_KEY, this.externalFiles);
+    this.config.rtlFiles = orderSystemVerilogFiles(Array.from(nextRtl));
+    if (lastPy) {
+      this.config.testFilePath = lastPy;
+      this.config.testcase = "";
+    }
+    this.saveConfig();
+    this.refreshWorkspaceScan();
+
+    if (filelistWarnings.length > 0) {
+      vscode.window.showWarningMessage(`Filelist warnings: ${filelistWarnings[0]}`);
+    }
+  }
+
+  private async uploadFilesFromPc(): Promise<void> {
+    const picked = await vscode.window.showOpenDialog({
+      canSelectMany: true,
+      filters: {
+        "HDL / Testbench / Filelist": ["v", "sv", "vh", "svh", "vlt", "py", "f"],
+        "All Files": ["*"],
+      },
+      openLabel: "Upload Files to SilleyPoint",
+    });
+    if (!picked || picked.length === 0) return;
+
+    await this.importLocalFiles(
+      picked.map((u) => ({ name: path.basename(u.fsPath), srcPath: u.fsPath })),
+      true
+    );
+  }
+
+  private async uploadFolderFromPc(): Promise<void> {
+    const picked = await vscode.window.showOpenDialog({
+      canSelectFiles: false,
+      canSelectFolders: true,
+      canSelectMany: false,
+      openLabel: "Upload RTL/TB Folder",
+    });
+    if (!picked || picked.length === 0) return;
+
+    const folderScan = scanWorkspaceDirectory(picked[0].fsPath);
+    const allFiles = [
+      ...folderScan.rtlFiles,
+      ...folderScan.headerFiles,
+      ...folderScan.pythonFiles,
+    ];
+    if (allFiles.length === 0) {
+      vscode.window.showWarningMessage(
+        `No .v, .sv, .vh, .svh, or .py files found inside ${path.basename(picked[0].fsPath)}.`
+      );
+      return;
+    }
+    await this.importLocalFiles(
+      allFiles.map((fp) => ({ name: path.basename(fp), srcPath: fp })),
+      true
+    );
+  }
+
+  private async generateTestbench(
+    topModuleName: string,
+    framework: "pyuvm" | "cocotb"
+  ): Promise<void> {
+    const mod = this.scanResult.modules.find((m) => m.name === topModuleName && m.kind !== "package");
+    if (!mod) {
+      vscode.window.showErrorMessage(`Could not find module definition for '${topModuleName}'.`);
+      return;
+    }
+
+    const baseRoot =
+      this.getActiveProjectRoot() ||
+      this.getWorkspaceRoot() ||
+      path.dirname(path.dirname(mod.filePath));
+    const tbDir = path.join(baseRoot, "tb");
+    fs.mkdirSync(tbDir, { recursive: true });
+    const targetPath = path.join(tbDir, `test_${mod.name}.py`);
+
+    if (fs.existsSync(targetPath)) {
+      const choice = await vscode.window.showWarningMessage(
+        `${path.basename(targetPath)} already exists. Overwrite it?`,
+        "Overwrite",
+        "Cancel"
+      );
+      if (choice !== "Overwrite") return;
+    }
+
+    const code = generateStarterTestbench(mod, framework);
+    fs.writeFileSync(targetPath, code, "utf-8");
+
+    this.config.testFilePath = targetPath;
+    this.config.testcase = "";
+    this.refreshWorkspaceScan();
+
+    const doc = await vscode.workspace.openTextDocument(targetPath);
+    await vscode.window.showTextDocument(doc, vscode.ViewColumn.One);
+    vscode.window.showInformationMessage(
+      `Generated ${framework} starter testbench: ${path.basename(targetPath)}`
+    );
+  }
+
+  public installToolchain(): void {
+    const vsCfg = vscode.workspace.getConfiguration("silleypoint");
+    const distro = vsCfg.get<string>("wslDistro", "Ubuntu") || "Ubuntu";
+    const setupScriptHost = path.join(this.context.extensionPath, "resources", "setup_toolchain.sh");
+    if (!fs.existsSync(setupScriptHost)) {
+      vscode.window.showErrorMessage("Bundled setup_toolchain.sh was not found in extension resources.");
+      return;
+    }
+    const rustDirHost = path.join(this.context.extensionPath, "rust", "verif-analyzer");
+    const setupWsl = hostToWslPath(setupScriptHost);
+    const rustWsl = fs.existsSync(rustDirHost) ? hostToWslPath(rustDirHost) : "";
+
+    const term = isWindowsHost()
+      ? vscode.window.createTerminal({
+          name: "SilleyPoint Toolchain Setup",
+          shellPath: "wsl.exe",
+          shellArgs: ["-d", distro, "-e", "bash", setupWsl, rustWsl],
+        })
+      : vscode.window.createTerminal({
+          name: "SilleyPoint Toolchain Setup",
+          shellPath: "bash",
+          shellArgs: [setupScriptHost, fs.existsSync(rustDirHost) ? rustDirHost : ""],
+        });
+    term.show();
+    vscode.window.showInformationMessage(
+      "Running SilleyPoint toolchain setup in integrated terminal. Click Refresh/Doctor when finished."
+    );
+  }
+
+  private async loadBuiltinDemo(demoName: "sample_fifo_uvm" | "sample_axi_router"): Promise<void> {
+    const srcDir = path.join(this.context.extensionPath, "resources", "demos", demoName);
+    if (!fs.existsSync(srcDir)) {
+      vscode.window.showErrorMessage(`Bundled demo '${demoName}' was not found.`);
+      return;
+    }
+
+    let destParent = this.getWorkspaceRoot();
+    if (!destParent) {
+      const picked = await vscode.window.showOpenDialog({
+        canSelectFiles: false,
+        canSelectFolders: true,
+        canSelectMany: false,
+        openLabel: `Place '${demoName}' Here`,
+      });
+      if (!picked || picked.length === 0) return;
+      destParent = picked[0].fsPath;
+    }
+
+    const destDir = path.join(destParent, demoName);
+    if (fs.existsSync(destDir)) {
+      const pick = await vscode.window.showWarningMessage(
+        `Folder '${demoName}' already exists in ${path.basename(destParent)}. Overwrite demo files?`,
+        { modal: true },
+        "Overwrite",
+        "Cancel"
+      );
+      if (pick !== "Overwrite") return;
+    }
+
+    const copyRecursive = (src: string, dst: string) => {
+      fs.mkdirSync(dst, { recursive: true });
+      for (const entry of fs.readdirSync(src, { withFileTypes: true })) {
+        const s = path.join(src, entry.name);
+        const d = path.join(dst, entry.name);
+        if (entry.isDirectory()) {
+          copyRecursive(s, d);
+        } else {
+          fs.copyFileSync(s, d);
+        }
+      }
+    };
+    copyRecursive(srcDir, destDir);
+
+    this.userClearedRtl = false;
+    this.activePresetId = demoName;
+    void this.context.workspaceState.update(PRESET_STATE_KEY, demoName);
+    this.config.rtlFiles = [];
+    this.config.includeDirs = [];
+    this.config.testFilePath = "";
+    this.config.topModule = "";
+
+    const demoScan = scanWorkspaceDirectory(destDir);
+    if (demoScan.rtlFiles.length > 0 && !this.getWorkspaceRoot()) {
+      for (const f of [...demoScan.rtlFiles, ...demoScan.pythonFiles]) {
+        if (!this.externalFiles.includes(f)) this.externalFiles.push(f);
+      }
+      await this.context.workspaceState.update(EXTERNAL_FILES_STATE_KEY, this.externalFiles);
+    }
+
+    this.refreshWorkspaceScan();
+    if (demoScan.presets.length > 0 || demoName === "sample_axi_router" || demoName === "sample_fifo_uvm") {
+      this.selectPreset(demoName);
+    }
+    vscode.window.showInformationMessage(
+      `Loaded '${demoName}' demo. Click Play (Run Simulation) or Elaborate to inspect!`
+    );
+  }
+
+  private async saveSchematicExport(
+    format: "svg" | "png",
+    defaultName: string,
+    data: string
+  ): Promise<void> {
+    if (!data || typeof data !== "string") return;
+    const baseRoot = this.getActiveProjectRoot() || this.getWorkspaceRoot() || process.cwd();
+    const safeStem = sanitizeUploadFilename(defaultName).replace(/\.[^.]+$/, "") || "schematic";
+    const uri = await vscode.window.showSaveDialog({
+      defaultUri: vscode.Uri.file(path.join(baseRoot, `${safeStem}.${format}`)),
+      filters: format === "svg" ? { "SVG Vector": ["svg"] } : { "PNG Image": ["png"] },
+      saveLabel: `Export Schematic (${format.toUpperCase()})`,
+    });
+    if (!uri) return;
+
+    if (format === "svg") {
+      fs.writeFileSync(uri.fsPath, data, "utf-8");
+    } else {
+      const m = data.match(/^data:image\/png;base64,(.+)$/);
+      if (!m) {
+        vscode.window.showErrorMessage("Invalid PNG export payload.");
+        return;
+      }
+      fs.writeFileSync(uri.fsPath, Buffer.from(m[1], "base64"));
+    }
+    vscode.window.showInformationMessage(`Exported schematic: ${path.basename(uri.fsPath)}`);
+  }
+
+  private attachMessageHandler(webview: vscode.Webview): void {
+    webview.onDidReceiveMessage(async (msg) => {
+      if (!msg || typeof msg.type !== "string") return;
+
+      switch (msg.type) {
+        case "ready":
+          this.postFullStateTo(webview);
+          break;
+        case "updateConfig":
+          this.applySanitizedConfig(msg.config, true);
+          this.recomputeValidation();
+          this.broadcast({ type: "validation", issues: this.validationIssues });
+          break;
+        case "elaborate":
+          await this.runElaborate();
+          break;
+        case "runSimulation":
+          await this.runSimulation(Boolean(msg.cleanBuild));
+          break;
+        case "stopSimulation":
+          this.stopSimulation();
+          break;
+        case "runDoctor":
+          await this.runHealthDoctor(true);
+          break;
+        case "openSchematicTab":
+          this.openSchematicTab();
+          break;
+        case "openWorkbenchTab":
+          this.openInEditorTab();
+          break;
+        case "selectPreset":
+          if (typeof msg.presetId === "string") {
+            this.selectPreset(msg.presetId);
+          }
+          break;
+        case "saveProfile": {
+          const root = this.getActiveProjectRoot() || this.getWorkspaceRoot();
+          if (!root) {
+            vscode.window.showWarningMessage("Open a workspace folder before saving a .silleypoint.json profile.");
+            return;
+          }
+          const savedPath = saveProfileFile(root, this.config);
+          vscode.window.showInformationMessage(`Saved project profile: ${path.basename(savedPath)}`);
+          break;
+        }
+        case "installToolchain":
+          this.installToolchain();
+          break;
+        case "loadDemo": {
+          const demoId = msg.demoId === "sample_fifo_uvm" ? "sample_fifo_uvm" : "sample_axi_router";
+          await this.loadBuiltinDemo(demoId);
+          break;
+        }
+        case "saveSchematicExport": {
+          const fmt = msg.format === "png" ? "png" : "svg";
+          const name = typeof msg.defaultName === "string" ? msg.defaultName : "schematic";
+          const data = typeof msg.data === "string" ? msg.data : "";
+          await this.saveSchematicExport(fmt, name, data);
+          break;
+        }
+        case "quickFix": {
+          switch (msg.quickFixId) {
+            case "enableTiming":
+              this.config.timing = true;
+              this.saveConfig();
+              this.recomputeValidation();
+              this.postMetaState();
+              break;
+            case "generateTb":
+              if (this.config.topModule) {
+                await this.generateTestbench(this.config.topModule, "pyuvm");
+              }
+              break;
+            case "rescan":
+              this.refreshWorkspaceScan();
+              break;
+            case "uploadFiles":
+              await this.uploadFilesFromPc();
+              break;
+            case "loadDemoRouter":
+              await this.loadBuiltinDemo("sample_axi_router");
+              break;
+            case "loadDemoFifo":
+              await this.loadBuiltinDemo("sample_fifo_uvm");
+              break;
+            case "addIncludeDir": {
+              const picked = await vscode.window.showOpenDialog({
+                canSelectFiles: false,
+                canSelectFolders: true,
+                canSelectMany: true,
+                openLabel: "Select Include Directory",
+              });
+              if (picked && picked.length > 0) {
+                this.config.includeDirs = Array.from(
+                  new Set([...this.config.includeDirs, ...picked.map((u) => u.fsPath)])
+                );
+                this.saveConfig();
+                this.recomputeValidation();
+                this.postMetaState();
+              }
+              break;
+            }
+            case "autoSelectTop": {
+              const sel = new Set(this.config.rtlFiles.map((f) => path.normalize(f).toLowerCase()));
+              const cand = this.scanResult.modules.find(
+                (m) => m.kind === "module" && sel.has(path.normalize(m.filePath).toLowerCase())
+              );
+              if (cand) {
+                this.config.topModule = cand.name;
+                this.saveConfig();
+                this.recomputeValidation();
+                this.postMetaState();
+              }
+              break;
+            }
+          }
+          break;
+        }
+        case "openWaveform":
+          if (typeof msg.path === "string" && msg.path.length > 0) {
+            if (this.isAuthorizedFilePath(msg.path) && fs.existsSync(msg.path)) {
+              const sessPath = path.join(path.dirname(msg.path), "dump.vaporview.json");
+              const outcome = await openAndPopulateVaporView({
+                waveformPath: msg.path,
+                sessionFilePath: fs.existsSync(sessPath) ? sessPath : undefined,
+                topModule: this.config.topModule,
+                relevantNets: this.analysis?.relevant_nets || [],
+                autoPopulate: this.config.autoPopulateNets,
+                preserveCustomNets: this.config.preserveCustomNets,
+                forcePopulate: true,
+              });
+              this.vaporviewSync = outcome;
+              this.postMetaState();
+            }
+          } else {
+            await this.openLatestWaveform();
+          }
+          break;
+        case "reapplyNets":
+          await this.reapplyNetsToVaporView();
+          break;
+        case "jumpToTime": {
+          const wavePath = this.findLatestWaveformPath();
+          const tNs = Number(msg.timeNs);
+          const sNs = msg.startNs !== undefined ? Number(msg.startNs) : undefined;
+          if (!wavePath) {
+            vscode.window.showInformationMessage("No waveform file available yet. Run simulation with FST/VCD enabled.");
+            return;
+          }
+          if (Number.isFinite(tNs)) {
+            const ok = await jumpVaporViewToTime(wavePath, tNs, sNs);
+            if (!ok) {
+              vscode.window.showWarningMessage(`Unable to jump VaporView cursor to ${tNs} ns.`);
+            }
+          }
+          break;
+        }
+        case "setActiveScope":
+          if (typeof msg.scopeId === "string") {
+            this.currentSchematicScopeId = msg.scopeId;
+          }
+          break;
+        case "addNetToVaporView": {
+          const wavePath = this.findLatestWaveformPath();
+          if (!wavePath) {
+            vscode.window.showInformationMessage("Run a simulation first to view signals in VaporView.");
+            return;
+          }
+          if (typeof msg.instancePath !== "string" || !msg.instancePath) return;
+          const colorMap: Record<string, string> = {
+            clock: "blue",
+            reset: "orange",
+            fsm: "purple",
+            control: "custom3",
+            bus: "green",
+          };
+          const ok = await addNetToVaporView(wavePath, msg.instancePath, colorMap[String(msg.kind)]);
+          if (ok) {
+            vscode.window.setStatusBarMessage(`Added ${msg.instancePath} to VaporView`, 3000);
+          } else {
+            vscode.window.showWarningMessage(`Could not resolve ${msg.instancePath} in VaporView.`);
+          }
+          break;
+        }
+        case "toggleNetSelection":
+          if (this.analysis?.relevant_nets && typeof msg.instancePath === "string") {
+            const net = this.analysis.relevant_nets.find((n) => n.instance_path === msg.instancePath);
+            if (net && !net.pinned) {
+              net.selected = Boolean(msg.selected);
+              this.analysis.selected_count = this.analysis.relevant_nets.filter((n) => n.selected).length;
+            }
+          }
+          break;
+        case "reorderRtl":
+          if (typeof msg.filePath === "string") {
+            const idx = this.config.rtlFiles.indexOf(msg.filePath);
+            if (idx >= 0) {
+              const targetIdx = msg.direction === "up" ? idx - 1 : idx + 1;
+              if (targetIdx >= 0 && targetIdx < this.config.rtlFiles.length) {
+                const copy = [...this.config.rtlFiles];
+                const [item] = copy.splice(idx, 1);
+                copy.splice(targetIdx, 0, item);
+                this.config.rtlFiles = copy;
+                this.saveConfig();
+                this.postMetaState();
+              }
+            }
+          }
+          break;
+        case "toggleRtlFile":
+          if (typeof msg.filePath === "string") {
+            const set = new Set(this.config.rtlFiles);
+            if (msg.checked) {
+              if (fs.existsSync(msg.filePath)) set.add(msg.filePath);
+            } else {
+              set.delete(msg.filePath);
+            }
+            this.config.rtlFiles = orderSystemVerilogFiles(Array.from(set));
+            this.userClearedRtl = this.config.rtlFiles.length === 0;
+            this.saveConfig();
+            this.recomputeValidation();
+            this.postMetaState();
+          }
+          break;
+        case "removeRtl":
+          if (typeof msg.filePath === "string") {
+            this.config.rtlFiles = this.config.rtlFiles.filter((f) => f !== msg.filePath);
+            this.externalFiles = this.externalFiles.filter((f) => f !== msg.filePath);
+            this.userClearedRtl = this.config.rtlFiles.length === 0;
+            await this.context.workspaceState.update(EXTERNAL_FILES_STATE_KEY, this.externalFiles);
+            this.saveConfig();
+            this.refreshWorkspaceScan();
+          }
+          break;
+        case "rescan":
+          this.userClearedRtl = false;
+          this.refreshWorkspaceScan();
+          break;
+        case "openSettings":
+          await vscode.commands.executeCommand("workbench.action.openSettings", "silleypoint");
+          break;
+        case "openFile":
+          if (typeof msg.filePath === "string" && this.isAuthorizedFilePath(msg.filePath) && fs.existsSync(msg.filePath)) {
+            const doc = await vscode.workspace.openTextDocument(msg.filePath);
+            await vscode.window.showTextDocument(doc, vscode.ViewColumn.One);
+          }
+          break;
+        case "openLocation": {
+          if (typeof msg.filePath !== "string") return;
+          const vsCfg = vscode.workspace.getConfiguration("silleypoint");
+          const distro = vsCfg.get<string>("wslDistro", "Ubuntu") || "Ubuntu";
+          const hostPath = wslToHostPath(msg.filePath, distro);
+          if (this.isAuthorizedFilePath(hostPath) && fs.existsSync(hostPath)) {
+            const doc = await vscode.workspace.openTextDocument(hostPath);
+            const line = Math.max(0, (Number(msg.line) || 1) - 1);
+            const pos = new vscode.Position(line, 0);
+            await vscode.window.showTextDocument(doc, {
+              viewColumn: vscode.ViewColumn.One,
+              selection: new vscode.Range(pos, pos),
+            });
+          }
+          break;
+        }
+        case "uploadFiles":
+          await this.uploadFilesFromPc();
+          break;
+        case "uploadFolder":
+          await this.uploadFolderFromPc();
+          break;
+        case "addIncludeDir": {
+          const picked = await vscode.window.showOpenDialog({
+            canSelectFiles: false,
+            canSelectFolders: true,
+            canSelectMany: true,
+            openLabel: "Select Include Directory",
+          });
+          if (picked && picked.length > 0) {
+            this.config.includeDirs = Array.from(
+              new Set([...this.config.includeDirs, ...picked.map((u) => u.fsPath)])
+            );
+            this.saveConfig();
+            this.recomputeValidation();
+            this.postMetaState();
+          }
+          break;
+        }
+        case "importFilelist": {
+          const picked = await vscode.window.showOpenDialog({
+            canSelectMany: false,
+            filters: { Filelists: ["f", "txt"] },
+            openLabel: "Import .f Filelist",
+          });
+          if (picked && picked.length > 0) {
+            await this.importLocalFiles(
+              [{ name: path.basename(picked[0].fsPath), srcPath: picked[0].fsPath }],
+              false
+            );
+          }
+          break;
+        }
+        case "browseTestbench": {
+          const picked = await vscode.window.showOpenDialog({
+            canSelectMany: false,
+            filters: { "Python Testbench": ["py"] },
+            openLabel: "Select Testbench (.py)",
+          });
+          if (picked && picked.length > 0) {
+            this.config.testFilePath = picked[0].fsPath;
+            this.config.testcase = "";
+            if (!this.externalFiles.includes(picked[0].fsPath)) {
+              this.externalFiles.push(picked[0].fsPath);
+              await this.context.workspaceState.update(EXTERNAL_FILES_STATE_KEY, this.externalFiles);
+            }
+            this.saveConfig();
+            this.refreshWorkspaceScan();
+          }
+          break;
+        }
+        case "generateTestbench":
+          if (typeof msg.topModule === "string") {
+            const fw = msg.framework === "cocotb" ? "cocotb" : "pyuvm";
+            await this.generateTestbench(msg.topModule, fw);
+          }
+          break;
+        case "dropFiles": {
+          const files = Array.isArray(msg.files) ? msg.files : [];
+          const normalized: Array<{ name: string; srcPath?: string; content?: string }> = [];
+          for (const f of files.slice(0, 64)) {
+            if (f && typeof f.name === "string") {
+              normalized.push({
+                name: f.name,
+                srcPath: typeof f.path === "string" ? f.path : undefined,
+                content: typeof f.content === "string" && f.content.length <= 5_000_000 ? f.content : "",
+              });
+            }
+          }
+          await this.importLocalFiles(normalized, false);
+          break;
+        }
+      }
+    });
+  }
+
+  private saveConfig(): void {
+    void this.context.workspaceState.update(CONFIG_STATE_KEY, this.config);
+  }
+
+  private buildMetaPayload(preferredTab?: string) {
+    return {
+      type: "metaState",
+      workspaceRoot: this.getWorkspaceRoot(),
+      activeProjectRoot: this.getActiveProjectRoot(),
+      running: this.runner.isRunning(),
+      status: this.status,
+      stage: this.stage,
+      stageDetail: this.stageDetail,
+      scan: this.scanResult,
+      config: this.config,
+      lastResult: this.lastResult
+        ? { ...this.lastResult, analysis: undefined }
+        : null,
+      validationIssues: this.validationIssues,
+      diagnostics: this.diagnostics,
+      doctorReport: this.doctorReport,
+      vaporviewSync: this.vaporviewSync,
+      history: this.history,
+      analysisVersion: this.analysisVersion,
+      preferredTab,
+    };
+  }
+
+  private postMetaState(preferredTab?: string): void {
+    this.broadcast(this.buildMetaPayload(preferredTab));
+  }
+
+  private postAnalysisState(): void {
+    this.broadcast({
+      type: "analysisUpdate",
+      analysisVersion: this.analysisVersion,
+      analysis: this.analysis,
+    });
+  }
+
+  private postFullStateTo(webview: vscode.Webview): void {
+    void webview.postMessage(this.buildMetaPayload());
+    void webview.postMessage({
+      type: "analysisUpdate",
+      analysisVersion: this.analysisVersion,
+      analysis: this.analysis,
+    });
+    if (this.logs.length > 0) {
+      void webview.postMessage({ type: "clearLog" });
+      void webview.postMessage({ type: "logBatch", lines: this.logs });
+    }
+  }
+
+  private broadcast(payload: unknown): void {
+    void this.sidebarView?.webview.postMessage(payload);
+    void this.editorPanel?.webview.postMessage(payload);
+    void this.schematicPanel?.webview.postMessage(payload);
+  }
+
+  private buildSchematicHtml(mode: "full" | "workbench" | "schematic-only"): string {
+    const showTree = mode !== "full";
+    return `
+      <div class="schematic-controls">
+        <div class="toolbar-inline" style="justify-content: space-between;">
+          <div id="schemBreadcrumbs" class="breadcrumb-bar"></div>
+          <div class="toolbar-inline">
+            <button id="btnToggleTree" class="btn-ghost" title="Toggle Hierarchy & Netlist Tree Drawer">
+              <i class="codicon codicon-list-tree"></i><span>Tree</span>
+            </button>
+            <button id="btnSchemMode" class="btn-ghost" title="Toggle Detailed RTL Blocks vs Structural Modules & Interfaces Only">Detailed RTL</button>
+            <button id="btnHeatmap" class="btn-ghost" title="Color wires & blocks by toggle activity heatmap">Heatmap</button>
+            <button id="btnLiveVals" class="btn-ghost active-toggle" title="Overlay live signal values at VaporView cursor timestamp">Live Values</button>
+            <button id="btnZoomIn" class="btn-ghost" title="Zoom In">+</button>
+            <button id="btnZoomOut" class="btn-ghost" title="Zoom Out">-</button>
+            <button id="btnZoomFit" class="btn-ghost" title="Fit to View">Fit</button>
+            <button id="btnExportSchem" class="btn-ghost" title="Export Schematic as SVG or PNG">Export</button>
+            ${mode === "full" ? `<button id="btnPopOutTab" class="btn-ghost" title="Open Schematic in Editor Tab">Pop Out</button>` : ""}
+          </div>
+        </div>
+        <div class="grid-2">
+          <select id="schemScopeSelect"></select>
+          <input id="schemSearch" type="text" placeholder="Filter block or net..." />
+        </div>
+        <div class="schem-subbar">
+          <label class="checkbox-row" style="margin-top: 0; font-size: 11px;">
+            <input id="chkHideClkRst" type="checkbox" />
+            <span>Hide clock/reset wires</span>
+          </label>
+          <span id="liveCursorBadge" class="live-cursor-badge" style="display:none;"></span>
+        </div>
+      </div>
+      <div class="schematic-split ${showTree ? "tree-open" : ""}" id="schematicSplit">
+        <aside id="schemTreeDrawer" class="schem-tree-drawer">
+          <div class="schem-tree-header">Hierarchy &amp; Signals</div>
+          <div id="schemTreeContent" class="schem-tree-content"></div>
+        </aside>
+        <div id="schematicViewport" class="schematic-viewport"></div>
+      </div>
+      <div class="schematic-inspector">
+        <span id="schemInspectorText" class="schematic-inspector-text">Click a block or wire to inspect; double-click module to drill down or net to add to VaporView.</span>
+        <button id="btnSchemAction" class="btn-secondary" style="display: none;">+ VaporView</button>
+      </div>`;
+  }
+
+  private getHtml(
+    webview: vscode.Webview,
+    mode: "full" | "workbench" | "schematic-only"
+  ): string {
+    const cssUri = webview.asWebviewUri(
+      vscode.Uri.joinPath(this.context.extensionUri, "media", "webview.css")
+    );
+    const codiconUri = webview.asWebviewUri(
+      vscode.Uri.joinPath(this.context.extensionUri, "media", "codicons", "codicon.css")
+    );
+    const schemBundleUri = webview.asWebviewUri(
+      vscode.Uri.joinPath(this.context.extensionUri, "media", "schematic.bundle.js")
+    );
+    const jsUri = webview.asWebviewUri(
+      vscode.Uri.joinPath(this.context.extensionUri, "media", "webview.js")
+    );
+    const nonce = crypto.randomBytes(16).toString("hex");
+    const schematicControlsHtml = this.buildSchematicHtml(mode);
+
+    if (mode === "schematic-only") {
+      return `<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8" />
+  <meta http-equiv="Content-Security-Policy" content="default-src 'none'; font-src ${webview.cspSource}; style-src ${webview.cspSource} 'unsafe-inline'; script-src 'nonce-${nonce}';" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <link rel="stylesheet" href="${codiconUri}" />
+  <link rel="stylesheet" href="${cssUri}" />
+  <title>SilleyPoint Block Schematic</title>
+</head>
+<body data-mode="schematic-only" style="padding: 10px;">
+  <div class="tab-panel schematic-panel active" style="display:flex; height:100%; padding:0;">
+    ${schematicControlsHtml}
+  </div>
+  <script nonce="${nonce}" src="${schemBundleUri}"></script>
+  <script nonce="${nonce}" src="${jsUri}"></script>
+</body>
+</html>`;
+    }
+
+    return `<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8" />
+  <meta http-equiv="Content-Security-Policy" content="default-src 'none'; font-src ${webview.cspSource}; style-src ${webview.cspSource} 'unsafe-inline'; script-src 'nonce-${nonce}';" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <link rel="stylesheet" href="${codiconUri}" />
+  <link rel="stylesheet" href="${cssUri}" />
+  <title>SilleyPoint Verification Studio</title>
+</head>
+<body data-mode="${mode}">
+  <div class="top-chrome">
+    <div class="toolbar-row">
+      <div class="icon-toolbar">
+        <button id="btnRun" class="icon-btn primary" title="Run Simulation" data-tooltip="Run Simulation: Compile RTL with Verilator, run cocotb/pyuvm tests, build schematic & sync VaporView">
+          <i class="codicon codicon-play"></i>
+        </button>
+        <button id="btnElaborate" class="icon-btn" title="Elaborate & Lint (<200ms)" data-tooltip="Elaborate & Lint: Fast pre-sim Verilator check and block schematic extraction without running tests">
+          <i class="codicon codicon-checklist"></i>
+        </button>
+        <button id="btnStop" class="icon-btn danger" disabled title="Stop Simulation" data-tooltip="Stop: Terminate running Verilator or simulation process tree">
+          <i class="codicon codicon-debug-stop"></i>
+        </button>
+        <button id="btnCleanRun" class="icon-btn" title="Clean Rebuild" data-tooltip="Clean Rebuild: Clear cached Verilator objects and rebuild from scratch">
+          <i class="codicon codicon-refresh"></i>
+        </button>
+        <button id="btnQuickGenTb" class="icon-btn" title="Generate Starter Testbench" data-tooltip="Generate Starter Testbench: Create a runnable pyuvm or cocotb testbench from module ports">
+          <i class="codicon codicon-sparkle"></i>
+        </button>
+        <button id="btnPopSchematic" class="icon-btn" disabled title="Pop-Out Schematic Tab" data-tooltip="Pop-Out Schematic: Open interactive schematic + hierarchy tree in an Editor Tab">
+          <i class="codicon codicon-circuit-board"></i>
+        </button>
+        <button id="btnOpenWave" class="icon-btn" disabled title="Open &amp; Sync VaporView" data-tooltip="Open &amp; Sync VaporView: Reveal waveform viewer and load grouped DUT nets">
+          <i class="codicon codicon-pulse"></i>
+        </button>
+        ${mode === "full" ? `<button id="btnOpenWorkbench" class="icon-btn" title="Open Split Workbench" data-tooltip="Split Workbench: Open full-width Runner + Hierarchy Tree + Schematic in Editor Tab"><i class="codicon codicon-split-horizontal"></i></button>` : ""}
+        <button id="btnDoctor" class="icon-btn" title="Toolchain Health Doctor" data-tooltip="Health Doctor: Verify WSL2, Verilator, cocotb, pyuvm, Rust analyzer & VaporView status">
+          <i class="codicon codicon-heart"></i>
+        </button>
+        <button id="btnOpenSettings" class="icon-btn" title="Settings" data-tooltip="Settings: Configure WSL2 distro, Python venv, signal cap & timeout">
+          <i class="codicon codicon-gear"></i>
+        </button>
+      </div>
+      <span id="statusPill" class="status-pill">Idle</span>
+    </div>
+
+    <div id="tooltipBar" class="tooltip-bar">Hover any toolbar button to see its action.</div>
+
+    <div id="pipelineStepper" class="pipeline-stepper" aria-label="Verification pipeline progress">
+      <div class="pipe-step" data-stage="verilating"><span>1.Verilate</span></div>
+      <div class="pipe-step" data-stage="elaborating"><span>2.AST</span></div>
+      <div class="pipe-step" data-stage="compiling"><span>3.Build</span></div>
+      <div class="pipe-step" data-stage="simulating"><span>4.Sim</span></div>
+      <div class="pipe-step" data-stage="analyzing"><span>5.Analyze</span></div>
+      <div class="pipe-step" data-stage="vaporview"><span>6.Wave</span></div>
+    </div>
+
+    <div class="status-strip">
+      <div class="status-left">
+        <span id="statusMeta" class="status-meta">Ready</span>
+        <span id="vaporviewBadge" class="vv-sync-badge" style="display:none;"></span>
+      </div>
+      <button id="btnReapplyChip" class="btn-ghost" style="display:none; padding: 1px 6px; font-size: 10px;" title="Re-sync grouped relevant nets into VaporView">Sync Nets</button>
+    </div>
+
+    <div class="tab-bar">
+      <button class="tab-btn active" data-tab="setup">Setup</button>
+      <button class="tab-btn" data-tab="schematic">Schematic <span id="schemCountBadge" class="tab-badge">0</span></button>
+      <button class="tab-btn" data-tab="nets">Nets <span id="netsCountBadge" class="tab-badge">0</span></button>
+      <button class="tab-btn" data-tab="console">Console <span id="diagCountBadge" class="tab-badge" style="display:none;">0</span></button>
+    </div>
+  </div>
+
+  <div class="tab-panels">
+    <div class="tab-panel active" data-panel="setup">
+      <div id="presetCard" class="card preset-card" style="display: none;">
+        <div class="card-header">
+          <span class="card-title">Project Profile</span>
+          <button id="btnSaveProfile" class="btn-ghost" title="Save current files & flags to .silleypoint.json">Save Profile</button>
+        </div>
+        <div class="field-row">
+          <select id="presetSelect"></select>
+        </div>
+      </div>
+
+      <div id="validationBanner" class="validation-banner" style="display: none;"></div>
+      <div id="doctorBanner" class="doctor-banner" style="display: none;"></div>
+
+      <div class="card">
+        <div class="card-header">
+          <span class="card-title">RTL Sources &amp; Upload</span>
+          <div class="toolbar-inline">
+            <button id="btnUploadFiles" class="btn-secondary" title="Browse and upload .v / .sv / .svh / .py / .f files from your PC">Upload Files</button>
+            <button id="btnUploadFolder" class="btn-ghost" title="Import an entire local RTL/TB folder from your PC">+ Folder</button>
+            <button id="btnImportF" class="btn-ghost" title="Import a .f filelist">+ .f</button>
+            <button id="btnAddInc" class="btn-ghost" title="Add an include search directory (+incdir+)">+ Inc</button>
+            <button id="btnRescan" class="btn-ghost" title="Rescan project directory">⟳</button>
+          </div>
+        </div>
+        <div id="dropzone" class="dropzone">Drag &amp; drop local .v / .sv / .svh / .py / .f files here, or click Upload Files</div>
+        <div id="rtlFileList" class="file-list"></div>
+      </div>
+
+      <div class="card">
+        <div class="card-header"><span class="card-title">Design &amp; Testbench</span></div>
+        <div class="field">
+          <label for="topModuleSelect">Top Module</label>
+          <select id="topModuleSelect"></select>
+        </div>
+        <div class="field">
+          <label for="testFileSelect">Testbench (.py)</label>
+          <div class="field-row">
+            <select id="testFileSelect"></select>
+            <button id="btnBrowseTb" class="btn-ghost">Browse</button>
+          </div>
+        </div>
+        <div class="field">
+          <label for="testcaseSelect">Testcase Filter</label>
+          <select id="testcaseSelect"></select>
+        </div>
+        <div class="tb-gen-box">
+          <div class="tb-gen-title">Generate starter testbench from RTL ports:</div>
+          <div class="field-row">
+            <select id="tbFrameworkSelect">
+              <option value="pyuvm">pyuvm (UVM 5.0)</option>
+              <option value="cocotb">cocotb (Coroutine)</option>
+            </select>
+            <button id="btnGenTb" class="btn-secondary">Generate</button>
+          </div>
+        </div>
+      </div>
+
+      <div class="card">
+        <div class="card-header"><span class="card-title">Waveform &amp; Analyzer</span></div>
+        <div class="grid-2">
+          <div class="field">
+            <label for="traceFormatSelect">Waveform</label>
+            <select id="traceFormatSelect">
+              <option value="fst">FST (VaporView)</option>
+              <option value="vcd">VCD (VaporView)</option>
+              <option value="none">Disabled</option>
+            </select>
+          </div>
+          <div class="field">
+            <label for="inputTimescale">Timescale</label>
+            <input id="inputTimescale" type="text" value="1ns/1ps" />
+          </div>
+        </div>
+        <label class="checkbox-row"><input id="chkAutoVapor" type="checkbox" checked /><span>Auto-open VaporView after simulation</span></label>
+        <label class="checkbox-row"><input id="chkAutoPopulate" type="checkbox" checked /><span>Import structured DUT groups (clocks, top ports, FSM, interfaces)</span></label>
+        <label class="checkbox-row"><input id="chkPreserveNets" type="checkbox" checked /><span>Preserve manually added signals in a Pinned/Manual group</span></label>
+        <label class="checkbox-row"><input id="chkTraceStructs" type="checkbox" checked /><span>Trace structs &amp; enums (--trace-structs)</span></label>
+
+        <details style="margin-top: 8px;">
+          <summary>Advanced Flags &amp; Complex Design Options</summary>
+          <div class="grid-2" style="margin-bottom: 7px;">
+            <div class="field">
+              <label for="inputMaxSignals">Max Auto Signals</label>
+              <input id="inputMaxSignals" type="number" min="5" max="300" value="40" />
+            </div>
+            <div class="field">
+              <label for="inputTimeoutSec">Timeout (sec, 0=off)</label>
+              <input id="inputTimeoutSec" type="number" min="0" max="3600" value="120" />
+            </div>
+          </div>
+          <label class="checkbox-row"><input id="chkTiming" type="checkbox" /><span>Enable Verilator --timing</span></label>
+          <label class="checkbox-row"><input id="chkNoFatal" type="checkbox" /><span>Treat lint warnings as non-fatal (-Wno-fatal)</span></label>
+          <div class="field" style="margin-top: 7px;">
+            <label for="inputSeed">Random Seed</label>
+            <input id="inputSeed" type="text" placeholder="Auto" />
+          </div>
+          <div class="field">
+            <label for="inputIncludes">Include Dirs (+incdir+, comma-separated)</label>
+            <input id="inputIncludes" type="text" placeholder="rtl/include, ..." />
+          </div>
+          <div class="field">
+            <label for="inputLibDirs">Library Search Dirs (-y, comma-separated)</label>
+            <input id="inputLibDirs" type="text" placeholder="rtl/lib, ..." />
+          </div>
+          <div class="field">
+            <label for="inputDefines">Defines (-D, comma-separated)</label>
+            <input id="inputDefines" type="text" placeholder="SIM=1, DEBUG" />
+          </div>
+          <div class="field">
+            <label for="inputParams">Parameters (-G, comma-separated)</label>
+            <input id="inputParams" type="text" placeholder="DATA_WIDTH=8, DEPTH=16" />
+          </div>
+          <div class="field">
+            <label for="inputExtraArgs">Extra Verilator Args (space-separated)</label>
+            <input id="inputExtraArgs" type="text" placeholder="-Wall" />
+          </div>
+        </details>
+      </div>
+    </div>
+
+    <div class="tab-panel schematic-panel" data-panel="schematic">
+      ${schematicControlsHtml}
+    </div>
+
+    <div class="tab-panel" data-panel="nets">
+      <div class="nets-filter-row">
+        <input id="netSearchInput" type="text" placeholder="Search signal path or reason..." />
+        <button id="btnApplyNets" class="btn-secondary">Sync to VaporView</button>
+      </div>
+      <div class="nets-cat-pills">
+        <button class="cat-pill active" data-cat="all">All</button>
+        <button class="cat-pill" data-cat="selected">Selected</button>
+        <button class="cat-pill" data-cat="clk_rst">Clk/Rst</button>
+        <button class="cat-pill" data-cat="io">Top I/O</button>
+        <button class="cat-pill" data-cat="fsm_ctrl">FSM/Ctrl</button>
+        <button class="cat-pill" data-cat="internal">Sub/Int</button>
+        <button class="cat-pill" data-cat="dead">Zero-Toggle</button>
+      </div>
+      <div id="netsList"></div>
+    </div>
+
+    <div class="tab-panel" data-panel="console">
+      <div id="resultsCard" class="card" style="display: none;">
+        <div class="card-header"><span class="card-title">Test Results &amp; Time-Jump</span></div>
+        <div id="resultsContent" class="results-summary"></div>
+      </div>
+      <div id="diagnosticsCard" class="card" style="display: none;">
+        <div class="card-header"><span class="card-title">Verilator Lint &amp; Compile Diagnostics</span></div>
+        <div id="diagnosticsContent" class="diag-list"></div>
+      </div>
+      <div id="diffCard" class="card" style="display: none;">
+        <div class="card-header"><span class="card-title">Run-to-Run Signal Diff</span></div>
+        <div id="diffContent" class="diff-summary"></div>
+      </div>
+      <div class="card">
+        <div class="card-header">
+          <span class="card-title">Simulation Console</span>
+          <div class="toolbar-inline">
+            <label class="checkbox-row" style="margin-top: 0; font-size: 11px;">
+              <input id="chkAutoScroll" type="checkbox" checked />
+              <span>Scroll</span>
+            </label>
+            <button id="btnClearLog" class="btn-ghost">Clear</button>
+          </div>
+        </div>
+        <div id="logBox" class="log-box"></div>
+      </div>
+      <div class="card">
+        <div class="card-header"><span class="card-title">Recent Runs</span></div>
+        <div id="historyList" class="history-list"></div>
+      </div>
+    </div>
+  </div>
+
+  <script nonce="${nonce}" src="${schemBundleUri}"></script>
+  <script nonce="${nonce}" src="${jsUri}"></script>
+</body>
+</html>`;
+  }
+}

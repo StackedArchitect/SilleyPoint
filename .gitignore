@@ -1,0 +1,33 @@
+# Extension dependencies & generated bundles
+extension/node_modules/
+extension/dist/
+extension/media/schematic.bundle.js
+extension/media/codicons/
+extension/*.vsix
+
+# Rust build artifacts & compiled local binary
+extension/rust/**/target/
+extension/resources/bin/*
+!extension/resources/bin/.gitkeep
+
+# Simulation & analysis outputs across workspace/examples
+**/sim_out/
+**/sim_build/
+**/results.xml
+**/*.fst
+**/*.vcd
+**/*.ghw
+**/*.vaporview.json
+**/*.vaporview.merged.json
+**/.prev_analysis.json
+**/.sim_pgid
+
+# Python & OS clutter
+**/__pycache__/
+*.py[cod]
+*.egg-info/
+.pytest_cache/
+.venv/
+venv/
+.DS_Store
+Thumbs.db

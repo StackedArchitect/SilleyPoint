@@ -1,0 +1,16 @@
+.vscode/**
+src/**
+rust/**
+node_modules/**
+tsconfig.json
+esbuild.js
+**/*.ts
+**/*.map
+!dist/**
+!media/**
+!resources/**
+resources/bin/.gitkeep
+**/__pycache__/**
+resources/__pycache__/**
+**/*.pyc
+*.vsix
