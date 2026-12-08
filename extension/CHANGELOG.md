@@ -2,6 +2,13 @@
 
 All notable changes to **SilleyPoint** are documented in this file.
 
+## [0.2.2] - 2026-12-08
+
+- **Fast Non-Blocking Boot**: Eliminated blocking `wsl.exe` calls and synchronous directory walks during VS Code startup using async scanning, cached Health Doctor, and async WSL/Python resolution.
+- **Reachable-Only Compilation**: Automatically prunes uninstantiated/unused RTL files outside the active `Top Module` hierarchy before Verilator compile/elaborate (`[UNUSED]` badges + toggle).
+- **Sub-Submodule Folding & Right-Click Top Selection**: Click submodule rows to expand nested sub-submodules, fold/expand nested scopes in Schematic Tree, and right-click any RTL Tree module or file to manually set `Top Module`.
+- **Mid-Level Codebase Scaling**: Added mtime/define parse caching, slim Webview IPC payloads, and bounded `8,192`-signal chunked FST/VCD analysis in Rust (`verif-analyzer`).
+
 ## [0.2.1] - 2026-12-08
 
 - **Live RTL Auto Top-Module Detector & Pre-Sim Hierarchy Tree**: Automatically ranks the deepest hierarchy root across selected/uploaded RTL files and renders an interactive `Top -> Submodule -> Sub-submodule` tree inside the RTL Sources card (with `Auto`/manual lock and click-to-open RTL lines).

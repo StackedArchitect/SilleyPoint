@@ -14,11 +14,10 @@ import {
   TestCaseResult,
 } from "./types";
 import {
-  getWslHomeDir,
   hostToWslPath,
   isWindowsHost,
   ProcessController,
-  resolvePythonExecutable,
+  resolveWslPythonAndHomeAsync,
   spawnWslOrLocal,
   wslToHostPath,
 } from "./wslBridge";
@@ -123,7 +122,31 @@ export function loadAnalysisJson(analysisPath: string, distro: string): DesignAn
     return null;
   }
   try {
-    const parsed = JSON.parse(fs.readFileSync(analysisPath, "utf-8")) as DesignAnalysis;
+    return parseAnalysisContent(fs.readFileSync(analysisPath, "utf-8"), analysisPath, distro);
+  } catch {
+    return null;
+  }
+}
+
+export async function loadAnalysisJsonAsync(
+  analysisPath: string,
+  distro: string
+): Promise<DesignAnalysis | null> {
+  try {
+    const raw = await fs.promises.readFile(analysisPath, "utf-8");
+    return parseAnalysisContent(raw, analysisPath, distro);
+  } catch {
+    return null;
+  }
+}
+
+function parseAnalysisContent(
+  raw: string,
+  analysisPath: string,
+  distro: string
+): DesignAnalysis | null {
+  try {
+    const parsed = JSON.parse(raw) as DesignAnalysis;
     const convertLoc = (fp: string) => (fp ? wslToHostPath(fp, distro) : "");
     const convertHier = (node: DesignAnalysis["hierarchy"]): void => {
       if (!node) return;
@@ -238,7 +261,7 @@ export class SimulationRunner {
       "utf-8"
     );
 
-    const pythonExe = resolvePythonExecutable(distro, venvRaw, workspaceRoot);
+    const { pythonExe } = await resolveWslPythonAndHomeAsync(distro, venvRaw, workspaceRoot);
     const scriptWsl = hostToWslPath(path.join(this.extensionPath, "resources", "run_sim.py"));
     const cfgWsl = hostToWslPath(cfgHost);
 
@@ -289,7 +312,7 @@ export class SimulationRunner {
     });
   }
 
-  public run(
+  public async run(
     workspaceRoot: string | undefined,
     config: SimulationConfig,
     mode: "sim" | "elaborate",
@@ -314,10 +337,12 @@ export class SimulationRunner {
     fs.mkdirSync(outDirHost, { recursive: true });
 
     const projHash = crypto.createHash("sha1").update(baseRoot).digest("hex").slice(0, 12);
-    const pythonExe = resolvePythonExecutable(distro, venvRaw, workspaceRoot || baseRoot);
-    const homeDirPosix = isWindowsHost()
-      ? getWslHomeDir(distro).replace(/\/$/, "")
-      : (process.env.HOME || "/tmp").replace(/\/$/, "");
+    const { pythonExe, homeDir } = await resolveWslPythonAndHomeAsync(
+      distro,
+      venvRaw,
+      workspaceRoot || baseRoot
+    );
+    const homeDirPosix = homeDir.replace(/\/$/, "");
     const simBuildWsl = `${homeDirPosix}/.cache/silleypoint/${projHash}/sim_build`;
 
     const configHostPath = path.join(outDirHost, "run_config.json");

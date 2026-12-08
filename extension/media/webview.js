@@ -36,6 +36,7 @@
     pendingFocusQuery: "",
     pinnedWatchlist: [],
     collapsedRtlNodes: new Set(),
+    collapsedSchemNodes: new Set(),
     doctorDismissed: false,
     doctorExplicit: false,
     wbLeftW: Number(savedUi.wbLeftW) || 410,
@@ -330,6 +331,58 @@
   });
   $("chkTraceStructs")?.addEventListener("change", (ev) => {
     pushConfigUpdate({ traceStructs: ev.target.checked });
+  });
+  let activeCtxMenu = null;
+  function closeContextMenu() {
+    if (activeCtxMenu) {
+      activeCtxMenu.remove();
+      activeCtxMenu = null;
+    }
+  }
+  document.addEventListener("click", closeContextMenu);
+  document.addEventListener("keydown", (ev) => {
+    if (ev.key === "Escape") closeContextMenu();
+  });
+
+  function showContextMenu(clientX, clientY, items) {
+    closeContextMenu();
+    if (!items || items.length === 0) return;
+    const menu = document.createElement("div");
+    menu.className = "sp-ctx-menu";
+    for (const item of items) {
+      if (item.separator) {
+        const sep = document.createElement("div");
+        sep.className = "sp-ctx-sep";
+        menu.appendChild(sep);
+        continue;
+      }
+      const btn = document.createElement("button");
+      btn.type = "button";
+      btn.className = `sp-ctx-item${item.disabled ? " disabled" : ""}`;
+      btn.disabled = Boolean(item.disabled);
+      btn.textContent = item.label;
+      btn.addEventListener("click", (ev) => {
+        ev.stopPropagation();
+        closeContextMenu();
+        if (!item.disabled && typeof item.onClick === "function") item.onClick();
+      });
+      menu.appendChild(btn);
+    }
+    document.body.appendChild(menu);
+    const rect = menu.getBoundingClientRect();
+    const x = Math.min(Math.max(4, clientX), Math.max(4, window.innerWidth - rect.width - 8));
+    const y = Math.min(Math.max(4, clientY), Math.max(4, window.innerHeight - rect.height - 8));
+    menu.style.left = `${x}px`;
+    menu.style.top = `${y}px`;
+    activeCtxMenu = menu;
+  }
+
+  $("chkPruneUninstantiated")?.addEventListener("change", (ev) => {
+    const enabled = Boolean(ev.target.checked);
+    if (state.meta && state.meta.config) {
+      state.meta.config.pruneUninstantiated = enabled;
+    }
+    vscode.postMessage({ type: "togglePruneUninstantiated", enabled });
   });
   $("chkTiming")?.addEventListener("change", (ev) => {
     pushConfigUpdate({ timing: ev.target.checked });
@@ -1089,14 +1142,25 @@
       return;
     }
 
+    const unusedSet = new Set(
+      (cfg.pruneUninstantiated !== false && meta.rtlHierarchy && Array.isArray(meta.rtlHierarchy.unusedFiles)
+        ? meta.rtlHierarchy.unusedFiles
+        : []
+      ).map((f) => f.toLowerCase())
+    );
+
     listEl.innerHTML = "";
     const addRow = (fp, idx, isChecked) => {
       const mods = rolesByFile.get(fp.toLowerCase()) || [];
+      const isUnused = isChecked && unusedSet.has(fp.toLowerCase());
       let role = "RTL";
       let roleCls = "rtl";
       if (mods.some((m) => m.name === cfg.topModule)) {
         role = "TOP";
         roleCls = "top";
+      } else if (isUnused) {
+        role = "UNUSED";
+        roleCls = "unused";
       } else if (mods.some((m) => m.kind === "package")) {
         role = "PKG";
         roleCls = "pkg";
@@ -1106,9 +1170,9 @@
       }
 
       const row = document.createElement("div");
-      row.className = `file-item${isChecked ? "" : " unchecked"}`;
+      row.className = `file-item${isChecked ? "" : " unchecked"}${isUnused ? " is-unused" : ""}`;
       row.innerHTML = `
-        <input type="checkbox" class="rtl-chk" ${isChecked ? "checked" : ""} title="${isChecked ? "Included in compile" : "Excluded from compile"}" />
+        <input type="checkbox" class="rtl-chk" ${isChecked ? "checked" : ""} title="${isChecked ? (isUnused ? "Uninstantiated under active top (skipped during compile)" : "Included in compile") : "Excluded from compile"}" />
         <span class="file-role ${roleCls}">${role}</span>
         <span class="file-name" title="${escapeHtml(fp)}">${isChecked ? `${idx + 1}. ` : ""}${escapeHtml(basename(fp))}</span>
         <div class="file-actions">
@@ -1139,6 +1203,39 @@
       });
       row.querySelector(".btn-rtl-rm")?.addEventListener("click", () => {
         vscode.postMessage({ type: "removeRtl", filePath: fp });
+      });
+      row.addEventListener("contextmenu", (ev) => {
+        ev.preventDefault();
+        const modTargets = mods.filter((m) => m.kind !== "package");
+        const menuItems = [];
+        for (const m of modTargets) {
+          menuItems.push({
+            label: `Set "${m.name}" as Top Module (Manual)`,
+            disabled: m.name === cfg.topModule && cfg.topModuleAuto === false,
+            onClick: () => {
+              if (!isChecked) {
+                vscode.postMessage({ type: "toggleRtlFile", filePath: fp, checked: true });
+              }
+              vscode.postMessage({ type: "setTopModule", topModule: m.name, auto: false });
+            },
+          });
+        }
+        if (cfg.topModuleAuto === false) {
+          menuItems.push({
+            label: "Reset to Auto-Detect Top Module",
+            onClick: () => vscode.postMessage({ type: "toggleAutoTop", auto: true }),
+          });
+        }
+        if (menuItems.length > 0) menuItems.push({ separator: true });
+        menuItems.push({
+          label: isChecked ? "Exclude File from Compile" : "Include File in Compile",
+          onClick: () => vscode.postMessage({ type: "toggleRtlFile", filePath: fp, checked: !isChecked }),
+        });
+        menuItems.push({
+          label: `Open ${basename(fp)}`,
+          onClick: () => vscode.postMessage({ type: "openFile", filePath: fp }),
+        });
+        showContextMenu(ev.clientX, ev.clientY, menuItems);
       });
 
       listEl.appendChild(row);
@@ -1228,13 +1325,22 @@
       labelEl.innerHTML = showInst
         ? `<span class="rtl-inst-name">${escapeHtml(node.instanceName)}</span> : <strong>${escapeHtml(node.moduleName)}</strong>`
         : `<strong>${escapeHtml(node.moduleName)}</strong>${node.recursive ? ' <span class="val-detail">(recursive)</span>' : ""}`;
+      labelEl.title = node.filePath
+        ? `${node.filePath}:${node.line || 1} — Click to ${hasChildren ? "expand/collapse" : "open"}, right-click to Set Top`
+        : node.moduleName;
+      row.appendChild(labelEl);
+
       if (node.filePath) {
-        labelEl.title = `${node.filePath}:${node.line || 1}`;
-        labelEl.addEventListener("click", () => {
+        const openBtn = document.createElement("button");
+        openBtn.className = "mini-icon-btn rtl-open-loc-btn";
+        openBtn.textContent = "↗";
+        openBtn.title = `Open ${basename(node.filePath)}:${node.line || 1}`;
+        openBtn.addEventListener("click", (ev) => {
+          ev.stopPropagation();
           vscode.postMessage({ type: "openLocation", filePath: node.filePath, line: node.line || 1 });
         });
+        row.appendChild(openBtn);
       }
-      row.appendChild(labelEl);
 
       if (isRootItem && !isActiveTop && !node.missing) {
         const setBtn = document.createElement("button");
@@ -1247,6 +1353,56 @@
         });
         row.appendChild(setBtn);
       }
+
+      row.addEventListener("click", () => {
+        if (hasChildren) {
+          if (state.collapsedRtlNodes.has(node.id)) state.collapsedRtlNodes.delete(node.id);
+          else state.collapsedRtlNodes.add(node.id);
+          renderRtlHierarchyTree();
+        } else if (node.filePath) {
+          vscode.postMessage({ type: "openLocation", filePath: node.filePath, line: node.line || 1 });
+        }
+      });
+      row.addEventListener("dblclick", () => {
+        if (node.filePath) {
+          vscode.postMessage({ type: "openLocation", filePath: node.filePath, line: node.line || 1 });
+        }
+      });
+      row.addEventListener("contextmenu", (ev) => {
+        ev.preventDefault();
+        const items = [];
+        if (!node.missing) {
+          items.push({
+            label: `Set "${node.moduleName}" as Top Module (Manual)`,
+            disabled: node.moduleName === cfg.topModule && cfg.topModuleAuto === false,
+            onClick: () => vscode.postMessage({ type: "setTopModule", topModule: node.moduleName, auto: false }),
+          });
+        }
+        if (cfg.topModuleAuto === false) {
+          items.push({
+            label: "Reset to Auto-Detect Top Module",
+            onClick: () => vscode.postMessage({ type: "toggleAutoTop", auto: true }),
+          });
+        }
+        if (hasChildren) {
+          items.push({
+            label: isCollapsed ? "Expand Submodules" : "Collapse Submodules",
+            onClick: () => {
+              if (state.collapsedRtlNodes.has(node.id)) state.collapsedRtlNodes.delete(node.id);
+              else state.collapsedRtlNodes.add(node.id);
+              renderRtlHierarchyTree();
+            },
+          });
+        }
+        if (node.filePath) {
+          items.push({ separator: true });
+          items.push({
+            label: `Open RTL (${basename(node.filePath)}:${node.line || 1})`,
+            onClick: () => vscode.postMessage({ type: "openLocation", filePath: node.filePath, line: node.line || 1 }),
+          });
+        }
+        showContextMenu(ev.clientX, ev.clientY, items);
+      });
 
       treeEl.appendChild(row);
       if (hasChildren && !isCollapsed) {
@@ -1392,6 +1548,7 @@
     setChk("chkAutoPopulate", cfg.autoPopulateNets !== false);
     setChk("chkPreserveNets", cfg.preserveCustomNets !== false);
     setChk("chkTraceStructs", cfg.traceStructs !== false);
+    setChk("chkPruneUninstantiated", cfg.pruneUninstantiated !== false);
     setChk("chkTiming", cfg.timing);
     setChk("chkNoFatal", cfg.noFatal);
     setValIfIdle("inputMaxSignals", String(cfg.maxSignals ?? 40));
@@ -1435,9 +1592,34 @@
 
     content.innerHTML = "";
     const renderNode = (node, depth) => {
+      const children = node.children || [];
+      const hasChildren = children.length > 0;
+      const isCollapsed = state.collapsedSchemNodes.has(node.scope_id);
+
       const row = document.createElement("div");
       row.className = `tree-row${node.scope_id === state.activeScopeId ? " active" : ""}`;
-      row.style.paddingLeft = `${6 + depth * 12}px`;
+      row.style.paddingLeft = `${4 + depth * 12}px`;
+
+      const leftWrap = document.createElement("div");
+      leftWrap.style.display = "flex";
+      leftWrap.style.alignItems = "center";
+      leftWrap.style.gap = "4px";
+      leftWrap.style.minWidth = "0";
+      leftWrap.style.flex = "1 1 auto";
+
+      const caret = document.createElement("button");
+      caret.className = "rtl-tree-caret";
+      caret.textContent = hasChildren ? (isCollapsed ? "▸" : "▾") : "•";
+      caret.disabled = !hasChildren;
+      if (hasChildren) {
+        caret.addEventListener("click", (ev) => {
+          ev.stopPropagation();
+          if (state.collapsedSchemNodes.has(node.scope_id)) state.collapsedSchemNodes.delete(node.scope_id);
+          else state.collapsedSchemNodes.add(node.scope_id);
+          renderHierarchyTree();
+        });
+      }
+      leftWrap.appendChild(caret);
 
       const left = document.createElement("div");
       left.style.minWidth = "0";
@@ -1445,6 +1627,7 @@
       left.style.textOverflow = "ellipsis";
       left.style.whiteSpace = "nowrap";
       left.innerHTML = `${escapeHtml(node.instance_name)}<span class="tree-mod-tag">${escapeHtml(node.module_name)}</span>`;
+      leftWrap.appendChild(left);
 
       const right = document.createElement("div");
       right.style.display = "flex";
@@ -1457,15 +1640,17 @@
         right.innerHTML = `<span class="tree-sig-count">${node.signal_count}s</span>`;
       }
 
-      row.appendChild(left);
+      row.appendChild(leftWrap);
       row.appendChild(right);
       row.addEventListener("click", () => {
         setScope(node.scope_id);
       });
       content.appendChild(row);
 
-      for (const ch of node.children || []) {
-        renderNode(ch, depth + 1);
+      if (hasChildren && !isCollapsed) {
+        for (const ch of children) {
+          renderNode(ch, depth + 1);
+        }
       }
     };
 

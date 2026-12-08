@@ -11,14 +11,15 @@ import {
 } from "./preflight";
 import {
   analyzeRtlHierarchy,
+  computeReachableCompileFiles,
   orderSystemVerilogFiles,
   parseFilelist,
   parsePythonTestFile,
   parseRtlFile,
-  scanWorkspaceDirectory,
+  scanWorkspaceDirectoryAsync,
 } from "./rtlParser";
 import {
-  loadAnalysisJson,
+  loadAnalysisJsonAsync,
   loadScopeJson,
   SimulationRunner,
 } from "./simRunner";
@@ -52,6 +53,8 @@ const HISTORY_STATE_KEY = "silleypoint.runHistory";
 const PRESET_STATE_KEY = "silleypoint.activePresetId";
 const EXTERNAL_FILES_STATE_KEY = "silleypoint.externalFiles";
 const WATCHLIST_STATE_KEY = "silleypoint.pinnedWatchlist";
+const DOCTOR_CACHE_STATE_KEY = "silleypoint.cachedDoctorReport";
+const DOCTOR_CACHE_TTL_MS = 24 * 60 * 60 * 1000;
 const STATE_SCHEMA_KEY = "silleypoint.stateSchemaVersion";
 const CURRENT_STATE_SCHEMA = 2;
 
@@ -107,6 +110,9 @@ export class SilleyPointController implements vscode.WebviewViewProvider, vscode
   };
   private currentSchematicScopeId = "";
   private userClearedRtl = false;
+  private initPromise: Promise<void> | null = null;
+  private initialized = false;
+  private backgroundDoctorScheduled = false;
 
   constructor(private readonly context: vscode.ExtensionContext) {
     this.runner = new SimulationRunner(context.extensionPath);
@@ -122,6 +128,7 @@ export class SilleyPointController implements vscode.WebviewViewProvider, vscode
       parameters: [],
       topModule: "",
       topModuleAuto: true,
+      pruneUninstantiated: true,
       testFilePath: "",
       testcase: "",
       traceFormat: vsCfg.get<"fst" | "vcd">("defaultTraceFormat", "fst"),
@@ -156,15 +163,15 @@ export class SilleyPointController implements vscode.WebviewViewProvider, vscode
     this.history = context.workspaceState.get<RunHistoryEntry[]>(HISTORY_STATE_KEY, []);
     this.externalFiles = context.workspaceState
       .get<string[]>(EXTERNAL_FILES_STATE_KEY, [])
-      .filter((f) => typeof f === "string" && fs.existsSync(f));
+      .filter((f) => typeof f === "string");
     this.pinnedWatchlist = context.workspaceState
       .get<string[]>(WATCHLIST_STATE_KEY, [])
       .filter((s) => typeof s === "string" && s.length > 0);
 
-    this.refreshWorkspaceScan();
-    this.loadExistingAnalysis();
-    void this.attachVaporViewMarkerWatcher();
-    void this.runHealthDoctor(false);
+    const cachedDoctor = context.globalState.get<{ ts: number; report: DoctorReport }>(DOCTOR_CACHE_STATE_KEY);
+    if (cachedDoctor?.report && Date.now() - cachedDoctor.ts < DOCTOR_CACHE_TTL_MS) {
+      this.doctorReport = cachedDoctor.report;
+    }
   }
 
   public dispose(): void {
@@ -188,16 +195,51 @@ export class SilleyPointController implements vscode.WebviewViewProvider, vscode
     return this.getWorkspaceRoot();
   }
 
-  private loadExistingAnalysis(): void {
+  private async loadExistingAnalysisAsync(): Promise<void> {
     const projectRoot = this.getActiveProjectRoot() || this.getWorkspaceRoot();
     if (!projectRoot) return;
     const vsCfg = vscode.workspace.getConfiguration("silleypoint");
     const distro = vsCfg.get<string>("wslDistro", "Ubuntu") || "Ubuntu";
-    const existing = loadAnalysisJson(path.join(projectRoot, "sim_out", "analysis.json"), distro);
+    const existing = await loadAnalysisJsonAsync(path.join(projectRoot, "sim_out", "analysis.json"), distro);
     if (existing) {
       this.analysis = existing;
       this.analysisVersion++;
     }
+  }
+
+  private ensureInitializedAsync(): Promise<void> {
+    if (this.initialized) return Promise.resolve();
+    if (this.initPromise) return this.initPromise;
+    this.initPromise = (async () => {
+      await this.refreshWorkspaceScanAsync();
+      await this.loadExistingAnalysisAsync();
+      this.initialized = true;
+      this.postMetaState();
+      this.postAnalysisState();
+      void this.attachVaporViewMarkerWatcher();
+      this.scheduleLazyBackgroundDoctor();
+    })().finally(() => {
+      this.initPromise = null;
+    });
+    return this.initPromise;
+  }
+
+  private scheduleLazyBackgroundDoctor(): void {
+    if (this.backgroundDoctorScheduled) return;
+    const cached = this.context.globalState.get<{ ts: number; report: DoctorReport }>(DOCTOR_CACHE_STATE_KEY);
+    if (
+      cached?.report &&
+      cached.report.verilator_ok &&
+      cached.report.analyzer_ok &&
+      cached.report.cocotb_ok &&
+      Date.now() - cached.ts < DOCTOR_CACHE_TTL_MS
+    ) {
+      return;
+    }
+    this.backgroundDoctorScheduled = true;
+    setTimeout(() => {
+      void this.runHealthDoctor(false);
+    }, 300);
   }
 
   private async attachVaporViewMarkerWatcher(): Promise<void> {
@@ -269,6 +311,7 @@ export class SilleyPointController implements vscode.WebviewViewProvider, vscode
     };
     webviewView.webview.html = this.getHtml(webviewView.webview, "full");
     this.attachMessageHandler(webviewView.webview);
+    void this.ensureInitializedAsync();
 
     webviewView.onDidDispose(() => {
       if (this.sidebarView === webviewView) {
@@ -295,6 +338,7 @@ export class SilleyPointController implements vscode.WebviewViewProvider, vscode
     this.editorPanel = panel;
     panel.webview.html = this.getHtml(panel.webview, "workbench");
     this.attachMessageHandler(panel.webview);
+    void this.ensureInitializedAsync();
     panel.onDidDispose(() => {
       if (this.editorPanel === panel) {
         this.editorPanel = undefined;
@@ -321,6 +365,7 @@ export class SilleyPointController implements vscode.WebviewViewProvider, vscode
     this.schematicPanel = panel;
     panel.webview.html = this.getHtml(panel.webview, "schematic-only");
     this.attachMessageHandler(panel.webview);
+    void this.ensureInitializedAsync();
     panel.onDidDispose(() => {
       if (this.schematicPanel === panel) {
         this.schematicPanel = undefined;
@@ -370,18 +415,50 @@ export class SilleyPointController implements vscode.WebviewViewProvider, vscode
 
     const activeMods = this.getActiveCheckedModules();
     const autoMode = this.config.topModuleAuto !== false;
-    this.rtlHierarchy = analyzeRtlHierarchy(activeMods, this.config.topModule, autoMode);
+    const baseHier = analyzeRtlHierarchy(activeMods, this.config.topModule, autoMode);
 
     if (autoMode || !this.config.topModule || !activeMods.some((m) => m.name === this.config.topModule && m.kind !== "package")) {
-      this.config.topModule = this.rtlHierarchy.activeTopModule;
+      this.config.topModule = baseHier.activeTopModule;
     }
+
+    const closure = computeReachableCompileFiles(
+      this.config.topModule,
+      this.config.rtlFiles,
+      activeMods
+    );
+    this.rtlHierarchy = {
+      ...baseHier,
+      activeTopModule: this.config.topModule,
+      reachableFiles: closure.reachableFiles,
+      unusedFiles: closure.unusedFiles,
+    };
+  }
+
+  private getEffectiveCompileRtl(): { files: string[]; unusedCount: number } {
+    const orderedRtl = orderSystemVerilogFiles(this.config.rtlFiles, this.config.defines || []);
+    if (this.config.pruneUninstantiated === false || !this.config.topModule) {
+      return { files: orderedRtl, unusedCount: 0 };
+    }
+    const activeMods = this.getActiveCheckedModules();
+    const closure = computeReachableCompileFiles(this.config.topModule, orderedRtl, activeMods);
+    return {
+      files: closure.reachableFiles,
+      unusedCount: closure.unusedFiles.length,
+    };
   }
 
   public refreshWorkspaceScan(): void {
-    const wsRoot = this.getWorkspaceRoot();
-    const globalScan = scanWorkspaceDirectory(wsRoot, this.externalFiles, this.config.defines || []);
+    void this.refreshWorkspaceScanAsync();
+  }
 
-    // Pick initial preset cleanly when workspace hosts subprojects (e.g. examples/ sample designs)
+  public async refreshWorkspaceScanAsync(): Promise<void> {
+    const wsRoot = this.getWorkspaceRoot();
+    const globalScan = await scanWorkspaceDirectoryAsync(
+      wsRoot,
+      this.externalFiles,
+      this.config.defines || []
+    );
+
     if (globalScan.presets.length > 0) {
       if (!this.activePresetId || !globalScan.presets.some((p) => p.id === this.activePresetId)) {
         const rootPreset = globalScan.presets.find((p) => p.id === "__root__");
@@ -395,8 +472,8 @@ export class SilleyPointController implements vscode.WebviewViewProvider, vscode
     const activePreset = globalScan.presets.find((p) => p.id === this.activePresetId);
     const effectiveRoot = activePreset ? activePreset.rootDir : wsRoot;
     let scopedScan =
-      activePreset && activePreset.id !== "__root__"
-        ? scanWorkspaceDirectory(effectiveRoot, this.externalFiles, this.config.defines || [])
+      activePreset && activePreset.id !== "__root__" && path.resolve(effectiveRoot) !== path.resolve(wsRoot)
+        ? await scanWorkspaceDirectoryAsync(effectiveRoot, this.externalFiles, this.config.defines || [])
         : globalScan;
 
     const existingRtl = (this.config.rtlFiles || []).filter((f) => fs.existsSync(f));
@@ -417,7 +494,11 @@ export class SilleyPointController implements vscode.WebviewViewProvider, vscode
     }
 
     if ((this.config.defines || []).length > 0 && activePreset?.filelistPath) {
-      scopedScan = scanWorkspaceDirectory(effectiveRoot, this.externalFiles, this.config.defines || []);
+      scopedScan = await scanWorkspaceDirectoryAsync(
+        effectiveRoot,
+        this.externalFiles,
+        this.config.defines || []
+      );
     }
 
     this.scanResult = {
@@ -455,7 +536,7 @@ export class SilleyPointController implements vscode.WebviewViewProvider, vscode
     this.postMetaState();
   }
 
-  private selectPreset(presetId: string): void {
+  private async selectPreset(presetId: string): Promise<void> {
     const preset = this.scanResult.presets.find((p) => p.id === presetId);
     if (!preset) return;
     this.activePresetId = presetId;
@@ -485,14 +566,14 @@ export class SilleyPointController implements vscode.WebviewViewProvider, vscode
       this.config.defines = parsed.defines;
     }
 
-    this.refreshWorkspaceScan();
+    await this.refreshWorkspaceScanAsync();
     this.analysis = null;
-    this.loadExistingAnalysis();
+    await this.loadExistingAnalysisAsync();
     this.postMetaState();
     this.postAnalysisState();
   }
 
-  private resetSetup(): void {
+  private async resetSetup(): Promise<void> {
     this.userClearedRtl = false;
     this.config.rtlFiles = [];
     this.config.includeDirs = [];
@@ -503,16 +584,17 @@ export class SilleyPointController implements vscode.WebviewViewProvider, vscode
     this.config.plusargs = [];
     this.config.topModule = "";
     this.config.topModuleAuto = true;
+    this.config.pruneUninstantiated = true;
     this.config.timing = false;
     this.config.noFatal = false;
     this.config.testFilePath = "";
     this.config.testcase = "";
 
     if (this.activePresetId && this.scanResult.presets.some((p) => p.id === this.activePresetId)) {
-      this.selectPreset(this.activePresetId);
+      await this.selectPreset(this.activePresetId);
       return;
     }
-    this.refreshWorkspaceScan();
+    await this.refreshWorkspaceScanAsync();
     this.analysis = null;
     this.postAnalysisState();
   }
@@ -526,6 +608,7 @@ export class SilleyPointController implements vscode.WebviewViewProvider, vscode
     const projectRoot = this.getActiveProjectRoot() || this.getWorkspaceRoot() || undefined;
     const report = await this.runner.runDoctor(tmpRoot, projectRoot);
     this.doctorReport = report;
+    void this.context.globalState.update(DOCTOR_CACHE_STATE_KEY, { ts: Date.now(), report });
     this.broadcast({ type: "doctorReport", report });
 
     if (showToast) {
@@ -546,6 +629,7 @@ export class SilleyPointController implements vscode.WebviewViewProvider, vscode
       vscode.window.showWarningMessage("A Verilator/simulation job is already running.");
       return;
     }
+    await this.ensureInitializedAsync();
 
     const elabIssues = validateProjectConfig(this.config, this.scanResult, "elaborate");
     this.validationIssues = elabIssues;
@@ -571,10 +655,15 @@ export class SilleyPointController implements vscode.WebviewViewProvider, vscode
     };
 
     const projectRoot = this.getActiveProjectRoot() || this.getWorkspaceRoot() || undefined;
-    const orderedRtl = orderSystemVerilogFiles(this.config.rtlFiles, this.config.defines || []);
+    const { files: compiledRtl, unusedCount } = this.getEffectiveCompileRtl();
+    if (unusedCount > 0) {
+      appendLine(
+        `[PRUNE] Excluded ${unusedCount} uninstantiated/unused RTL file(s) outside '${this.config.topModule}' hierarchy; compiling ${compiledRtl.length} file(s).`
+      );
+    }
     const res = await this.runner.run(
       projectRoot,
-      { ...this.config, rtlFiles: orderedRtl },
+      { ...this.config, rtlFiles: compiledRtl },
       "elaborate",
       appendLine,
       (st, detail) => {
@@ -620,6 +709,7 @@ export class SilleyPointController implements vscode.WebviewViewProvider, vscode
       vscode.window.showWarningMessage("A simulation is already running.");
       return;
     }
+    await this.ensureInitializedAsync();
 
     const simIssues = validateProjectConfig(this.config, this.scanResult, "sim");
     this.validationIssues = simIssues;
@@ -668,7 +758,12 @@ export class SilleyPointController implements vscode.WebviewViewProvider, vscode
     };
 
     const projectRoot = this.getActiveProjectRoot() || this.getWorkspaceRoot() || undefined;
-    const orderedRtl = orderSystemVerilogFiles(this.config.rtlFiles, this.config.defines || []);
+    const { files: compiledRtl, unusedCount } = this.getEffectiveCompileRtl();
+    if (unusedCount > 0) {
+      appendLine(
+        `[PRUNE] Excluded ${unusedCount} uninstantiated/unused RTL file(s) outside '${this.config.topModule}' hierarchy; compiling ${compiledRtl.length} file(s).`
+      );
+    }
     const pythonDirs = Array.from(
       new Set([
         ...(this.scanResult.testFiles || []).map((tf) => path.dirname(tf.filePath)),
@@ -677,7 +772,7 @@ export class SilleyPointController implements vscode.WebviewViewProvider, vscode
           .map((fp) => path.dirname(fp)),
       ])
     );
-    const runCfg: SimulationConfig = { ...this.config, rtlFiles: orderedRtl, pythonDirs, cleanBuild };
+    const runCfg: SimulationConfig = { ...this.config, rtlFiles: compiledRtl, pythonDirs, cleanBuild };
     const result = await this.runner.run(
       projectRoot,
       runCfg,
@@ -904,6 +999,7 @@ export class SilleyPointController implements vscode.WebviewViewProvider, vscode
 
     if (typeof obj.topModule === "string") this.config.topModule = obj.topModule.trim();
     if (typeof obj.topModuleAuto === "boolean") this.config.topModuleAuto = obj.topModuleAuto;
+    if (typeof obj.pruneUninstantiated === "boolean") this.config.pruneUninstantiated = obj.pruneUninstantiated;
     if (typeof obj.testFilePath === "string" && !obj.testFilePath.includes("\0")) {
       this.config.testFilePath = obj.testFilePath;
     }
@@ -1151,7 +1247,7 @@ export class SilleyPointController implements vscode.WebviewViewProvider, vscode
     });
     if (!picked || picked.length === 0) return;
 
-    const folderScan = scanWorkspaceDirectory(picked[0].fsPath);
+    const folderScan = await scanWorkspaceDirectoryAsync(picked[0].fsPath);
     const allFiles = [
       ...folderScan.rtlFiles,
       ...folderScan.headerFiles,
@@ -1347,11 +1443,18 @@ export class SilleyPointController implements vscode.WebviewViewProvider, vscode
           break;
         case "selectPreset":
           if (typeof msg.presetId === "string") {
-            this.selectPreset(msg.presetId);
+            await this.selectPreset(msg.presetId);
           }
           break;
         case "resetSetup":
-          this.resetSetup();
+          await this.resetSetup();
+          break;
+        case "togglePruneUninstantiated":
+          this.config.pruneUninstantiated = Boolean(msg.enabled);
+          this.syncCheckedModulesAndTop();
+          this.saveConfig();
+          this.recomputeValidation();
+          this.postMetaState();
           break;
         case "setTopModule":
           if (typeof msg.topModule === "string") {
@@ -1690,6 +1793,14 @@ export class SilleyPointController implements vscode.WebviewViewProvider, vscode
   }
 
   private buildMetaPayload(preferredTab?: string) {
+    const slimModules = (this.scanResult.modules || []).map((m) => ({
+      name: m.name,
+      kind: m.kind,
+      filePath: m.filePath,
+      line: m.line,
+      parameters: [],
+      ports: [],
+    }));
     return {
       type: "metaState",
       workspaceRoot: this.getWorkspaceRoot(),
@@ -1698,7 +1809,10 @@ export class SilleyPointController implements vscode.WebviewViewProvider, vscode
       status: this.status,
       stage: this.stage,
       stageDetail: this.stageDetail,
-      scan: this.scanResult,
+      scan: {
+        ...this.scanResult,
+        modules: slimModules,
+      },
       rtlHierarchy: this.rtlHierarchy,
       config: this.config,
       lastResult: this.lastResult
@@ -1961,6 +2075,10 @@ export class SilleyPointController implements vscode.WebviewViewProvider, vscode
         </div>
         <div id="dropzone" class="dropzone">Drag &amp; drop local .v / .sv / .svh / .vh / .f files here, or click Upload RTL</div>
         <div id="rtlFileList" class="file-list"></div>
+        <label class="checkbox-row" style="margin-top:5px;" title="Automatically exclude checked files whose modules are not instantiated under Top Module when Verilator elaborates/compiles">
+          <input id="chkPruneUninstantiated" type="checkbox" checked />
+          <span>Exclude uninstantiated / unused modules when compiling</span>
+        </label>
         <div class="rtl-top-tree-box">
           <div class="card-header" style="margin-bottom:4px;">
             <span class="card-title">Top Module &amp; Module Tree</span>

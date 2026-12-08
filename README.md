@@ -4,7 +4,7 @@
   <p><strong>Zero-CLI RTL Simulation, Block Schematics, and Smart VaporView Waveforms inside VS Code</strong></p>
   <p>
     <a href="https://github.com/StackedArchitect/SilleyPoint/actions/workflows/ci.yml"><img src="https://img.shields.io/badge/CI-Rust%20%2B%20TypeScript-blue?style=flat-square" alt="CI Status" /></a>
-    <img src="https://img.shields.io/badge/version-0.2.1-teal?style=flat-square" alt="Version 0.2.1" />
+    <img src="https://img.shields.io/badge/version-0.2.2-teal?style=flat-square" alt="Version 0.2.2" />
     <img src="https://img.shields.io/badge/Verilator-%3E%3D5.036%20(5.054%20tested)-orange?style=flat-square" alt="Verilator" />
     <img src="https://img.shields.io/badge/cocotb%20%2B%20pyuvm-2.x%20%2F%205.x-purple?style=flat-square" alt="cocotb and pyuvm" />
     <img src="https://img.shields.io/badge/license-MIT-green?style=flat-square" alt="MIT License" />

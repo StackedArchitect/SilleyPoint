@@ -1,7 +1,7 @@
 import * as fs from "fs";
 import * as path from "path";
 import * as vscode from "vscode";
-import { parseRtlFile } from "./rtlParser";
+import { computeReachableCompileFiles, parseRtlFile } from "./rtlParser";
 import {
   DiagnosticEntry,
   ModuleInfo,
@@ -48,23 +48,31 @@ export function validateProjectConfig(
     });
   }
 
-  // Detect duplicate module/interface/package names across selected files, honoring active `defines`
+  // Detect duplicate module/interface/package names across compiled files, honoring active `defines` and reachable pruning
   const defines = config.defines || [];
-  const selectedModules: ModuleInfo[] = [];
+  const allCheckedModules: ModuleInfo[] = [];
   if (defines.length > 0) {
     for (const fp of config.rtlFiles) {
       if (fs.existsSync(fp)) {
-        selectedModules.push(...parseRtlFile(fp, defines));
+        allCheckedModules.push(...parseRtlFile(fp, defines));
       }
     }
   } else {
     const selectedSet = new Set(config.rtlFiles.map((f) => path.normalize(f).toLowerCase()));
-    selectedModules.push(
+    allCheckedModules.push(
       ...scan.modules.filter((m) =>
         selectedSet.has(path.normalize(m.filePath).toLowerCase())
       )
     );
   }
+  const activeCompileFiles =
+    config.pruneUninstantiated !== false && config.topModule
+      ? computeReachableCompileFiles(config.topModule, config.rtlFiles, allCheckedModules).reachableFiles
+      : config.rtlFiles;
+  const compileSet = new Set(activeCompileFiles.map((f) => path.normalize(f).toLowerCase()));
+  const selectedModules = allCheckedModules.filter((m) =>
+    compileSet.has(path.normalize(m.filePath).toLowerCase())
+  );
   const byName = new Map<string, ModuleInfo[]>();
   for (const m of selectedModules) {
     const arr = byName.get(m.name) || [];

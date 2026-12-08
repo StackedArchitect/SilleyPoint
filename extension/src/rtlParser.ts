@@ -30,35 +30,97 @@ const IGNORED_DIRS = new Set([
 const RTL_EXTS = new Set([".v", ".sv"]);
 const HEADER_EXTS = new Set([".vh", ".svh"]);
 
+interface CachedRtlFileEntry {
+  sig: string;
+  pkgDecl: string[];
+  hasModule: boolean;
+  hasInterface: boolean;
+  imports: string[];
+  modules: ModuleInfo[];
+}
+
+const rtlParseCache = new Map<string, CachedRtlFileEntry>();
+const MAX_PARSE_CACHE = 4000;
+
+export function clearRtlParseCache(): void {
+  rtlParseCache.clear();
+}
+
+function buildRtlMetaFromContent(
+  filePath: string,
+  raw: string,
+  definesKey: string,
+  defines: string[],
+  sig: string
+): CachedRtlFileEntry {
+  const stripped = stripVerilogCommentsPreserveLines(raw);
+  const content = preprocessConditionals(stripped, defines);
+  const pkgDecl = Array.from(
+    content.matchAll(/\bpackage\s+(?:automatic\s+|static\s+)?([A-Za-z_]\w*)\b/g)
+  ).map((m) => m[1]);
+  const hasModule = /\bmodule\s+(?:automatic\s+|static\s+)?[A-Za-z_]\w*\b/.test(content);
+  const hasInterface = /\binterface\s+(?:automatic\s+|static\s+)?[A-Za-z_]\w*\b/.test(content);
+  const imports = Array.from(new Set(Array.from(content.matchAll(/\b([A-Za-z_]\w*)\s*::/g)).map((m) => m[1])));
+  const modules = parseRtlSource(content, filePath);
+  const entry: CachedRtlFileEntry = { sig, pkgDecl, hasModule, hasInterface, imports, modules };
+  if (sig) {
+    if (rtlParseCache.size >= MAX_PARSE_CACHE) rtlParseCache.clear();
+    rtlParseCache.set(`${path.normalize(filePath)}|${definesKey}`, entry);
+  }
+  return entry;
+}
+
+function getRtlFileMeta(filePath: string, defines: string[] = []): CachedRtlFileEntry {
+  const definesKey = [...defines].map((d) => d.trim()).filter(Boolean).sort().join("|");
+  const cacheKey = `${path.normalize(filePath)}|${definesKey}`;
+  try {
+    const st = fs.statSync(filePath);
+    const sig = `${st.mtimeMs}:${st.ctimeMs}:${st.size}`;
+    const hit = rtlParseCache.get(cacheKey);
+    if (hit && hit.sig === sig) return hit;
+    const raw = fs.readFileSync(filePath, "utf-8");
+    return buildRtlMetaFromContent(filePath, raw, definesKey, defines, sig);
+  } catch {
+    return { sig: "", pkgDecl: [], hasModule: false, hasInterface: false, imports: [], modules: [] };
+  }
+}
+
+async function getRtlFileMetaAsync(filePath: string, defines: string[] = []): Promise<CachedRtlFileEntry> {
+  const definesKey = [...defines].map((d) => d.trim()).filter(Boolean).sort().join("|");
+  const cacheKey = `${path.normalize(filePath)}|${definesKey}`;
+  try {
+    const st = await fs.promises.stat(filePath);
+    const sig = `${st.mtimeMs}:${st.ctimeMs}:${st.size}`;
+    const hit = rtlParseCache.get(cacheKey);
+    if (hit && hit.sig === sig) return hit;
+    const raw = await fs.promises.readFile(filePath, "utf-8");
+    return buildRtlMetaFromContent(filePath, raw, definesKey, defines, sig);
+  } catch {
+    return { sig: "", pkgDecl: [], hasModule: false, hasInterface: false, imports: [], modules: [] };
+  }
+}
+
 export function orderSystemVerilogFiles(files: string[], defines: string[] = []): string[] {
   const unique = Array.from(new Set(files.filter((f) => typeof f === "string" && f.length > 0)));
-  const meta = unique.map((filePath) => {
-    let raw = "";
-    try {
-      raw = fs.readFileSync(filePath, "utf-8");
-    } catch {
-      raw = "";
-    }
-    const content = preprocessConditionals(stripVerilogCommentsPreserveLines(raw), defines);
-    const pkgDecl = Array.from(
-      content.matchAll(/\bpackage\s+(?:automatic\s+|static\s+)?([A-Za-z_]\w*)\b/g)
-    ).map((m) => m[1]);
-    const hasModule = /\bmodule\s+(?:automatic\s+|static\s+)?[A-Za-z_]\w*\b/.test(content);
-    const hasInterface = /\binterface\s+(?:automatic\s+|static\s+)?[A-Za-z_]\w*\b/.test(content);
-    const imports = Array.from(content.matchAll(/\bimport\s+([A-Za-z_]\w*)\s*::/g)).map(
-      (m) => m[1]
-    );
-    const parsedMods = parseRtlSource(content, filePath);
-    const definedModules = parsedMods
+  return orderSystemVerilogFromEntries(
+    unique.map((filePath) => ({ filePath, entry: getRtlFileMeta(filePath, defines) }))
+  );
+}
+
+function orderSystemVerilogFromEntries(
+  items: Array<{ filePath: string; entry: CachedRtlFileEntry }>
+): string[] {
+  const meta = items.map(({ filePath, entry }) => {
+    const definedModules = entry.modules
       .filter((m) => m.kind === "module" || m.kind === "interface")
       .map((m) => m.name);
-    const instantiated = parsedMods.flatMap((m) => m.instantiatedModules || []);
+    const instantiated = entry.modules.flatMap((m) => m.instantiatedModules || []);
     return {
       filePath,
-      pkgDecl,
-      hasModule,
-      hasInterface,
-      imports,
+      pkgDecl: entry.pkgDecl,
+      hasModule: entry.hasModule,
+      hasInterface: entry.hasInterface,
+      imports: entry.imports,
       definedModules,
       instantiated,
     };
@@ -333,7 +395,7 @@ export function scanWorkspaceDirectory(
 
   const modules: ModuleInfo[] = [];
   for (const file of rtlFiles) {
-    modules.push(...parseRtlFile(file, defines));
+    modules.push(...getRtlFileMeta(file, defines).modules);
   }
 
   const testFiles: TestFileInfo[] = [];
@@ -341,6 +403,87 @@ export function scanWorkspaceDirectory(
     testFiles.push(parsePythonTestFile(pyFile));
   }
 
+  const presets = detectProjectPresets(rootDir, rtlFiles, pythonFiles, filelistFiles);
+
+  return {
+    workspaceRoot: rootDir,
+    rtlFiles,
+    headerFiles,
+    pythonFiles,
+    filelistFiles,
+    modules,
+    testFiles,
+    presets,
+  };
+}
+
+export async function scanWorkspaceDirectoryAsync(
+  rootDir: string,
+  extraFiles: string[] = [],
+  defines: string[] = []
+): Promise<WorkspaceScanResult> {
+  const rtlFilesRaw: string[] = [];
+  const headerFiles: string[] = [];
+  const pythonFiles: string[] = [];
+  const filelistFiles: string[] = [];
+  const resolvedRoot = rootDir ? path.resolve(rootDir) : "";
+
+  async function walk(dir: string): Promise<void> {
+    let entries: fs.Dirent[];
+    try {
+      entries = await fs.promises.readdir(dir, { withFileTypes: true });
+    } catch {
+      return;
+    }
+    for (const entry of entries) {
+      if (IGNORED_DIRS.has(entry.name)) continue;
+      const fullPath = path.join(dir, entry.name);
+      if (entry.isDirectory()) {
+        if (
+          path.resolve(fullPath) !== resolvedRoot &&
+          fs.existsSync(path.join(fullPath, "src", "extension.ts")) &&
+          fs.existsSync(path.join(fullPath, "package.json"))
+        ) {
+          continue;
+        }
+        await walk(fullPath);
+      } else if (entry.isFile()) {
+        const ext = path.extname(entry.name).toLowerCase();
+        if (RTL_EXTS.has(ext)) rtlFilesRaw.push(fullPath);
+        else if (HEADER_EXTS.has(ext)) headerFiles.push(fullPath);
+        else if (ext === ".py") pythonFiles.push(fullPath);
+        else if (ext === ".f") filelistFiles.push(fullPath);
+      }
+    }
+  }
+
+  if (rootDir && fs.existsSync(rootDir)) {
+    await walk(rootDir);
+  }
+
+  for (const fp of extraFiles) {
+    if (fp && fs.existsSync(fp)) {
+      const ext = path.extname(fp).toLowerCase();
+      if (RTL_EXTS.has(ext) && !rtlFilesRaw.includes(fp)) rtlFilesRaw.push(fp);
+      else if (HEADER_EXTS.has(ext) && !headerFiles.includes(fp)) headerFiles.push(fp);
+      else if (ext === ".py" && !pythonFiles.includes(fp)) pythonFiles.push(fp);
+      else if (ext === ".f" && !filelistFiles.includes(fp)) filelistFiles.push(fp);
+    }
+  }
+
+  rtlFilesRaw.sort();
+  headerFiles.sort();
+  pythonFiles.sort();
+  filelistFiles.sort();
+
+  const metaEntries = await Promise.all(
+    rtlFilesRaw.map(async (fp) => getRtlFileMetaAsync(fp, defines))
+  );
+  const items = rtlFilesRaw.map((fp, i) => ({ filePath: fp, entry: metaEntries[i] }));
+  const rtlFiles = orderSystemVerilogFromEntries(items);
+  const modulesByFile = new Map(items.map((it) => [it.filePath, it.entry.modules]));
+  const modules = rtlFiles.flatMap((fp) => modulesByFile.get(fp) || []);
+  const testFiles = pythonFiles.map((pyFile) => parsePythonTestFile(pyFile));
   const presets = detectProjectPresets(rootDir, rtlFiles, pythonFiles, filelistFiles);
 
   return {
@@ -874,6 +1017,9 @@ function extractInstantiatedModules(body: string, selfName: string, bodyStartLin
 
 export function parseRtlSource(cleaned: string, filePath: string): ModuleInfo[] {
   const includes = Array.from(cleaned.matchAll(/`include\s+"([^"]+)"/g)).map((m) => m[1]);
+  const importedPackages = Array.from(
+    new Set(Array.from(cleaned.matchAll(/\b([A-Za-z_]\w*)\s*::/g)).map((m) => m[1]))
+  );
   const hasTimingConstructs =
     /\b(?:wait\s*\(|fork\b|forever\b)|(?:^|[;\n:]|\bbegin\b|\belse\b|<=|=)\s*#\s*(?:\d+(?:\.\d+)?(?:\s*(?:fs|ps|ns|us|ms|s))?|\([^)]+\))/m.test(
       cleaned
@@ -899,6 +1045,7 @@ export function parseRtlSource(cleaned: string, filePath: string): ModuleInfo[] 
         line,
         parameters: [],
         ports: [],
+        importedPackages,
         includes,
       });
       continue;
@@ -968,6 +1115,7 @@ export function parseRtlSource(cleaned: string, filePath: string): ModuleInfo[] 
       ports,
       instantiatedModules,
       instantiations,
+      importedPackages,
       includes,
       hasTimingConstructs,
     });
@@ -1158,17 +1306,90 @@ export function analyzeRtlHierarchy(
   };
 }
 
-export function parseRtlFile(filePath: string, defines: string[] = []): ModuleInfo[] {
-  let content: string;
-  try {
-    content = fs.readFileSync(filePath, "utf-8");
-  } catch {
-    return [];
+export function computeReachableCompileFiles(
+  topModule: string,
+  checkedFiles: string[],
+  activeModules: ModuleInfo[]
+): { reachableFiles: string[]; unusedFiles: string[] } {
+  const cleanTop = topModule.trim();
+  if (!cleanTop || checkedFiles.length === 0) {
+    return { reachableFiles: [...checkedFiles], unusedFiles: [] };
   }
 
-  const stripped = stripVerilogCommentsPreserveLines(content);
-  const preprocessed = preprocessConditionals(stripped, defines);
-  return parseRtlSource(preprocessed, filePath);
+  const modsByName = new Map<string, ModuleInfo[]>();
+  const pkgsByName = new Map<string, ModuleInfo[]>();
+  for (const mod of activeModules) {
+    const map = mod.kind === "package" ? pkgsByName : modsByName;
+    const arr = map.get(mod.name) || [];
+    arr.push(mod);
+    map.set(mod.name, arr);
+  }
+
+  if (!modsByName.has(cleanTop)) {
+    return { reachableFiles: [...checkedFiles], unusedFiles: [] };
+  }
+
+  const norm = (fp: string) => path.normalize(fp).toLowerCase();
+  const reachableFileSet = new Set<string>();
+  const visitedModNames = new Set<string>();
+  const modQueue: string[] = [cleanTop];
+  const pkgQueue: string[] = [];
+
+  while (modQueue.length > 0) {
+    const cur = modQueue.shift()!;
+    if (visitedModNames.has(cur)) continue;
+    visitedModNames.add(cur);
+
+    for (const def of modsByName.get(cur) || []) {
+      reachableFileSet.add(norm(def.filePath));
+      for (const pkg of def.importedPackages || []) {
+        pkgQueue.push(pkg);
+      }
+      const childNames = [
+        ...(def.instantiatedModules || []),
+        ...((def.ports || [])
+          .filter((p) => p.isInterface && p.widthExpr)
+          .map((p) => p.widthExpr.split(".")[0].trim())),
+      ];
+      for (const ch of childNames) {
+        if (ch && !visitedModNames.has(ch) && modsByName.has(ch)) {
+          modQueue.push(ch);
+        }
+      }
+    }
+  }
+
+  const visitedPkgs = new Set<string>();
+  while (pkgQueue.length > 0) {
+    const curPkg = pkgQueue.shift()!;
+    if (visitedPkgs.has(curPkg)) continue;
+    visitedPkgs.add(curPkg);
+    for (const def of pkgsByName.get(curPkg) || []) {
+      reachableFileSet.add(norm(def.filePath));
+      for (const depPkg of def.importedPackages || []) {
+        if (!visitedPkgs.has(depPkg)) pkgQueue.push(depPkg);
+      }
+    }
+  }
+
+  const reachableFiles: string[] = [];
+  const unusedFiles: string[] = [];
+  for (const fp of checkedFiles) {
+    if (path.extname(fp).toLowerCase() === ".vlt" || reachableFileSet.has(norm(fp))) {
+      reachableFiles.push(fp);
+    } else {
+      unusedFiles.push(fp);
+    }
+  }
+
+  return {
+    reachableFiles: reachableFiles.length > 0 ? reachableFiles : [...checkedFiles],
+    unusedFiles,
+  };
+}
+
+export function parseRtlFile(filePath: string, defines: string[] = []): ModuleInfo[] {
+  return getRtlFileMeta(filePath, defines).modules;
 }
 
 export function parsePythonTestFile(filePath: string): TestFileInfo {

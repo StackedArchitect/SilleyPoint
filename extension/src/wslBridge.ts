@@ -114,71 +114,157 @@ export function spawnWslOrLocal(
   };
 }
 
-export function getWslHomeDir(distro: string): string {
+const wslHomeCache = new Map<string, string>();
+const pythonExeCache = new Map<string, string>();
+
+function execCaptureAsync(
+  cmd: string,
+  args: string[],
+  timeoutMs = 5000
+): Promise<{ code: number; stdout: string }> {
+  return new Promise((resolve) => {
+    let stdout = "";
+    let finished = false;
+    const child = cp.spawn(cmd, args, { windowsHide: true });
+    const timer = setTimeout(() => {
+      if (finished) return;
+      finished = true;
+      try {
+        if (isWindowsHost() && child.pid) {
+          cp.spawn("taskkill", ["/PID", String(child.pid), "/T", "/F"], { windowsHide: true });
+        } else {
+          child.kill("SIGTERM");
+        }
+      } catch {
+        // ignore kill error
+      }
+      resolve({ code: 124, stdout });
+    }, timeoutMs);
+
+    child.stdout?.on("data", (d: Buffer) => {
+      stdout += d.toString("utf-8");
+    });
+    child.on("error", () => {
+      if (finished) return;
+      finished = true;
+      clearTimeout(timer);
+      resolve({ code: 1, stdout });
+    });
+    child.on("close", (code) => {
+      if (finished) return;
+      finished = true;
+      clearTimeout(timer);
+      resolve({ code: code ?? 1, stdout });
+    });
+  });
+}
+
+export async function getWslHomeDirAsync(distro: string): Promise<string> {
   if (!isWindowsHost()) {
     return process.env.HOME || "/tmp";
   }
-  const res = cp.spawnSync("wsl.exe", ["-d", distro, "-e", "bash", "-c", "printf %s \"$HOME\""], {
-    encoding: "utf-8",
-    windowsHide: true,
-  });
-  return (res.stdout || "").trim() || "/tmp";
+  const cached = wslHomeCache.get(distro);
+  if (cached) return cached;
+  const res = await execCaptureAsync("wsl.exe", [
+    "-d",
+    distro,
+    "-e",
+    "bash",
+    "-c",
+    'printf %s "$HOME"',
+  ]);
+  const home = res.stdout.trim() || "/tmp";
+  if (res.code === 0 && res.stdout.trim()) {
+    wslHomeCache.set(distro, home);
+  }
+  return home;
 }
 
-export function expandTilde(p: string, distro: string): string {
+export async function expandTildeAsync(p: string, distro: string): Promise<string> {
   if (p.startsWith("~/")) {
-    return path.posix.join(getWslHomeDir(distro), p.slice(2));
+    return path.posix.join(await getWslHomeDirAsync(distro), p.slice(2));
   }
   return p;
 }
 
-export function resolvePythonExecutable(
+export async function resolveWslPythonAndHomeAsync(
   distro: string,
   configuredVenv: string,
   workspaceRoot?: string
-): string {
+): Promise<{ pythonExe: string; homeDir: string }> {
   const trimmed = (configuredVenv || "").trim();
-  if (trimmed) {
-    const expanded = expandTilde(trimmed, distro);
-    if (expanded.endsWith("python") || expanded.endsWith("python3")) {
-      return expanded;
-    }
-    return path.posix.join(expanded, "bin", "python");
+  const wsWsl = workspaceRoot ? hostToWslPath(workspaceRoot) : "";
+  const cacheKey = `${distro}|${trimmed}|${wsWsl}`;
+
+  const cachedHome = wslHomeCache.get(distro);
+  const cachedPy = pythonExeCache.get(cacheKey);
+  if (cachedHome && cachedPy) {
+    return { pythonExe: cachedPy, homeDir: cachedHome };
   }
 
-  const wsWsl = workspaceRoot ? hostToWslPath(workspaceRoot) : "";
+  if (trimmed) {
+    const homeDir = await getWslHomeDirAsync(distro);
+    const expanded = trimmed.startsWith("~/")
+      ? path.posix.join(homeDir, trimmed.slice(2))
+      : trimmed;
+    const pythonExe =
+      expanded.endsWith("python") || expanded.endsWith("python3")
+        ? expanded
+        : path.posix.join(expanded, "bin", "python");
+    pythonExeCache.set(cacheKey, pythonExe);
+    return { pythonExe, homeDir };
+  }
+
   const probeScript = [
+    'printf "HOME=%s\\n" "$HOME"',
     "cands=()",
-    wsWsl ? `cands+=("${wsWsl.replace(/"/g, '\\"')}/.venv/bin/python" "${wsWsl.replace(/"/g, '\\"')}/venv/bin/python")` : "",
+    wsWsl
+      ? `cands+=("${wsWsl.replace(/"/g, '\\"')}/.venv/bin/python" "${wsWsl.replace(/"/g, '\\"')}/venv/bin/python")`
+      : "",
     'cands+=("$HOME/verif_venv/bin/python" "$HOME/.venv/bin/python" "$HOME/venv/bin/python")',
     '[ -n "${VIRTUAL_ENV:-}" ] && cands+=("$VIRTUAL_ENV/bin/python")',
     'SYS_PY="$(command -v python3 || true)"',
     '[ -n "$SYS_PY" ] && cands+=("$SYS_PY")',
     'fallback=""',
+    'found=""',
     'for py in "${cands[@]}"; do',
     '  if [ -n "$py" ] && [ -x "$py" ]; then',
     '    [ -z "$fallback" ] && fallback="$py"',
     '    if "$py" -c "import cocotb" >/dev/null 2>&1; then',
-    '      printf "%s" "$py"; exit 0',
+    '      found="$py"; break',
     '    fi',
     '  fi',
     'done',
-    'printf "%s" "${fallback:-python3}"',
+    'printf "PY=%s\\n" "${found:-${fallback:-python3}}"',
   ]
     .filter(Boolean)
     .join("\n");
 
   const res = isWindowsHost()
-    ? cp.spawnSync("wsl.exe", ["-d", distro, "-e", "bash", "-c", probeScript], {
-        encoding: "utf-8",
-        windowsHide: true,
-        timeout: 4000,
-      })
-    : cp.spawnSync("bash", ["-c", probeScript], {
-        encoding: "utf-8",
-        timeout: 4000,
-      });
+    ? await execCaptureAsync("wsl.exe", ["-d", distro, "-e", "bash", "-c", probeScript], 6000)
+    : await execCaptureAsync("bash", ["-c", probeScript], 4000);
 
-  const resolved = (res.stdout || "").trim();
-  return resolved || "python3";
+  let homeDir = isWindowsHost() ? "/tmp" : process.env.HOME || "/tmp";
+  let pythonExe = "";
+  for (const line of res.stdout.split(/\r?\n/)) {
+    if (line.startsWith("HOME=")) {
+      const h = line.slice("HOME=".length).trim();
+      if (h) {
+        homeDir = h;
+        if (isWindowsHost()) wslHomeCache.set(distro, h);
+      }
+    } else if (line.startsWith("PY=")) {
+      pythonExe = line.slice("PY=".length).trim();
+    }
+  }
+  const finalPy = pythonExe || "python3";
+  if (pythonExe) {
+    pythonExeCache.set(cacheKey, finalPy);
+  }
+  return { pythonExe: finalPy, homeDir };
+}
+
+export function clearWslEnvCache(): void {
+  wslHomeCache.clear();
+  pythonExeCache.clear();
 }

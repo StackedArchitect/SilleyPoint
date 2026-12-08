@@ -37,11 +37,14 @@ const origLoad = (Module as unknown as { _load: (req: string, parent: unknown, i
 import { validateProjectConfig } from "../src/preflight";
 import {
   analyzeRtlHierarchy,
+  clearRtlParseCache,
+  computeReachableCompileFiles,
   orderSystemVerilogFiles,
   parseFilelist,
   parseRtlFile,
   preprocessConditionals,
   scanWorkspaceDirectory,
+  scanWorkspaceDirectoryAsync,
 } from "../src/rtlParser";
 import { generateStarterTestbench } from "../src/tbGenerator";
 import { buildSessionFromRelevantNets, openAndPopulateVaporView } from "../src/vaporviewBridge";
@@ -395,6 +398,107 @@ test("detectProjectPresets expands nested example folders and excludes extension
       scan.presets.map((p) => p.id).sort(),
       ["examples/fifo_b", "examples/soc_a"]
     );
+  } finally {
+    fs.rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test("computeReachableCompileFiles excludes uninstantiated/unused modules & preflight skips unreachable warnings", () => {
+  const dir = makeTempDir("sp_prune_");
+  try {
+    const usedPkg = path.join(dir, "used_pkg.sv");
+    const unusedPkg = path.join(dir, "unused_pkg.sv");
+    const leaf = path.join(dir, "leaf.sv");
+    const mid = path.join(dir, "mid.sv");
+    const top = path.join(dir, "top.sv");
+    const scratchUnused = path.join(dir, "unused_ip.sv");
+
+    fs.writeFileSync(usedPkg, "package used_pkg; typedef logic [7:0] byte_t; endpackage\n");
+    fs.writeFileSync(unusedPkg, "package unused_pkg; typedef logic [3:0] nib_t; endpackage\n");
+    fs.writeFileSync(leaf, "module leaf(input logic clk); endmodule\n");
+    fs.writeFileSync(mid, "module mid import used_pkg::*; (input logic clk, input byte_t d); leaf u_l(.clk(clk)); endmodule\n");
+    fs.writeFileSync(top, "module top(input logic clk); mid u_m(.clk(clk), .d(8'h0)); endmodule\n");
+    fs.writeFileSync(scratchUnused, "module unused_ip import unused_pkg::*; (); missing_blackbox u_bb(); endmodule\n");
+
+    const scan = scanWorkspaceDirectory(dir);
+    const closureTop = computeReachableCompileFiles("top", scan.rtlFiles, scan.modules);
+    assert.ok(closureTop.reachableFiles.includes(usedPkg));
+    assert.ok(closureTop.reachableFiles.includes(leaf));
+    assert.ok(closureTop.reachableFiles.includes(mid));
+    assert.ok(closureTop.reachableFiles.includes(top));
+    assert.ok(closureTop.unusedFiles.includes(scratchUnused), "Uninstantiated unused_ip.sv must be excluded");
+    assert.ok(closureTop.unusedFiles.includes(unusedPkg), "Unused package must be excluded");
+
+    // Switching manual top to `mid` must exclude `top.sv` as well!
+    const closureMid = computeReachableCompileFiles("mid", scan.rtlFiles, scan.modules);
+    assert.ok(closureMid.unusedFiles.includes(top), "Switching top to submodule mid must exclude top.sv");
+    assert.ok(closureMid.reachableFiles.includes(leaf) && closureMid.reachableFiles.includes(usedPkg));
+
+    // Preflight with pruneUninstantiated=true ignores missing_blackbox inside excluded unused_ip.sv
+    const issues = validateProjectConfig(
+      {
+        rtlFiles: scan.rtlFiles,
+        includeDirs: [],
+        libDirs: [],
+        libExts: [".v", ".sv"],
+        defines: [],
+        parameters: [],
+        topModule: "top",
+        pruneUninstantiated: true,
+        testFilePath: "",
+        testcase: "",
+        traceFormat: "fst",
+        traceStructs: true,
+        timing: false,
+        noFatal: false,
+        timescale: "1ns/1ps",
+        seed: "",
+        timeoutSec: 120,
+        maxSignals: 40,
+        extraVerilatorArgs: [],
+        plusargs: [],
+        autoOpenVaporView: true,
+        autoPopulateNets: true,
+        preserveCustomNets: true,
+      },
+      scan,
+      "elaborate"
+    );
+    assert.equal(issues.find((i) => i.id === "missing-submod"), undefined);
+  } finally {
+    fs.rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test("scanWorkspaceDirectoryAsync scales across 100 RTL files and caches unchanged mtimes", async () => {
+  const dir = makeTempDir("sp_midscale_");
+  try {
+    clearRtlParseCache();
+    for (let i = 0; i < 99; i++) {
+      const next = i > 0 ? `blk_${i - 1} u_sub(.clk(clk));` : "";
+      fs.writeFileSync(
+        path.join(dir, `blk_${i}.sv`),
+        `module blk_${i}(input logic clk, output logic q); ${next} always_ff @(posedge clk) q <= ~q; endmodule\n`
+      );
+    }
+    fs.writeFileSync(
+      path.join(dir, "soc_mid_top.sv"),
+      `module soc_mid_top(input logic clk, output logic q); blk_98 u_root(.clk(clk), .q(q)); endmodule\n`
+    );
+
+    const t0 = performance.now();
+    const scan1 = await scanWorkspaceDirectoryAsync(dir);
+    const coldMs = performance.now() - t0;
+
+    const t1 = performance.now();
+    const scan2 = await scanWorkspaceDirectoryAsync(dir);
+    const warmMs = performance.now() - t1;
+
+    assert.equal(scan1.rtlFiles.length, 100);
+    assert.equal(scan2.modules.length, 100);
+    const hier = analyzeRtlHierarchy(scan1.modules, "", true);
+    assert.equal(hier.detectedTopModule, "soc_mid_top");
+    assert.ok(warmMs <= coldMs + 25, `Warm cached scan (${warmMs.toFixed(1)}ms) should match or beat cold scan (${coldMs.toFixed(1)}ms)`);
   } finally {
     fs.rmSync(dir, { recursive: true, force: true });
   }

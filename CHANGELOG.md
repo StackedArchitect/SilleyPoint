@@ -2,6 +2,16 @@
 
 All notable changes to **SilleyPoint** are documented in this file.
 
+## [0.2.2] - 2026-12-08
+
+Startup latency overhaul, mid-level codebase scaling optimizations, reachable-only Verilator pruning, and interactive sub-submodule hierarchy UX.
+
+### Added
+- **Fast Non-Blocking Startup Boot**: Removed synchronous filesystem scans and blocking `wsl.exe spawnSync()` Python/Doctor probes from VS Code extension activation (`activate()`), using cached Health Doctor state (`globalState`), asynchronous `fs.promises` RTL scanning, and async cached WSL/Python discovery.
+- **Reachable-Closure Compilation (`Exclude uninstantiated / unused modules`)**: Transitive dependency solver (`computeReachableCompileFiles`) filters Verilator & preflight inputs down to checked files reachable from the active `Top Module` (modules, interfaces, transitive packages, `.vlt`), tagging unreferenced checked files as `[UNUSED]`.
+- **Sub-Submodule Tree Folding & Right-Click Top Selection**: Clicking submodule nodes in the RTL Module Tree now expands/collapses sub-submodules cleanly (double-click or `↗` jumps to source), Schematic Tree drawers support collapsible nested scopes, and right-clicking RTL Tree nodes or RTL File rows exposes **Set as Top Module (Manual)** and **Reset to Auto-Detect Top**.
+- **Mid-Level Scaling Upgrades**: Added `mtime`/size/define file parse caching (`rtlParseCache`), slim Webview IPC module summaries, and bounded chunked (`8,192`-signal batch `load_signals_multi_threaded` + `unload_signals`) FST/VCD processing in `waveform.rs`.
+
 ## [0.2.1] - 2026-12-08
 
 Reliability and Setup UX upgrade fixing SoC hierarchy parsing and adding dedicated Testbench upload and live pre-simulation module-tree inspection.

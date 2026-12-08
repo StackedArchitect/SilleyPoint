@@ -35,6 +35,7 @@ export interface ModuleInfo {
   ports: PortInfo[];
   instantiatedModules?: string[];
   instantiations?: InstantiationRef[];
+  importedPackages?: string[];
   includes?: string[];
   hasTimingConstructs?: boolean;
 }
@@ -57,6 +58,8 @@ export interface RtlHierarchyAnalysis {
   candidateRoots: string[];
   roots: RtlTreeNode[];
   unresolvedModules: string[];
+  reachableFiles?: string[];
+  unusedFiles?: string[];
 }
 
 export interface TestCaseInfo {
@@ -140,6 +143,7 @@ export interface SimulationConfig {
   parameters: string[];
   topModule: string;
   topModuleAuto?: boolean;
+  pruneUninstantiated?: boolean;
   testFilePath: string;
   pythonDirs?: string[];
   testcase: string;

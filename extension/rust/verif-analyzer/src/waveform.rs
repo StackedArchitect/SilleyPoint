@@ -96,27 +96,32 @@ pub fn analyze_waveform(wave_path: &Path) -> Result<WaveformSummary, String> {
         (ts, entries, unique_refs, end_time)
     };
 
-    // Load all candidate signals using wellen's multi-threaded backend
-    wf.load_signals_multi_threaded(&unique_refs);
+    // Process signal value changes in bounded chunks so large 100k+ signal FSTs don't spike RAM.
+    const SIGNAL_BATCH_SIZE: usize = 8192;
+    let time_table = wf.time_table().to_vec();
+    let mut activity_map: HashMap<usize, (usize, Option<u64>, Option<u64>)> =
+        HashMap::with_capacity(unique_refs.len());
 
-    let time_table = wf.time_table();
-
-    // Compute toggle activity in parallel with rayon
-    let activity_map: HashMap<usize, (usize, Option<u64>, Option<u64>)> = unique_refs
-        .par_iter()
-        .filter_map(|sr| {
-            let sig = wf.get_signal(*sr)?;
-            let indices = sig.time_indices();
-            let count = indices.len();
-            let first = indices
-                .first()
-                .and_then(|idx| time_table.get(*idx as usize).copied());
-            let last = indices
-                .last()
-                .and_then(|idx| time_table.get(*idx as usize).copied());
-            Some((sr.index(), (count, first, last)))
-        })
-        .collect();
+    for chunk in unique_refs.chunks(SIGNAL_BATCH_SIZE) {
+        wf.load_signals_multi_threaded(chunk);
+        let batch_activity: HashMap<usize, (usize, Option<u64>, Option<u64>)> = chunk
+            .par_iter()
+            .filter_map(|sr| {
+                let sig = wf.get_signal(*sr)?;
+                let indices = sig.time_indices();
+                let count = indices.len();
+                let first = indices
+                    .first()
+                    .and_then(|idx| time_table.get(*idx as usize).copied());
+                let last = indices
+                    .last()
+                    .and_then(|idx| time_table.get(*idx as usize).copied());
+                Some((sr.index(), (count, first, last)))
+            })
+            .collect();
+        activity_map.extend(batch_activity);
+        wf.unload_signals(chunk);
+    }
 
     let signals: Vec<WaveSignalInfo> = raw_entries
         .into_iter()
