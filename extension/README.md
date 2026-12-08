@@ -10,12 +10,12 @@ Zero-terminal SystemVerilog & Verilog verification directly inside Visual Studio
 - **Grouped VaporView Auto-Import, Custom Radix & Watch-List**: Automatically populates VaporView (`Lramseyer.vaporview`) into **Clocks & Resets**, **Top Module**, **FSM & Control**, and **Submodules & Interfaces** groups, supports per-signal radix selection (`hex`/`bin`/`dec`/`signed`), preserves pinned **Watch-List** & **Pinned / Manual** signals, and respects `autoPopulateNets: false`.
 - **Interactive Block Schematic (Web Worker `elkjs`)**: Renders Detailed RTL and Structural Only views asynchronously in a Web Worker with `logic_cluster` grouping (zero 20-block truncation), lazy on-demand SoC scope loading, bidirectional vector/slice routing, packed `struct` & `1'b0` tie-off resolution, collapsible bus bundles, Fan-In/Fan-Out cone tracing, Clk/Rst domain stubs, floating minimap, Back/Forward history, `Ctrl+K` Quick-Find, Toggle Heatmap, live VaporView cursor overlays (`@cursor`), adaptive Light/Dark/High-Contrast themes, and **SVG / PNG (@2x)** export.
 - **Unified Diagnostics & Time-Jump**: Click Verilator lint/compile errors or Python `cocotb`/`pyuvm` traceback lines to jump directly to source, or jump straight to a failing test's timestamp inside VaporView.
-- **Cross-Platform Onboarding**: Auto-discovers `.venv`, `~/verif_venv`, `~/.venv`, and `PATH` Python interpreters on Windows WSL2, Linux, and macOS, with one-click **Install / Repair** toolchain bootstrapping and built-in starter demos (`sample_axi_router`, `sample_fifo_uvm`).
+- **Cross-Platform Onboarding**: Auto-discovers `.venv`, `~/verif_venv`, `~/.venv`, and `PATH` Python interpreters on Windows WSL2, Linux, and macOS, with one-click **Install / Repair** toolchain bootstrapping, live RTL Auto Top-Module + submodule hierarchy tree, and drag-and-drop RTL + `.py` testbench upload.
 
 ## Quick Start
 
 1. Install **SilleyPoint** (which automatically installs **VaporView** as a companion dependency).
-2. Open any SystemVerilog/Verilog folder—or open an empty folder and click **Load AXI Router Demo** / **Load FIFO UVM Demo** in the SilleyPoint Setup panel.
+2. Open any SystemVerilog/Verilog folder—or open an empty folder and upload/drop your `.v` / `.sv` RTL sources and `.py` `cocotb` / `pyuvm` testbenches.
 3. Click the **Heart (`Health Doctor`)** icon to confirm Verilator, cocotb, pyuvm, and `verif-analyzer` are ready (or click **Install / Repair** to bootstrap automatically).
 4. Click **Play (`Run Simulation`)** or **Elaborate (`☑`)** to inspect your hierarchical block schematic and live grouped waveforms.
 

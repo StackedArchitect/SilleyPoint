@@ -2,7 +2,7 @@
   "name": "silleypoint",
   "displayName": "SilleyPoint — RTL-to-GDS Verification Studio",
   "description": "Zero-CLI SystemVerilog/Verilog verification studio inside VS Code: Verilator + cocotb/pyuvm execution, native Rust AST/waveform analyzer, interactive ELK block schematic, grouped VaporView wave sync, and live cursor back-annotation.",
-  "version": "0.2.0",
+  "version": "0.2.1",
   "publisher": "StackedArchitect",
   "license": "MIT",
   "icon": "media/icon.png",

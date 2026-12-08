@@ -333,7 +333,13 @@ export class SimulationRunner {
 
     const testDir = config.testFilePath ? path.dirname(config.testFilePath) : baseRoot;
     const testModule = config.testFilePath ? path.basename(config.testFilePath, ".py") : "";
-    const pythonPaths = Array.from(new Set([hostToWslPath(testDir), hostToWslPath(baseRoot)]));
+    const pythonPaths = Array.from(
+      new Set([
+        hostToWslPath(testDir),
+        hostToWslPath(baseRoot),
+        ...((config.pythonDirs || []).filter(Boolean).map(hostToWslPath)),
+      ])
+    );
 
     const bundledAnalyzerHost = path.join(this.extensionPath, "resources", "bin", "verif-analyzer");
     const analyzerWsl = fs.existsSync(bundledAnalyzerHost)

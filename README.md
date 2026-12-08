@@ -4,7 +4,7 @@
   <p><strong>Zero-CLI RTL Simulation, Block Schematics, and Smart VaporView Waveforms inside VS Code</strong></p>
   <p>
     <a href="https://github.com/StackedArchitect/SilleyPoint/actions/workflows/ci.yml"><img src="https://img.shields.io/badge/CI-Rust%20%2B%20TypeScript-blue?style=flat-square" alt="CI Status" /></a>
-    <img src="https://img.shields.io/badge/version-0.2.0-teal?style=flat-square" alt="Version 0.2.0" />
+    <img src="https://img.shields.io/badge/version-0.2.1-teal?style=flat-square" alt="Version 0.2.1" />
     <img src="https://img.shields.io/badge/Verilator-%3E%3D5.036%20(5.054%20tested)-orange?style=flat-square" alt="Verilator" />
     <img src="https://img.shields.io/badge/cocotb%20%2B%20pyuvm-2.x%20%2F%205.x-purple?style=flat-square" alt="cocotb and pyuvm" />
     <img src="https://img.shields.io/badge/license-MIT-green?style=flat-square" alt="MIT License" />
@@ -27,7 +27,7 @@ Most RTL verification setups split your attention across three disconnected worl
 
 SilleyPoint closes that loop in one place:
 
-- **No CLI Required**: Manage RTL sources, `+incdir+`, `-D`/`-G` overrides, `.f` filelists, testcases, and builds purely from the UI.
+- **No CLI Required**: Manage RTL sources, `+incdir+`, `-D`/`-G` overrides, `.f` filelists, uploaded RTL & `.py` testbenches, live auto-detected Top Module & submodule tree, and builds purely from the UI.
 - **No Empty Waveforms**: A compiled Rust binary (`verif-analyzer`, powered by `wellen` + `rayon`) scores your design's signals and loads them into **VaporView** grouped by *Clocks & Resets*, *Top Module*, *FSM & Control*, and *Submodules & Interfaces*—while keeping your hand-picked debug signals safe in a **Pinned / Manual** group across re-runs.
 - **No Blind Log Hunting**: View interactive ELK block schematics directly in VS Code, overlay live cursor values from VaporView onto pins and wires, export schematics to SVG/PNG, and jump from failing `pyuvm` assertions straight to the failure timestamp and failing Python/SystemVerilog line.
 
@@ -37,7 +37,7 @@ SilleyPoint closes that loop in one place:
 
 ### 1. Project Setup, PC File Upload & Toolchain Health Doctor
 
-Open any RTL folder—or an empty folder to upload local `.v` / `.sv` / `.svh` / `.py` / `.f` files via drag-and-drop or load one of the built-in demo projects (**AXI Stream Router** or **Sync FIFO UVM**).
+Open any RTL folder—or drop/upload local `.v` / `.sv` / `.svh` / `.vh` / `.f` RTL files and `.py` `cocotb` / `pyuvm` testbenches directly from your computer—while SilleyPoint automatically detects the deepest Top Module and renders its live `Top -> Submodule -> Sub-submodule` tree.
 
 <p align="center">
   <img src="docs/images/setup-doctor-validation.png" alt="SilleyPoint Setup Card, Preflight Quick-Fix Banner, Health Doctor, and Ordered RTL Sources" width="460" />
@@ -124,7 +124,7 @@ flowchart LR
 ### Try the Included Examples in 30 Seconds
 
 1. Install **SilleyPoint** (from VSIX or Marketplace) alongside **VaporView**.
-2. Open the `examples/` folder in VS Code (`File -> Open Folder... -> SilleyPoint/examples`)—featuring **`sample_axi_router`**, **`sample_fifo_uvm`**, and **`complex_soc_switch`**—**or** open any empty folder and click **Load AXI Router Demo** / **Load FIFO UVM Demo** in the Setup panel.
+2. Open the `examples/` folder in VS Code (`File -> Open Folder... -> SilleyPoint/examples`)—featuring **`sample_axi_router`**, **`sample_fifo_uvm`**, and **`complex_soc_switch`**—**or** open any empty folder and upload your own `.v` / `.sv` RTL sources and `.py` testbenches.
 3. Select a project profile (`complex_soc_switch` stresses nested generates, packed structs, legacy non-ANSI `.v`, `interface.modport`, and dense logic clustering).
 4. Click **Elaborate & Lint** (`☑`) to inspect the schematic immediately—or click **Run Simulation** (`▶`) to run the `pyuvm` / `cocotb` regression, generate `dump.fst`, render the interactive schematic, and populate VaporView.
 

@@ -2,6 +2,12 @@
 
 All notable changes to **SilleyPoint** are documented in this file.
 
+## [0.2.1] - 2026-12-08
+
+- **Live RTL Auto Top-Module Detector & Pre-Sim Hierarchy Tree**: Automatically ranks the deepest hierarchy root across selected/uploaded RTL files and renders an interactive `Top -> Submodule -> Sub-submodule` tree inside the RTL Sources card (with `Auto`/manual lock and click-to-open RTL lines).
+- **Dedicated Testbench Upload**: Added **Upload TB (.py)**, drag-and-drop testbench/helper upload dropzone, and multi-`.py` selector/remove controls inside the Testbenches card.
+- **SoC Parser & Preset Fixes**: Fixed `generate` instantiation scanning (`end` / `: label`), false `--timing` triggers on parameterized `#(8)` instances, nested subproject preset discovery, extension-source scan filtering, and removed built-in demo buttons from the RTL Sources list.
+
 ## [0.2.0] - 2026-12-08
 
 Full-scale SystemVerilog netlist fidelity, Web Worker schematics, interactive cone tracing, and VaporView reliability upgrade:

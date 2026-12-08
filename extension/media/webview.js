@@ -35,6 +35,7 @@
     currentSelection: null,
     pendingFocusQuery: "",
     pinnedWatchlist: [],
+    collapsedRtlNodes: new Set(),
     doctorDismissed: false,
     doctorExplicit: false,
     wbLeftW: Number(savedUi.wbLeftW) || 410,
@@ -199,6 +200,13 @@
   $("btnSaveProfile")?.addEventListener("click", () => {
     vscode.postMessage({ type: "saveProfile" });
   });
+  $("btnResetSetup")?.addEventListener("click", () => {
+    vscode.postMessage({ type: "resetSetup" });
+  });
+  $("btnAutoTop")?.addEventListener("click", () => {
+    const curAuto = !(state.meta && state.meta.config && state.meta.config.topModuleAuto === false);
+    vscode.postMessage({ type: "toggleAutoTop", auto: !curAuto });
+  });
   $("btnUploadFiles")?.addEventListener("click", () => {
     vscode.postMessage({ type: "uploadFiles" });
   });
@@ -214,8 +222,18 @@
   $("btnRescan")?.addEventListener("click", () => {
     vscode.postMessage({ type: "rescan" });
   });
+  $("btnUploadTb")?.addEventListener("click", () => {
+    vscode.postMessage({ type: "uploadTestbenches" });
+  });
   $("btnBrowseTb")?.addEventListener("click", () => {
     vscode.postMessage({ type: "browseTestbench" });
+  });
+  $("btnOpenTb")?.addEventListener("click", () => {
+    const fp =
+      ($("testFileSelect") && $("testFileSelect").value) ||
+      (state.meta && state.meta.config && state.meta.config.testFilePath) ||
+      "";
+    if (fp) vscode.postMessage({ type: "openFile", filePath: fp });
   });
   $("btnGenTb")?.addEventListener("click", () => {
     const topModule =
@@ -226,28 +244,27 @@
     vscode.postMessage({ type: "generateTestbench", topModule, framework });
   });
 
-  const dropzone = $("dropzone");
-  if (dropzone) {
-    dropzone.addEventListener("click", () => {
-      vscode.postMessage({ type: "uploadFiles" });
+  function wireFileDropzone(el, allowedExts, clickMessageType) {
+    if (!el) return;
+    el.addEventListener("click", () => {
+      vscode.postMessage({ type: clickMessageType });
     });
-    dropzone.addEventListener("dragover", (ev) => {
+    el.addEventListener("dragover", (ev) => {
       ev.preventDefault();
-      dropzone.classList.add("drag-over");
+      el.classList.add("drag-over");
     });
-    dropzone.addEventListener("dragleave", () => {
-      dropzone.classList.remove("drag-over");
+    el.addEventListener("dragleave", () => {
+      el.classList.remove("drag-over");
     });
-    dropzone.addEventListener("drop", async (ev) => {
+    el.addEventListener("drop", async (ev) => {
       ev.preventDefault();
-      dropzone.classList.remove("drag-over");
+      el.classList.remove("drag-over");
       const files = Array.from((ev.dataTransfer && ev.dataTransfer.files) || []);
-      const allowed = new Set([".v", ".sv", ".svh", ".vh", ".py", ".f"]);
       const payload = [];
       for (const f of files.slice(0, 64)) {
         const dotIdx = f.name.lastIndexOf(".");
         const ext = dotIdx >= 0 ? f.name.slice(dotIdx).toLowerCase() : "";
-        if (!allowed.has(ext)) continue;
+        if (!allowedExts.has(ext)) continue;
         const nativePath = typeof f.path === "string" ? f.path : undefined;
         let content;
         if (!nativePath && f.size <= 4_500_000) {
@@ -260,6 +277,9 @@
       }
     });
   }
+
+  wireFileDropzone($("dropzone"), new Set([".v", ".sv", ".svh", ".vh", ".vlt", ".f", ".py"]), "uploadFiles");
+  wireFileDropzone($("tbDropzone"), new Set([".py"]), "uploadTestbenches");
 
   function splitCsv(val) {
     return String(val || "")
@@ -282,7 +302,12 @@
   }
 
   $("topModuleSelect")?.addEventListener("change", (ev) => {
-    pushConfigUpdate({ topModule: ev.target.value });
+    const val = ev.target.value;
+    if (state.meta && state.meta.config) {
+      state.meta.config.topModule = val;
+      state.meta.config.topModuleAuto = false;
+    }
+    vscode.postMessage({ type: "setTopModule", topModule: val, auto: false });
   });
   $("testFileSelect")?.addEventListener("change", (ev) => {
     pushConfigUpdate({ testFilePath: ev.target.value, testcase: "" });
@@ -1060,18 +1085,7 @@
     }
 
     if (checkedFiles.length === 0 && uncheckedFiles.length === 0) {
-      listEl.innerHTML = `
-        <div class="val-detail" style="padding:4px 2px;">No RTL sources in workspace. Upload local files/folders, drop them above, or start with a built-in demo:</div>
-        <div class="demo-quick-row">
-          <button id="btnDemoRouter" class="btn-secondary">Load AXI Router Demo</button>
-          <button id="btnDemoFifo" class="btn-secondary">Load FIFO UVM Demo</button>
-        </div>`;
-      $("btnDemoRouter")?.addEventListener("click", () => {
-        vscode.postMessage({ type: "loadDemo", demoId: "sample_axi_router" });
-      });
-      $("btnDemoFifo")?.addEventListener("click", () => {
-        vscode.postMessage({ type: "loadDemo", demoId: "sample_fifo_uvm" });
-      });
+      listEl.innerHTML = `<div class="val-detail" style="padding:6px 4px;">No RTL sources in list yet. Click <strong>Upload RTL</strong>, drag &amp; drop <code>.v</code> / <code>.sv</code> files above, or import a <code>.f</code> filelist.</div>`;
       return;
     }
 
@@ -1134,15 +1148,130 @@
     uncheckedFiles.forEach((fp, idx) => addRow(fp, idx, false));
   }
 
+  function renderRtlHierarchyTree() {
+    const meta = state.meta;
+    const treeEl = $("rtlHierarchyTree");
+    if (!meta || !treeEl || mode === "schematic-only") return;
+    const cfg = meta.config || {};
+    const rtlHier = meta.rtlHierarchy || {
+      detectedTopModule: "",
+      activeTopModule: cfg.topModule || "",
+      candidateRoots: [],
+      roots: [],
+      unresolvedModules: [],
+    };
+    const autoMode = cfg.topModuleAuto !== false;
+
+    const btnAutoTop = $("btnAutoTop");
+    const autoBadge = $("topAutoBadge");
+    if (btnAutoTop) {
+      btnAutoTop.classList.toggle("active-toggle", autoMode);
+    }
+    if (autoBadge) {
+      autoBadge.textContent = autoMode ? "Auto" : "Manual";
+      autoBadge.className = `top-auto-pill ${autoMode ? "auto" : "manual"}`;
+    }
+
+    const roots = rtlHier.roots || [];
+    if (roots.length === 0) {
+      treeEl.innerHTML = `<div class="val-detail" style="padding:4px;">Select or upload RTL files to auto-detect the top module and submodule tree.</div>`;
+      return;
+    }
+
+    treeEl.innerHTML = "";
+    const appendTreeNode = (node, depth, isRootItem) => {
+      const hasChildren = Array.isArray(node.children) && node.children.length > 0;
+      const isCollapsed = state.collapsedRtlNodes.has(node.id);
+      const isActiveTop = isRootItem && node.moduleName === (cfg.topModule || rtlHier.activeTopModule);
+
+      const row = document.createElement("div");
+      row.className = `rtl-tree-row${isActiveTop ? " is-top" : ""}${node.missing ? " is-missing" : ""}`;
+      row.style.paddingLeft = `${4 + depth * 12}px`;
+
+      const caretBtn = document.createElement("button");
+      caretBtn.className = "rtl-tree-caret";
+      caretBtn.textContent = hasChildren ? (isCollapsed ? "▸" : "▾") : "•";
+      caretBtn.disabled = !hasChildren;
+      if (hasChildren) {
+        caretBtn.title = isCollapsed ? "Expand submodules" : "Collapse submodules";
+        caretBtn.addEventListener("click", (ev) => {
+          ev.stopPropagation();
+          if (state.collapsedRtlNodes.has(node.id)) state.collapsedRtlNodes.delete(node.id);
+          else state.collapsedRtlNodes.add(node.id);
+          renderRtlHierarchyTree();
+        });
+      }
+      row.appendChild(caretBtn);
+
+      const badge = document.createElement("span");
+      if (node.missing) {
+        badge.className = "file-role miss";
+        badge.textContent = "MISS";
+      } else if (isActiveTop) {
+        badge.className = "file-role top";
+        badge.textContent = "TOP";
+      } else if (isRootItem) {
+        badge.className = "file-role cand";
+        badge.textContent = "ROOT";
+      } else if (node.kind === "interface") {
+        badge.className = "file-role if";
+        badge.textContent = "IF";
+      } else {
+        badge.className = "file-role rtl";
+        badge.textContent = depth === 1 ? "SUB" : `L${depth}`;
+      }
+      row.appendChild(badge);
+
+      const labelEl = document.createElement("span");
+      labelEl.className = "rtl-tree-label";
+      const showInst = !isRootItem && node.instanceName && node.instanceName !== node.moduleName;
+      labelEl.innerHTML = showInst
+        ? `<span class="rtl-inst-name">${escapeHtml(node.instanceName)}</span> : <strong>${escapeHtml(node.moduleName)}</strong>`
+        : `<strong>${escapeHtml(node.moduleName)}</strong>${node.recursive ? ' <span class="val-detail">(recursive)</span>' : ""}`;
+      if (node.filePath) {
+        labelEl.title = `${node.filePath}:${node.line || 1}`;
+        labelEl.addEventListener("click", () => {
+          vscode.postMessage({ type: "openLocation", filePath: node.filePath, line: node.line || 1 });
+        });
+      }
+      row.appendChild(labelEl);
+
+      if (isRootItem && !isActiveTop && !node.missing) {
+        const setBtn = document.createElement("button");
+        setBtn.className = "btn-ghost rtl-set-top-btn";
+        setBtn.textContent = "Set Top";
+        setBtn.title = `Make ${node.moduleName} the active Top Module`;
+        setBtn.addEventListener("click", (ev) => {
+          ev.stopPropagation();
+          vscode.postMessage({ type: "setTopModule", topModule: node.moduleName, auto: false });
+        });
+        row.appendChild(setBtn);
+      }
+
+      treeEl.appendChild(row);
+      if (hasChildren && !isCollapsed) {
+        for (const ch of node.children) {
+          appendTreeNode(ch, depth + 1, false);
+        }
+      }
+    };
+
+    roots.forEach((r) => appendTreeNode(r, 0, true));
+  }
+
   function renderDesignAndTbCard() {
     const meta = state.meta;
     if (!meta || mode === "schematic-only") return;
     const cfg = meta.config || {};
     const scan = meta.scan || {};
+    const rtlHier = meta.rtlHierarchy || {};
 
     const topSel = $("topModuleSelect");
     if (topSel) {
-      const mods = (scan.modules || []).filter((m) => m.kind !== "package");
+      const checkedNorm = new Set((cfg.rtlFiles || []).map((f) => f.toLowerCase()));
+      const mods = (scan.modules || []).filter(
+        (m) => m.kind !== "package" && (checkedNorm.size === 0 || checkedNorm.has(String(m.filePath || "").toLowerCase()))
+      );
       const names = Array.from(new Set(mods.map((m) => m.name)));
       if (cfg.topModule && !names.includes(cfg.topModule)) {
         names.unshift(cfg.topModule);
@@ -1151,19 +1280,22 @@
       if (names.length === 0) {
         const opt = document.createElement("option");
         opt.value = "";
-        opt.textContent = "(no modules detected)";
+        opt.textContent = "(no modules detected in checked RTL)";
         topSel.appendChild(opt);
       } else {
         for (const n of names) {
           const opt = document.createElement("option");
           opt.value = n;
           const m = mods.find((x) => x.name === n);
-          opt.textContent = m && m.kind === "interface" ? `${n} (interface)` : n;
+          const autoTag = n === rtlHier.detectedTopModule ? " [auto top]" : "";
+          opt.textContent = `${n}${m && m.kind === "interface" ? " (interface)" : ""}${autoTag}`;
           topSel.appendChild(opt);
         }
       }
       topSel.value = cfg.topModule || names[0] || "";
     }
+
+    renderRtlHierarchyTree();
 
     const tbSel = $("testFileSelect");
     const testFiles = scan.testFiles || [];
@@ -1171,7 +1303,7 @@
       tbSel.innerHTML = "";
       const emptyOpt = document.createElement("option");
       emptyOpt.value = "";
-      emptyOpt.textContent = testFiles.length ? "-- Select Python Testbench --" : "(no .py testbench found)";
+      emptyOpt.textContent = testFiles.length ? "-- Select Python Testbench --" : "(no .py testbench uploaded or found)";
       tbSel.appendChild(emptyOpt);
 
       for (const tf of testFiles) {
@@ -1187,6 +1319,39 @@
         tbSel.appendChild(opt);
       }
       tbSel.value = cfg.testFilePath || "";
+    }
+
+    const tbListEl = $("tbFileList");
+    if (tbListEl) {
+      tbListEl.innerHTML = "";
+      for (const tf of testFiles) {
+        const isActive = tf.filePath === cfg.testFilePath;
+        const row = document.createElement("div");
+        row.className = `file-item${isActive ? " tb-active" : ""}`;
+        row.innerHTML = `
+          <span class="file-role tb">${isActive ? "ACTIVE" : "PY"}</span>
+          <span class="file-name" title="${escapeHtml(tf.filePath)}">${escapeHtml(basename(tf.filePath))} <span class="val-detail">(${tf.tests.length} test${tf.tests.length === 1 ? "" : "s"})</span></span>
+          <div class="file-actions">
+            ${isActive ? "" : `<button class="mini-icon-btn btn-tb-use" title="Use as Active Testbench">✓</button>`}
+            <button class="mini-icon-btn btn-tb-open" title="Open Testbench">↗</button>
+            <button class="mini-icon-btn btn-tb-rm" title="Unlink from workspace list">×</button>
+          </div>`;
+        row.querySelector(".file-name")?.addEventListener("click", () => {
+          pushConfigUpdate({ testFilePath: tf.filePath, testcase: "" });
+          renderDesignAndTbCard();
+        });
+        row.querySelector(".btn-tb-use")?.addEventListener("click", () => {
+          pushConfigUpdate({ testFilePath: tf.filePath, testcase: "" });
+          renderDesignAndTbCard();
+        });
+        row.querySelector(".btn-tb-open")?.addEventListener("click", () => {
+          vscode.postMessage({ type: "openFile", filePath: tf.filePath });
+        });
+        row.querySelector(".btn-tb-rm")?.addEventListener("click", () => {
+          vscode.postMessage({ type: "removeTestbench", filePath: tf.filePath });
+        });
+        tbListEl.appendChild(row);
+      }
     }
 
     const tcSel = $("testcaseSelect");

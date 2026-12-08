@@ -36,6 +36,7 @@ const origLoad = (Module as unknown as { _load: (req: string, parent: unknown, i
 
 import { validateProjectConfig } from "../src/preflight";
 import {
+  analyzeRtlHierarchy,
   orderSystemVerilogFiles,
   parseFilelist,
   parseRtlFile,
@@ -285,6 +286,116 @@ test("openAndPopulateVaporView respects autoPopulate=false when forcePopulate is
     assert.equal(res.status, "skipped");
   } finally {
     mockVaporViewExt = undefined;
+    fs.rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test("analyzeRtlHierarchy detects top across generate/end blocks, builds multi-level tree, and skips #() timing false positives", () => {
+  const dir = makeTempDir("sp_hier_");
+  try {
+    const pkgSv = path.join(dir, "soc_pkg.sv");
+    const ifSv = path.join(dir, "axis_if.sv");
+    const leafV = path.join(dir, "legacy_leaf.v");
+    const midSv = path.join(dir, "lane_stage.sv");
+    const topSv = path.join(dir, "soc_top.sv");
+
+    fs.writeFileSync(pkgSv, "package soc_pkg; typedef struct packed { logic v; logic [7:0] d; } flit_t; endpackage\n");
+    fs.writeFileSync(ifSv, "interface axis_if #(parameter int W = 8)(input logic clk); logic [W-1:0] data; endinterface\n");
+    fs.writeFileSync(
+      leafV,
+      "module legacy_leaf(clk, in_d, out_d);\n  input clk;\n  input [7:0] in_d;\n  output reg [7:0] out_d;\n  always @(posedge clk) out_d <= in_d;\nendmodule\n"
+    );
+    fs.writeFileSync(
+      midSv,
+      `module lane_stage(input logic clk, input logic [7:0] a, output logic [7:0] y);
+  for (genvar k = 0; k < 2; k = k + 1) begin : g_leaf
+    always_comb begin : c_blk
+      if (a[0]) begin end
+    end
+    legacy_leaf u_leaf(.clk(clk), .in_d(a), .out_d(y));
+  end
+  vendor_serdes u_missing(.clk(clk));
+endmodule
+`
+    );
+    fs.writeFileSync(
+      topSv,
+      `module tap_helper(input logic clk, input logic sig, output logic q);
+  always_ff @(posedge clk) q <= sig;
+endmodule
+
+module soc_top import soc_pkg::*; (input logic clk, input flit_t in_f, output logic [7:0] q);
+  axis_if #(8) m_if(.clk(clk));
+  generate
+    for (genvar i = 0; i < 2; i = i + 1) begin : g_lane
+      always_comb begin
+        m_if.data = in_f.d;
+      end
+      lane_stage u_lane(.clk(clk), .a(m_if.data), .y(q));
+    end
+  endgenerate
+  generate
+    for (genvar m = 0; m < 2; m = m + 1) begin : g_mon
+      tap_helper u_mon(.clk(clk), .sig(in_f.v), .q());
+    end
+  endgenerate
+endmodule
+`
+    );
+
+    const parsedMods = [pkgSv, ifSv, topSv, midSv, leafV].flatMap((f) => parseRtlFile(f));
+    const topInfo = parsedMods.find((m) => m.name === "soc_top");
+    assert.ok(topInfo, "Expected soc_top module");
+    assert.equal(topInfo.hasTimingConstructs, false, "Parameterized #(8) must not trigger --timing");
+    assert.ok(topInfo.instantiatedModules?.includes("lane_stage"), "Must detect instance inside generate loop after always_comb end");
+    assert.ok(topInfo.instantiatedModules?.includes("tap_helper"), "Must detect instance inside labeled begin : g_mon");
+    assert.ok(topInfo.instantiatedModules?.includes("axis_if"), "Must detect parameterized interface instance");
+
+    const ordered = orderSystemVerilogFiles([topSv, pkgSv, midSv, ifSv, leafV]);
+    assert.equal(ordered[0], pkgSv);
+    assert.equal(ordered[ordered.length - 1], topSv, "soc_top must compile after its lane_stage and legacy_leaf dependencies");
+
+    const hier = analyzeRtlHierarchy(parsedMods, "legacy_leaf", true);
+    assert.equal(hier.detectedTopModule, "soc_top", "Auto-detect must pick soc_top rather than legacy_leaf or tap_helper");
+    assert.equal(hier.activeTopModule, "soc_top");
+    assert.equal(hier.roots.length, 1);
+    const root = hier.roots[0];
+    assert.equal(root.moduleName, "soc_top");
+    const laneNode = root.children.find((c) => c.moduleName === "lane_stage");
+    assert.ok(laneNode, "Root tree must contain child lane_stage");
+    assert.ok(laneNode.children.some((c) => c.moduleName === "legacy_leaf"), "Must expand sub-submodule legacy_leaf");
+    const missNode = laneNode.children.find((c) => c.moduleName === "vendor_serdes");
+    assert.ok(missNode?.missing, "Unresolved sub-submodule must be flagged missing");
+  } finally {
+    fs.rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test("detectProjectPresets expands nested example folders and excludes extension host source", () => {
+  const dir = makeTempDir("sp_nested_");
+  try {
+    // Fake SilleyPoint extension host tree (should be excluded from workspace scan)
+    fs.mkdirSync(path.join(dir, "extension", "src"), { recursive: true });
+    fs.mkdirSync(path.join(dir, "extension", "resources", "demos", "demo_a", "rtl"), { recursive: true });
+    fs.writeFileSync(path.join(dir, "extension", "package.json"), '{"name":"silleypoint"}');
+    fs.writeFileSync(path.join(dir, "extension", "src", "extension.ts"), "export function activate(){}");
+    fs.writeFileSync(path.join(dir, "extension", "resources", "demos", "demo_a", "rtl", "demo_a.sv"), "module demo_a(); endmodule\n");
+
+    // Nested examples/* presets
+    for (const ex of ["soc_a", "fifo_b"]) {
+      fs.mkdirSync(path.join(dir, "examples", ex, "rtl"), { recursive: true });
+      fs.mkdirSync(path.join(dir, "examples", ex, "tb"), { recursive: true });
+      fs.writeFileSync(path.join(dir, "examples", ex, "rtl", `${ex}.sv`), `module ${ex}(); endmodule\n`);
+      fs.writeFileSync(path.join(dir, "examples", ex, "tb", `test_${ex}.py`), "import cocotb\n@cocotb.test()\nasync def t(dut): pass\n");
+    }
+
+    const scan = scanWorkspaceDirectory(dir);
+    assert.ok(!scan.rtlFiles.some((f) => f.includes("demo_a")), "Must exclude extension host internal demos");
+    assert.deepEqual(
+      scan.presets.map((p) => p.id).sort(),
+      ["examples/fifo_b", "examples/soc_a"]
+    );
+  } finally {
     fs.rmSync(dir, { recursive: true, force: true });
   }
 });

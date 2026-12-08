@@ -28,10 +28,10 @@ export function validateProjectConfig(
       message: "No RTL (.v / .sv) files selected.",
       detail:
         scan.rtlFiles.length > 0
-          ? "Check files in the RTL Sources list below, or load a starter demo."
-          : "Upload files from your PC, drop files above, or load the built-in AXI Router / FIFO demo.",
-      quickFixId: scan.rtlFiles.length > 0 ? "uploadFiles" : "loadDemoRouter",
-      quickFixLabel: scan.rtlFiles.length > 0 ? "Upload Files" : "Load AXI Router Demo",
+          ? "Check files in the RTL Sources list below, or upload RTL files from your PC."
+          : "Upload .v / .sv files from your PC, drag & drop them above, or import a .f filelist.",
+      quickFixId: "uploadFiles",
+      quickFixLabel: "Upload RTL",
     });
     return issues;
   }
@@ -209,9 +209,9 @@ export function validateProjectConfig(
         id: "no-tb",
         severity: "error",
         message: "No Python testbench (.py) is selected.",
-        detail: "Select a testbench or auto-generate a starter pyuvm/cocotb testbench.",
-        quickFixId: "generateTb",
-        quickFixLabel: "Generate TB",
+        detail: "Upload a .py testbench, select one in Testbenches, or generate a starter pyuvm/cocotb testbench.",
+        quickFixId: scan.testFiles.length === 0 ? "uploadTb" : "generateTb",
+        quickFixLabel: scan.testFiles.length === 0 ? "Upload TB (.py)" : "Generate TB",
       });
     } else if (!fs.existsSync(config.testFilePath)) {
       issues.push({

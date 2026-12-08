@@ -1,9 +1,12 @@
 import * as fs from "fs";
 import * as path from "path";
 import {
+  InstantiationRef,
   ModuleInfo,
   PortInfo,
   ProjectPreset,
+  RtlHierarchyAnalysis,
+  RtlTreeNode,
   TestCaseInfo,
   TestFileInfo,
   WorkspaceScanResult,
@@ -158,17 +161,17 @@ export function detectProjectPresets(
     return [];
   }
 
-  // Root-level project if files live directly in rootDir, rootDir/rtl, or rootDir/tb
   const rootPrefix = path.resolve(rootDir) + path.sep;
   const subDirs = topEntries
     .filter((d) => d.isDirectory() && !IGNORED_DIRS.has(d.name))
     .map((d) => d.name);
 
-  for (const sub of subDirs) {
-    if (sub === "extension" || sub === "rtl" || sub === "tb" || sub === "src" || sub === "inc" || sub === "include") {
-      continue;
-    }
-    const subPath = path.join(rootDir, sub);
+  const pickBestFilelist = (files: string[]): string | undefined => {
+    if (files.length === 0) return undefined;
+    return [...files].sort((a, b) => a.split(path.sep).length - b.split(path.sep).length)[0];
+  };
+
+  const inspectSubproject = (subPath: string, label: string): ProjectPreset | null => {
     const subPrefix = path.resolve(subPath) + path.sep;
     const subRtl = rtlFiles.filter((f) => path.resolve(f).startsWith(subPrefix));
     const subPy = pythonFiles.filter((f) => path.resolve(f).startsWith(subPrefix));
@@ -180,14 +183,58 @@ export function detectProjectPresets(
         fs.existsSync(path.join(subPath, ".silleypoint.json")) ||
         fs.existsSync(path.join(subPath, ".verif_runner.json")))
     ) {
-      presets.push({
-        id: sub,
-        name: sub,
+      return {
+        id: label,
+        name: label,
         rootDir: subPath,
-        filelistPath: subF[0],
+        filelistPath: pickBestFilelist(subF),
         rtlCount: subRtl.length,
         testCount: subPy.length,
-      });
+      };
+    }
+    return null;
+  };
+
+  const CONTAINER_SKIP = new Set(["rtl", "tb", "tests", "src", "inc", "include", "docs", "extension"]);
+
+  for (const sub of subDirs) {
+    if (CONTAINER_SKIP.has(sub)) {
+      continue;
+    }
+    const subPath = path.join(rootDir, sub);
+    if (sub === "extension" || fs.existsSync(path.join(subPath, "src", "extension.ts"))) {
+      continue;
+    }
+
+    // If `sub` hosts nested subprojects (e.g. `examples/complex_soc_switch`, `examples/sample_axi_router`),
+    // promote each subproject cleanly rather than collapsing all of them into one mixed preset.
+    let childEntries: fs.Dirent[] = [];
+    try {
+      childEntries = fs.readdirSync(subPath, { withFileTypes: true });
+    } catch {
+      childEntries = [];
+    }
+    const nestedProjects: ProjectPreset[] = [];
+    const hasDirectRtlOrProfile =
+      fs.existsSync(path.join(subPath, "rtl")) ||
+      fs.existsSync(path.join(subPath, "src")) ||
+      fs.existsSync(path.join(subPath, ".silleypoint.json")) ||
+      fs.existsSync(path.join(subPath, "files.f"));
+
+    if (!hasDirectRtlOrProfile) {
+      for (const ch of childEntries) {
+        if (!ch.isDirectory() || IGNORED_DIRS.has(ch.name) || CONTAINER_SKIP.has(ch.name)) continue;
+        const chPath = path.join(subPath, ch.name);
+        const nested = inspectSubproject(chPath, `${sub}/${ch.name}`);
+        if (nested) nestedProjects.push(nested);
+      }
+    }
+
+    if (nestedProjects.length > 0) {
+      presets.push(...nestedProjects);
+    } else {
+      const single = inspectSubproject(subPath, sub);
+      if (single) presets.push(single);
     }
   }
 
@@ -225,6 +272,7 @@ export function scanWorkspaceDirectory(
   const headerFiles: string[] = [];
   const pythonFiles: string[] = [];
   const filelistFiles: string[] = [];
+  const resolvedRoot = rootDir ? path.resolve(rootDir) : "";
 
   function walk(dir: string) {
     let entries: fs.Dirent[];
@@ -239,6 +287,14 @@ export function scanWorkspaceDirectory(
       }
       const fullPath = path.join(dir, entry.name);
       if (entry.isDirectory()) {
+        // Never ingest SilleyPoint's own extension source/bundled demo tree when opened from the parent repo.
+        if (
+          path.resolve(fullPath) !== resolvedRoot &&
+          fs.existsSync(path.join(fullPath, "src", "extension.ts")) &&
+          fs.existsSync(path.join(fullPath, "package.json"))
+        ) {
+          continue;
+        }
         walk(fullPath);
       } else if (entry.isFile()) {
         const ext = path.extname(entry.name).toLowerCase();
@@ -537,68 +593,291 @@ const SV_KEYWORDS = new Set([
   "casez", "endcase", "default", "always", "always_ff", "always_comb", "always_latch",
   "initial", "final", "assign", "generate", "endgenerate", "genvar", "function",
   "endfunction", "task", "endtask", "return", "localparam", "parameter", "typedef",
-  "struct", "enum", "union", "logic", "reg", "wire", "bit", "int", "integer",
+  "struct", "enum", "union", "logic", "reg", "wire", "bit", "int", "integer", "shortint",
+  "longint", "byte", "real", "realtime", "time", "string", "void", "signed", "unsigned",
+  "const", "static", "automatic", "local", "protected", "virtual", "extern", "pure", "ref",
+  "unique", "unique0", "priority", "tri", "var", "supply0", "supply1",
   "input", "output", "inout", "modport", "import", "export", "assert", "property",
-  "sequence", "fork", "join", "join_any", "join_none", "wait", "posedge", "negedge",
-  "cover", "assume", "restrict", "clocking", "constraint", "covergroup", "class", "endclass",
+  "sequence", "endsequence", "endproperty", "fork", "join", "join_any", "join_none", "wait",
+  "posedge", "negedge", "cover", "assume", "restrict", "clocking", "endclocking",
+  "constraint", "covergroup", "endgroup", "class", "endclass", "program", "endprogram",
+  "and", "nand", "or", "nor", "xor", "xnor", "buf", "not", "bufif0", "bufif1", "notif0", "notif1",
 ]);
 
-function extractInstantiatedModules(body: string, selfName: string): string[] {
-  const mods = new Set<string>();
-  // Strip behavioral procedural / function / task blocks won't confuse module header matching
-  const candRe = /(?:^|[;\n:]|\bbegin\b|\belse\b)\s*([A-Za-z_]\w*)(?:\s*#|\s+[A-Za-z_]\w*)/gm;
-  let cm: RegExpExecArray | null;
-  while ((cm = candRe.exec(body)) !== null) {
-    const modType = cm[1];
-    if (SV_KEYWORDS.has(modType) || modType === selfName) continue;
+const BOUNDARY_SKIP_BLOCKS: Record<string, RegExp> = {
+  function: /\bendfunction\b/g,
+  task: /\bendtask\b/g,
+  class: /\bendclass\b/g,
+  clocking: /\bendclocking\b/g,
+  covergroup: /\bendgroup\b/g,
+  property: /\bendproperty\b/g,
+  sequence: /\bendsequence\b/g,
+};
 
-    let cursor = cm.index + cm[0].indexOf(modType) + modType.length;
-    while (cursor < body.length && /\s/.test(body[cursor])) cursor++;
+const PAREN_CONDITION_KEYWORDS = new Set([
+  "if", "for", "case", "casex", "casez", "foreach", "repeat", "while", "wait",
+]);
 
-    // Optional #( ... ) parameter list with balanced parentheses
-    if (body[cursor] === "#") {
-      cursor++;
-      while (cursor < body.length && /\s/.test(body[cursor])) cursor++;
-      if (body[cursor] !== "(") continue;
-      const closeP = findMatchingParen(body, cursor);
-      if (closeP === -1) continue;
-      cursor = closeP + 1;
-      while (cursor < body.length && /\s/.test(body[cursor])) cursor++;
-    }
+function countNewlines(s: string, start: number, end: number): number {
+  let n = 0;
+  for (let i = start; i < end; i++) {
+    if (s[i] === "\n") n++;
+  }
+  return n;
+}
 
-    // Instance identifier
-    const instMatch = body.slice(cursor).match(/^([A-Za-z_]\w*)/);
-    if (!instMatch) continue;
-    const instName = instMatch[1];
-    if (SV_KEYWORDS.has(instName)) continue;
-    cursor += instName.length;
-    while (cursor < body.length && /\s/.test(body[cursor])) cursor++;
-
-    // Optional unpacked array range `[N-1:0]`
-    while (body[cursor] === "[") {
-      const closeB = body.indexOf("]", cursor);
-      if (closeB === -1) break;
-      cursor = closeB + 1;
-      while (cursor < body.length && /\s/.test(body[cursor])) cursor++;
-    }
-
-    // Port connection `( ... )` ending with `;`
-    if (body[cursor] !== "(") continue;
-    const closeConn = findMatchingParen(body, cursor);
-    if (closeConn === -1) continue;
-    let after = closeConn + 1;
-    while (after < body.length && /\s/.test(body[after])) after++;
-    if (body[after] === ";") {
-      mods.add(modType);
+function skipBalancedBrackets(src: string, idx: number): number {
+  let p = idx;
+  while (p < src.length) {
+    while (p < src.length && /\s/.test(src[p])) p++;
+    if (src[p] !== "[") break;
+    let depth = 0;
+    while (p < src.length) {
+      if (src[p] === "[") depth++;
+      else if (src[p] === "]") {
+        depth--;
+        if (depth === 0) {
+          p++;
+          break;
+        }
+      }
+      p++;
     }
   }
-  return Array.from(mods);
+  return p;
+}
+
+function extractInstantiations(
+  body: string,
+  selfName: string,
+  bodyStartLine: number
+): InstantiationRef[] {
+  const refs: InstantiationRef[] = [];
+  const seenKey = new Set<string>();
+  let i = 0;
+  let line = bodyStartLine;
+  let parenDepth = 0;
+  let bracketDepth = 0;
+  let atBoundary = true;
+
+  const advanceTo = (nextIdx: number) => {
+    if (nextIdx > i) {
+      line += countNewlines(body, i, nextIdx);
+      i = nextIdx;
+    }
+  };
+
+  while (i < body.length) {
+    const ch = body[i];
+    if (ch === "\n") {
+      line++;
+      i++;
+      continue;
+    }
+    if (ch === " " || ch === "\t" || ch === "\r") {
+      i++;
+      continue;
+    }
+    if (ch === '"') {
+      i++;
+      while (i < body.length) {
+        if (body[i] === "\\" && i + 1 < body.length) {
+          if (body[i + 1] === "\n") line++;
+          i += 2;
+          continue;
+        }
+        if (body[i] === "\n") line++;
+        if (body[i] === '"') {
+          i++;
+          break;
+        }
+        i++;
+      }
+      continue;
+    }
+    if (ch === "(") {
+      parenDepth++;
+      i++;
+      continue;
+    }
+    if (ch === ")") {
+      parenDepth = Math.max(0, parenDepth - 1);
+      i++;
+      continue;
+    }
+    if (ch === "[") {
+      bracketDepth++;
+      i++;
+      continue;
+    }
+    if (ch === "]") {
+      bracketDepth = Math.max(0, bracketDepth - 1);
+      i++;
+      continue;
+    }
+
+    if (parenDepth > 0 || bracketDepth > 0) {
+      i++;
+      continue;
+    }
+
+    if (ch === ";") {
+      atBoundary = true;
+      i++;
+      continue;
+    }
+
+    if (!/[A-Za-z_]/.test(ch)) {
+      if (ch === "=") {
+        atBoundary = false;
+      }
+      i++;
+      continue;
+    }
+
+    const idStart = i;
+    const idLine = line;
+    let idEnd = i + 1;
+    while (idEnd < body.length && /[A-Za-z0-9_$]/.test(body[idEnd])) idEnd++;
+    const tok = body.slice(idStart, idEnd);
+
+    const endSkipRe = BOUNDARY_SKIP_BLOCKS[tok];
+    if (endSkipRe) {
+      endSkipRe.lastIndex = idEnd;
+      const m = endSkipRe.exec(body);
+      if (m) {
+        advanceTo(m.index + m[0].length);
+      } else {
+        advanceTo(idEnd);
+      }
+      atBoundary = true;
+      continue;
+    }
+
+    if (tok === "begin" || tok === "fork") {
+      let p = idEnd;
+      while (p < body.length && /\s/.test(body[p])) p++;
+      if (body[p] === ":") {
+        p++;
+        while (p < body.length && /\s/.test(body[p])) p++;
+        while (p < body.length && /[A-Za-z0-9_$]/.test(body[p])) p++;
+      }
+      advanceTo(p);
+      atBoundary = true;
+      continue;
+    }
+
+    if (tok === "end" || tok === "endgenerate" || tok === "generate" || tok === "else") {
+      advanceTo(idEnd);
+      atBoundary = true;
+      continue;
+    }
+
+    if (tok === "unique" || tok === "unique0" || tok === "priority") {
+      advanceTo(idEnd);
+      continue;
+    }
+
+    if (PAREN_CONDITION_KEYWORDS.has(tok)) {
+      let p = idEnd;
+      while (p < body.length && /\s/.test(body[p])) p++;
+      if (body[p] === "(") {
+        const closeP = findMatchingParen(body, p);
+        if (closeP !== -1) p = closeP + 1;
+      }
+      advanceTo(p);
+      atBoundary = true;
+      continue;
+    }
+
+    if (atBoundary && !SV_KEYWORDS.has(tok) && tok !== selfName) {
+      let p = idEnd;
+      while (p < body.length && /\s/.test(body[p])) p++;
+      if (body[p] === "#") {
+        p++;
+        while (p < body.length && /\s/.test(body[p])) p++;
+        if (body[p] === "(") {
+          const closeP = findMatchingParen(body, p);
+          if (closeP !== -1) {
+            p = closeP + 1;
+            while (p < body.length && /\s/.test(body[p])) p++;
+          } else {
+            p = -1;
+          }
+        } else {
+          p = -1;
+        }
+      }
+
+      if (p !== -1) {
+        const parsedInstances: InstantiationRef[] = [];
+        let ok = false;
+        while (p < body.length) {
+          while (p < body.length && /\s/.test(body[p])) p++;
+          const instMatch = body.slice(p).match(/^([A-Za-z_]\w*)/);
+          if (!instMatch || SV_KEYWORDS.has(instMatch[1])) {
+            break;
+          }
+          const instName = instMatch[1];
+          const instLine = idLine + countNewlines(body, idStart, p);
+          p += instName.length;
+          p = skipBalancedBrackets(body, p);
+          while (p < body.length && /\s/.test(body[p])) p++;
+          if (body[p] !== "(") {
+            break;
+          }
+          const closeConn = findMatchingParen(body, p);
+          if (closeConn === -1) {
+            break;
+          }
+          parsedInstances.push({ moduleName: tok, instanceName: instName, line: instLine });
+          p = closeConn + 1;
+          while (p < body.length && /\s/.test(body[p])) p++;
+          if (body[p] === ",") {
+            p++;
+            continue;
+          }
+          if (body[p] === ";") {
+            p++;
+            ok = true;
+          }
+          break;
+        }
+
+        if (ok && parsedInstances.length > 0) {
+          for (const ref of parsedInstances) {
+            const key = `${ref.moduleName}:${ref.instanceName}:${ref.line}`;
+            if (!seenKey.has(key)) {
+              seenKey.add(key);
+              refs.push(ref);
+            }
+          }
+          advanceTo(p);
+          atBoundary = true;
+          continue;
+        }
+      }
+    }
+
+    advanceTo(idEnd);
+    atBoundary = false;
+  }
+
+  return refs;
+}
+
+function extractInstantiatedModules(body: string, selfName: string, bodyStartLine = 1): string[] {
+  return Array.from(
+    new Set(extractInstantiations(body, selfName, bodyStartLine).map((r) => r.moduleName))
+  );
 }
 
 export function parseRtlSource(cleaned: string, filePath: string): ModuleInfo[] {
   const includes = Array.from(cleaned.matchAll(/`include\s+"([^"]+)"/g)).map((m) => m[1]);
   const hasTimingConstructs =
-    /(?:^|\W)(?:#\s*\d+|#\s*\([^)]+\)|wait\s*\(|fork\b|forever\b)/.test(cleaned);
+    /\b(?:wait\s*\(|fork\b|forever\b)|(?:^|[;\n:]|\bbegin\b|\belse\b|<=|=)\s*#\s*(?:\d+(?:\.\d+)?(?:\s*(?:fs|ps|ns|us|ms|s))?|\([^)]+\))/m.test(
+      cleaned
+    );
 
   const results: ModuleInfo[] = [];
 
@@ -667,6 +946,7 @@ export function parseRtlSource(cleaned: string, filePath: string): ModuleInfo[] 
       }
     }
 
+    const bodyStartLine = cleaned.slice(0, cursor).split("\n").length;
     const endKw = declKind === "interface" ? /\bendinterface\b/ : /\bendmodule\b/;
     const restAfter = cleaned.slice(cursor);
     const endMatch = endKw.exec(restAfter);
@@ -676,7 +956,8 @@ export function parseRtlSource(cleaned: string, filePath: string): ModuleInfo[] 
       ports = parseNonAnsiBodyPorts(nonAnsiNames, body);
     }
 
-    const instantiatedModules = extractInstantiatedModules(body, name);
+    const instantiations = extractInstantiations(body, name, bodyStartLine);
+    const instantiatedModules = Array.from(new Set(instantiations.map((r) => r.moduleName)));
 
     results.push({
       name,
@@ -686,12 +967,195 @@ export function parseRtlSource(cleaned: string, filePath: string): ModuleInfo[] 
       parameters,
       ports,
       instantiatedModules,
+      instantiations,
       includes,
       hasTimingConstructs,
     });
   }
 
   return results;
+}
+
+export function analyzeRtlHierarchy(
+  selectedModules: ModuleInfo[],
+  configuredTop = "",
+  autoDetect = true
+): RtlHierarchyAnalysis {
+  const candidates = selectedModules.filter((m) => m.kind !== "package");
+  const moduleCandidates = candidates.filter((m) => m.kind === "module");
+  const modMap = new Map<string, ModuleInfo>();
+  for (const m of candidates) {
+    if (!modMap.has(m.name)) {
+      modMap.set(m.name, m);
+    }
+  }
+
+  const inDegree = new Map<string, number>();
+  for (const m of candidates) {
+    inDegree.set(m.name, 0);
+  }
+  for (const m of candidates) {
+    const refs =
+      m.instantiations ||
+      (m.instantiatedModules || []).map((mn) => ({
+        moduleName: mn,
+        instanceName: mn,
+        line: m.line,
+      }));
+    for (const r of refs) {
+      if (r.moduleName !== m.name && inDegree.has(r.moduleName)) {
+        inDegree.set(r.moduleName, (inDegree.get(r.moduleName) || 0) + 1);
+      }
+    }
+  }
+
+  const statsMemo = new Map<string, { count: number; maxDepth: number }>();
+  const computeStats = (modName: string, visiting: Set<string>): { count: number; maxDepth: number } => {
+    const cached = statsMemo.get(modName);
+    if (cached) return cached;
+    const mod = modMap.get(modName);
+    if (!mod || visiting.has(modName)) {
+      return { count: 0, maxDepth: 0 };
+    }
+    visiting.add(modName);
+    const refs =
+      mod.instantiations ||
+      (mod.instantiatedModules || []).map((mn) => ({
+        moduleName: mn,
+        instanceName: mn,
+        line: mod.line,
+      }));
+    let count = 0;
+    let maxDepth = 0;
+    for (const r of refs) {
+      const childStats = computeStats(r.moduleName, visiting);
+      count += 1 + childStats.count;
+      maxDepth = Math.max(maxDepth, 1 + childStats.maxDepth);
+    }
+    visiting.delete(modName);
+    const res = { count, maxDepth };
+    statsMemo.set(modName, res);
+    return res;
+  };
+
+  const rankList = (moduleCandidates.length > 0 ? moduleCandidates : candidates).map((m, idx) => {
+    const st = computeStats(m.name, new Set());
+    return {
+      name: m.name,
+      inDeg: inDegree.get(m.name) || 0,
+      count: st.count,
+      depth: st.maxDepth,
+      idx,
+    };
+  });
+
+  rankList.sort((a, b) => {
+    const aUnref = a.inDeg === 0 ? 1 : 0;
+    const bUnref = b.inDeg === 0 ? 1 : 0;
+    if (aUnref !== bUnref) return bUnref - aUnref;
+    if (a.count !== b.count) return b.count - a.count;
+    if (a.depth !== b.depth) return b.depth - a.depth;
+    return b.idx - a.idx;
+  });
+
+  const detectedTopModule = rankList[0]?.name || "";
+  const candidateRoots = rankList.filter((r) => r.inDeg === 0).map((r) => r.name);
+  const activeTopModule =
+    autoDetect || !configuredTop || !modMap.has(configuredTop)
+      ? detectedTopModule
+      : configuredTop;
+
+  const unresolvedSet = new Set<string>();
+  const reachableFromActive = new Set<string>();
+
+  const buildNode = (
+    modName: string,
+    instanceName: string,
+    callLine: number,
+    pathId: string,
+    ancestors: Set<string>,
+    trackReachable: boolean
+  ): RtlTreeNode => {
+    const def = modMap.get(modName);
+    if (!def) {
+      unresolvedSet.add(modName);
+      return {
+        id: pathId,
+        instanceName,
+        moduleName: modName,
+        kind: "missing",
+        filePath: "",
+        line: callLine,
+        missing: true,
+        children: [],
+      };
+    }
+
+    if (trackReachable) reachableFromActive.add(modName);
+
+    if (ancestors.has(modName)) {
+      return {
+        id: pathId,
+        instanceName,
+        moduleName: modName,
+        kind: def.kind === "interface" ? "interface" : "module",
+        filePath: def.filePath,
+        line: def.line,
+        recursive: true,
+        children: [],
+      };
+    }
+
+    const nextAncestors = new Set(ancestors);
+    nextAncestors.add(modName);
+
+    const refs =
+      def.instantiations ||
+      (def.instantiatedModules || []).map((mn, idx) => ({
+        moduleName: mn,
+        instanceName: `u_${idx}`,
+        line: def.line,
+      }));
+
+    const children = refs.map((r, idx) =>
+      buildNode(
+        r.moduleName,
+        r.instanceName,
+        r.line,
+        `${pathId}/${r.instanceName}_${idx}`,
+        nextAncestors,
+        trackReachable
+      )
+    );
+
+    return {
+      id: pathId,
+      instanceName,
+      moduleName: modName,
+      kind: def.kind === "interface" ? "interface" : "module",
+      filePath: def.filePath,
+      line: def.line,
+      children,
+    };
+  };
+
+  const roots: RtlTreeNode[] = [];
+  if (activeTopModule && modMap.has(activeTopModule)) {
+    roots.push(buildNode(activeTopModule, activeTopModule, 1, activeTopModule, new Set(), true));
+  }
+  for (const cand of candidateRoots) {
+    if (cand !== activeTopModule && !reachableFromActive.has(cand)) {
+      roots.push(buildNode(cand, cand, 1, cand, new Set(), false));
+    }
+  }
+
+  return {
+    detectedTopModule,
+    activeTopModule,
+    candidateRoots,
+    roots,
+    unresolvedModules: Array.from(unresolvedSet),
+  };
 }
 
 export function parseRtlFile(filePath: string, defines: string[] = []): ModuleInfo[] {

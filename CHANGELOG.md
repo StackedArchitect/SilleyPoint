@@ -2,6 +2,21 @@
 
 All notable changes to **SilleyPoint** are documented in this file.
 
+## [0.2.1] - 2026-12-08
+
+Reliability and Setup UX upgrade fixing SoC hierarchy parsing and adding dedicated Testbench upload and live pre-simulation module-tree inspection.
+
+### Added
+- **Live Auto Top-Module Detector & Module Hierarchy Tree**: Automatically detects the deepest un-instantiated root module across checked/uploaded RTL sources (`Auto` toggle + manual lock override) and renders an interactive pre-simulation **Top → Submodule → Sub-submodule** tree inside the RTL card (with click-to-open RTL line, `[MISS]` unresolved indicators, and 1-click `Set Top` on secondary roots).
+- **Dedicated Testbenches (.py) Upload Section**: Added **Upload TB**, **Browse**, **Open**, drag-and-drop `.py` upload dropzone (supporting single/multi `.py` testbenches and helper modules with Copy-to-`tb/` vs Link-in-place), extra helper `PYTHONPATH` wiring, and per-file remove/select actions.
+- **Setup Reset & Workspace Schema Migration**: Added a **Reset** action in Project Profile and automatic workspace state migration so stale pre-fix top-module caches reset cleanly.
+
+### Fixed
+- Fixed `extractInstantiations()` missing child modules (`legacy_pipe_stage`, `tap_monitor`, `pkt_fifo`) inside `generate` blocks after `end` or `: label`, which previously caused SoC builds to mis-detect leaf modules as top.
+- Fixed `hasTimingConstructs` false positive on parameterized module/interface instantiations such as `soc_axis_if #(8)`.
+- Fixed `detectProjectPresets()` collapsing nested example subdirectories when opened from the repository root, and excluded extension host internals (`extension/`) from RTL/Python scans.
+- Removed built-in demo quickstart buttons from the RTL Sources & Upload card so Setup starts cleanly from workspace or user-uploaded files.
+
 ## [0.2.0] - 2026-12-08
 
 Major upgrade focused on full-scale SystemVerilog netlist fidelity, non-blocking large-SoC schematics, interactive debug exploration, and VaporView sync reliability.

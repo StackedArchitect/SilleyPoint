@@ -20,6 +20,12 @@ export interface PortInfo {
   modport?: string;
 }
 
+export interface InstantiationRef {
+  moduleName: string;
+  instanceName: string;
+  line: number;
+}
+
 export interface ModuleInfo {
   name: string;
   kind?: "module" | "interface" | "package";
@@ -28,8 +34,29 @@ export interface ModuleInfo {
   parameters: string[];
   ports: PortInfo[];
   instantiatedModules?: string[];
+  instantiations?: InstantiationRef[];
   includes?: string[];
   hasTimingConstructs?: boolean;
+}
+
+export interface RtlTreeNode {
+  id: string;
+  instanceName: string;
+  moduleName: string;
+  kind: "module" | "interface" | "missing";
+  filePath: string;
+  line: number;
+  missing?: boolean;
+  recursive?: boolean;
+  children: RtlTreeNode[];
+}
+
+export interface RtlHierarchyAnalysis {
+  detectedTopModule: string;
+  activeTopModule: string;
+  candidateRoots: string[];
+  roots: RtlTreeNode[];
+  unresolvedModules: string[];
 }
 
 export interface TestCaseInfo {
@@ -72,7 +99,7 @@ export interface ValidationIssue {
   severity: "error" | "warning";
   message: string;
   detail?: string;
-  quickFixId?: "enableTiming" | "generateTb" | "rescan" | "uploadFiles" | "addIncludeDir" | "autoSelectTop" | "loadDemoRouter" | "loadDemoFifo";
+  quickFixId?: "enableTiming" | "generateTb" | "rescan" | "uploadFiles" | "uploadTb" | "addIncludeDir" | "autoSelectTop";
   quickFixLabel?: string;
 }
 
@@ -112,7 +139,9 @@ export interface SimulationConfig {
   defines: string[];
   parameters: string[];
   topModule: string;
+  topModuleAuto?: boolean;
   testFilePath: string;
+  pythonDirs?: string[];
   testcase: string;
   traceFormat: TraceFormat;
   traceStructs: boolean;
