@@ -2,6 +2,33 @@
 
 All notable changes to **SilleyPoint** are documented in this file.
 
+## [0.2.0] - 2026-12-08
+
+Major upgrade focused on full-scale SystemVerilog netlist fidelity, non-blocking large-SoC schematics, interactive debug exploration, and VaporView sync reliability.
+
+### Added
+- **Full-Scale AST & Netlist Extraction (`verif-analyzer`)**:
+  - 2-pass `varp` resolution with `__BRA__`/`__KET__` normalization across nested `generate for` / `generate if` / `generate case` scopes.
+  - Packed `struct` bitfield recovery (`STRUCTDTYPE` + `STRUCTSEL` / `MEMBERSEL`) and constant input tie-off pills (`1'b0`, `'hFF`, etc.).
+  - Semantic block classification for `always_ff`, `always_comb`, `always_mux`, `always_latch`, `logic_cluster`, `cont_assign`, `initial`, and `fsm`.
+  - Bidirectional whole-vector <-> partial-slice driver matching (`bus` <-> `bus[7:0]`).
+- **Zero-Truncation Schematics & Lazy Scope Loading**:
+  - Replaced silent `MAX_LOGIC_BLOCKS` (20) truncation with semantic `logic_cluster` grouping; removed 150-scope and depth-12 caps in favor of cycle-guarded hierarchy up to depth 64 and on-demand `sim_out/scopes/*.json` loading alongside `scope_manifest`.
+  - Multi-scope pre-sim signal relevance synthesis (`Elaborate & Lint`) spanning child modules, interfaces, and generate blocks.
+- **Worker ELK Layout & Interactive Schematic UX**:
+  - Offloaded ELK graph layout to a Web Worker (`elk-worker.min.js`) with adaptive Light / Dark / High-Contrast VS Code SVG palettes.
+  - Added right-click & toolbar Fan-In / Fan-Out cone isolation & shortest-path tracing, **Clk/Rst Stubs** mode, collapsible bus **Bundles**, floating **Minimap** with drag panning, **Back/Forward** scope history, and pin-level RTL jump-to-line.
+- **UI/UX, VaporView & Preflight Scaling**:
+  - Unified `Ctrl+K` **Quick-Find** across scopes, schematic blocks, and relevant nets.
+  - Resizable Hierarchy Tree & Workbench splitters persisted in webview state, filterable Simulation Console pills, per-signal VaporView radix (`hex`/`bin`/`dec`/`signed`), and persistent Watch-List stars.
+  - Non-ANSI Verilog ports, `interface.modport` ports, `` `ifdef ``/`` `ifndef `` conditional filtering, balanced nested `#(...)` / positional / arrayed instantiations, topological compile ordering, nested `.f`/`-F` filelists, CPU-scaled `make -j<nproc>`, and `--trace-depth` / `--trace-max-array` settings.
+- **SoC Stress Benchmark**: Added [`examples/complex_soc_switch/`](examples/complex_soc_switch/) exercising multi-lane nested generates, structs, modports, non-ANSI leaf `.v`, nested `.f` filelists, and >25 combinational/sequential logic blocks.
+
+### Fixed
+- Fixed `silleypoint.autoPopulateNets: false` being overridden by `forcePopulate: true` inside `runSimulation()`.
+- Fixed Nets panel category filter pills (`clk_rst`, `io`, `fsm_ctrl`, `internal`) to match Rust analyzer category values (`clock`/`reset`, `primary_io`, `fsm`/`control`, `internal`/`submodule_io`).
+- Fixed `resolve_analyzer_bin()` and `setup_toolchain.sh` version checks so stale `0.1.0` `verif-analyzer` binaries in `~/.local/bin` never shadow updated extension builds.
+
 ## [0.1.0] - 2026-12-07
 
 First public release of **SilleyPoint — RTL-to-GDS Verification Studio**.

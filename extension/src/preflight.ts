@@ -1,6 +1,7 @@
 import * as fs from "fs";
 import * as path from "path";
 import * as vscode from "vscode";
+import { parseRtlFile } from "./rtlParser";
 import {
   DiagnosticEntry,
   ModuleInfo,
@@ -47,11 +48,23 @@ export function validateProjectConfig(
     });
   }
 
-  // Detect duplicate module/interface/package names across selected files
-  const selectedSet = new Set(config.rtlFiles.map((f) => path.normalize(f).toLowerCase()));
-  const selectedModules: ModuleInfo[] = scan.modules.filter((m) =>
-    selectedSet.has(path.normalize(m.filePath).toLowerCase())
-  );
+  // Detect duplicate module/interface/package names across selected files, honoring active `defines`
+  const defines = config.defines || [];
+  const selectedModules: ModuleInfo[] = [];
+  if (defines.length > 0) {
+    for (const fp of config.rtlFiles) {
+      if (fs.existsSync(fp)) {
+        selectedModules.push(...parseRtlFile(fp, defines));
+      }
+    }
+  } else {
+    const selectedSet = new Set(config.rtlFiles.map((f) => path.normalize(f).toLowerCase()));
+    selectedModules.push(
+      ...scan.modules.filter((m) =>
+        selectedSet.has(path.normalize(m.filePath).toLowerCase())
+      )
+    );
+  }
   const byName = new Map<string, ModuleInfo[]>();
   for (const m of selectedModules) {
     const arr = byName.get(m.name) || [];
@@ -389,6 +402,8 @@ export function saveProfileFile(profileDir: string, config: SimulationConfig): s
     testcase: config.testcase,
     traceFormat: config.traceFormat,
     traceStructs: config.traceStructs,
+    traceDepth: config.traceDepth,
+    traceMaxArray: config.traceMaxArray,
     timing: config.timing,
     noFatal: config.noFatal,
     timescale: config.timescale,

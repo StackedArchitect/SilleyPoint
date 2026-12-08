@@ -4,7 +4,7 @@
   <p><strong>Zero-CLI RTL Simulation, Block Schematics, and Smart VaporView Waveforms inside VS Code</strong></p>
   <p>
     <a href="https://github.com/StackedArchitect/SilleyPoint/actions/workflows/ci.yml"><img src="https://img.shields.io/badge/CI-Rust%20%2B%20TypeScript-blue?style=flat-square" alt="CI Status" /></a>
-    <img src="https://img.shields.io/badge/version-0.1.0-teal?style=flat-square" alt="Version 0.1.0" />
+    <img src="https://img.shields.io/badge/version-0.2.0-teal?style=flat-square" alt="Version 0.2.0" />
     <img src="https://img.shields.io/badge/Verilator-%3E%3D5.036%20(5.054%20tested)-orange?style=flat-square" alt="Verilator" />
     <img src="https://img.shields.io/badge/cocotb%20%2B%20pyuvm-2.x%20%2F%205.x-purple?style=flat-square" alt="cocotb and pyuvm" />
     <img src="https://img.shields.io/badge/license-MIT-green?style=flat-square" alt="MIT License" />
@@ -59,11 +59,9 @@ After running **Elaborate & Lint** (Verilator `--json-only` + Rust AST analysis,
   <img src="docs/images/schematic-heatmap-live.png" alt="AXI Stream Router Schematic with Toggle Heatmap and Live VaporView Cursor Values" width="100%" />
 </p>
 
-- **Complex SystemVerilog AST Support**: Connects `interface` modport bundles (`merge_if`), unpacked arrays and sliced ports across `generate` loops (`gen_lanes[0]`, `gen_lanes[1]`), folds trivial alias assignments, and clusters datapath/combinational expressions cleanly.
-- **Two Abstraction Levels**: Switch instantaneously between **Detailed RTL** (`always_ff`, `always_comb`, `FSM`, continuous assigns, submodules, interfaces) and **Structural** (top ports, submodules, and interfaces only).
-- **Toggle Activity Heatmap**: Color-codes blocks and wires logarithmically by transition count from `.fst`/`.vcd` data, with dashed styling on zero-toggle dead paths.
-- **Live Cursor Back-Annotation**: Scrub the cursor anywhere inside VaporView (`onDidSetMarker`) and watch pin/wire values update live across the schematic (`@ 180ns`, `16'hA401`).
-- **One-Click Diagram Export**: Export the full schematic canvas as a standalone **SVG** vector diagram or `@2x` Retina **PNG** for design reviews and pull requests.
+- **Complex SystemVerilog AST Support**: Recurses cleanly through nested `generate for` / `generate if` scopes, recovers packed `struct` fields (`in_flit.valid`, `in_flit.payload`), resolves bidirectional whole-vector and partial-slice drivers (`bus` <-> `bus[7:0]`), labels constant tie-off pills (`1'b0`, `'hFF`), collapses `interface`/protocol bus bundles (`Bundles`), and clusters dense logic (`>18` blocks) into `logic_cluster` nodes instead of dropping blocks.
+- **Worker-Backed Layout, Cone Tracing & Navigation**: Runs ELK graph layout asynchronously in a Web Worker (`elk-worker.min.js`), supports right-click & toolbar **Fan-In / Fan-Out** cone isolation and shortest-path tracing, **Clk/Rst Stubs** mode, floating **Minimap** panning, **Back/Forward** scope history, lazy on-demand scope loading (`sim_out/scopes/`), **`Ctrl+K` Quick-Find**, adaptive Light/Dark/High-Contrast SVG palettes, and resizable split panes.
+- **Two Abstraction Levels & Activity Overlays**: Switch instantaneously between **Detailed RTL** (`always_ff`, `always_comb`, `always_mux`, `always_latch`, `FSM`, `initial`, continuous assigns, submodules, interfaces) and **Structural**, overlay logarithmic **Toggle Heatmaps** + dead-path highlighting, scrub **VaporView** live cursor values (`@cursor`) onto schematic pins, and export vector **SVG** or `@2x` **PNG**.
 
 ---
 
@@ -75,13 +73,8 @@ Instead of dumping thousands of internal Verilator signals or leaving VaporView 
   <img src="docs/images/relevant-nets-vaporview.png" alt="Relevant Nets Panel synced with Grouped VaporView Waveform Session" width="100%" />
 </p>
 
-- **Structured Wave Groups**: Automatically builds a `dump.vaporview.json` viewer state organized into:
-  1. **Clocks & Resets** (always preserved and placed first)
-  2. **Top Module (`<top>`)** primary handshakes and datapath ports
-  3. **FSM & Control** state registers, valids, grants, and flags
-  4. **Submodules & Interfaces** key child-hierarchy boundaries and `interface` channels
-  5. **Relevant Internals** active multi-toggle registers/wires (filtering giant memories unless inspected)
-- **Preserves Your Debug Layout**: Any signals you manually add inside VaporView are automatically retained in a **Pinned / Manual** group when you fix RTL and re-run tests.
+- **Structured Wave Groups & Custom Radix**: Automatically builds a `dump.vaporview.json` viewer state organized into **Clocks & Resets**, **Top Module**, **FSM & Control**, **Submodules & Interfaces**, and **Relevant Internals**, with per-signal radix selection (`hex` / `bin` / `dec` / `signed`) right from the Nets panel and persistent **Watch-List** pins across re-runs.
+- **Preserves Manual Layout & Respects Auto-Import Setting**: Hand-added VaporView signals remain safe inside **Pinned / Manual** across re-runs, and disabling `silleypoint.autoPopulateNets` reliably keeps custom viewer sessions untouched until you explicitly re-sync.
 
 ---
 
@@ -131,11 +124,11 @@ flowchart LR
 ### Try the Included Examples in 30 Seconds
 
 1. Install **SilleyPoint** (from VSIX or Marketplace) alongside **VaporView**.
-2. Open the `examples/` folder in VS Code (`File -> Open Folder... -> SilleyPoint/examples`), **or** open any empty folder and click **Load AXI Router Demo** in the Setup panel.
-3. Select either **`sample_axi_router`** or **`sample_fifo_uvm`** in **Project Profile**.
-4. Click **Elaborate & Lint** (`☑`) to inspect the schematic immediately—or click **Run Simulation** (`▶`) to run the `pyuvm` regression, generate `dump.fst`, render the interactive schematic, and populate VaporView.
+2. Open the `examples/` folder in VS Code (`File -> Open Folder... -> SilleyPoint/examples`)—featuring **`sample_axi_router`**, **`sample_fifo_uvm`**, and **`complex_soc_switch`**—**or** open any empty folder and click **Load AXI Router Demo** / **Load FIFO UVM Demo** in the Setup panel.
+3. Select a project profile (`complex_soc_switch` stresses nested generates, packed structs, legacy non-ANSI `.v`, `interface.modport`, and dense logic clustering).
+4. Click **Elaborate & Lint** (`☑`) to inspect the schematic immediately—or click **Run Simulation** (`▶`) to run the `pyuvm` / `cocotb` regression, generate `dump.fst`, render the interactive schematic, and populate VaporView.
 
-See [examples/README.md](examples/README.md) for architecture details on both sample designs.
+See [examples/README.md](examples/README.md) for architecture details on all three sample designs.
 
 ---
 
@@ -155,6 +148,8 @@ Open VS Code Settings (`Ctrl+,`) and search for **`silleypoint`**:
 | `silleypoint.maxSignals` | `40` | Soft cap (`5`–`300`) for automatic VaporView netlist population. |
 | `silleypoint.simulationTimeoutSec` | `120` | Hard simulation timeout in seconds (`0` disables timeout). |
 | `silleypoint.traceStructs` | `true` | Pass `--trace-structs` to Verilator for packed struct and enum visibility. |
+| `silleypoint.traceDepth` | `0` | Limit Verilator waveform trace hierarchy depth (`0` = unlimited). |
+| `silleypoint.traceMaxArray` | `0` | Limit maximum unpacked array elements traced (`0` = default). |
 | `silleypoint.enableTiming` | `false` | Pass `--timing` for delay-containing SystemVerilog (`#`, `wait`, `fork`). |
 
 ---
@@ -168,7 +163,8 @@ SilleyPoint/
 ├── examples/
 │   ├── README.md                      # Walkthrough of sample designs & testbenches
 │   ├── sample_fifo_uvm/               # Parameterized Sync FIFO + pyuvm scoreboard verification
-│   └── sample_axi_router/             # Dual-lane AXI-Stream Router + package + SV interface + FSM arbiter
+│   ├── sample_axi_router/             # Dual-lane AXI-Stream Router + package + SV interface + FSM arbiter
+│   └── complex_soc_switch/            # Multi-lane SoC stress benchmark (generates, structs, non-ANSI .v, dense LUT)
 ├── extension/
 │   ├── media/                         # Webview UI (HTML/JS/CSS), codicons, ELK bundle & PNG/SVG icons
 │   ├── resources/
@@ -186,11 +182,11 @@ SilleyPoint/
 
 ## Roadmap (Toward RTL-to-GDS)
 
-SilleyPoint `v0.1` focuses on fast pre-silicon RTL linting, verification, structural introspection, and waveform synchronization. Planned milestones include:
+SilleyPoint `v0.2` focuses on full-scale RTL netlist extraction, scalable worker-backed schematics, interactive cone debugging, and VaporView fidelity. Planned milestones include:
 
-- **v0.2**: Pure SystemVerilog self-checking testbench execution (`verilator --binary`) without requiring Python, plus Verilator toggle/line coverage badges right in the Schematic tree.
-- **v0.3**: Yosys synthesis & pre-PnR gate-level schematic preview inside the Workbench tab.
-- **v0.4**: OpenLane / OpenROAD RTL-to-GDSII run profiles, PPA metrics tracking, and timing critical-path visualization.
+- **v0.3**: Pure SystemVerilog self-checking testbench execution (`verilator --binary`) without requiring Python, plus Verilator toggle/line coverage badges right in the Schematic tree.
+- **v0.4**: Yosys synthesis & pre-PnR gate-level schematic preview inside the Workbench tab.
+- **v0.5**: OpenLane / OpenROAD RTL-to-GDSII run profiles, PPA metrics tracking, and timing critical-path visualization.
 
 ---
 

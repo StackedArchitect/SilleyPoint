@@ -36,10 +36,24 @@ echo "Installing cocotb, pyuvm, pytest, and find-libpython into ${VENV_DIR}..."
 "${VENV_DIR}/bin/pip" install --upgrade pip
 "${VENV_DIR}/bin/pip" install --upgrade cocotb pyuvm pytest find-libpython
 
+EXPECTED_VER=""
+if [ -n "${RUST_DIR}" ] && [ -f "${RUST_DIR}/Cargo.toml" ]; then
+  EXPECTED_VER="$(grep -m1 '^version' "${RUST_DIR}/Cargo.toml" | sed -E 's/.*"([^"]+)".*/\1/' || true)"
+fi
+NEED_ANALYZER_BUILD=0
 if ! verif-analyzer --help >/dev/null 2>&1; then
+  NEED_ANALYZER_BUILD=1
+elif [ -n "${EXPECTED_VER}" ]; then
+  CUR_VER="$(verif-analyzer --version 2>/dev/null || true)"
+  if ! echo "${CUR_VER}" | grep -qF "${EXPECTED_VER}"; then
+    NEED_ANALYZER_BUILD=1
+  fi
+fi
+
+if [ "${NEED_ANALYZER_BUILD}" -eq 1 ]; then
   if [ -n "${RUST_DIR}" ] && [ -f "${RUST_DIR}/Cargo.toml" ]; then
     if command -v cargo >/dev/null 2>&1; then
-      echo "Building native verif-analyzer for ${OS_NAME}/${ARCH_NAME}..."
+      echo "Building native verif-analyzer (${EXPECTED_VER:-latest}) for ${OS_NAME}/${ARCH_NAME}..."
       (
         cd "${RUST_DIR}"
         cargo build --release

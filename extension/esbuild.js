@@ -7,13 +7,21 @@ const watch = process.argv.includes("--watch");
 function copyCodicons() {
   const srcDir = path.join(__dirname, "node_modules", "@vscode", "codicons", "dist");
   const dstDir = path.join(__dirname, "media", "codicons");
-  if (!fs.existsSync(srcDir)) return;
-  fs.mkdirSync(dstDir, { recursive: true });
-  for (const fname of ["codicon.css", "codicon.ttf"]) {
-    const src = path.join(srcDir, fname);
-    if (fs.existsSync(src)) {
-      fs.copyFileSync(src, path.join(dstDir, fname));
+  if (fs.existsSync(srcDir)) {
+    fs.mkdirSync(dstDir, { recursive: true });
+    for (const fname of ["codicon.css", "codicon.ttf"]) {
+      const src = path.join(srcDir, fname);
+      if (fs.existsSync(src)) {
+        fs.copyFileSync(src, path.join(dstDir, fname));
+      }
     }
+  }
+
+  const elkWorkerSrc = path.join(__dirname, "node_modules", "elkjs", "lib", "elk-worker.min.js");
+  const elkWorkerDst = path.join(__dirname, "media", "elk-worker.min.js");
+  if (fs.existsSync(elkWorkerSrc)) {
+    fs.mkdirSync(path.dirname(elkWorkerDst), { recursive: true });
+    fs.copyFileSync(elkWorkerSrc, elkWorkerDst);
   }
 }
 

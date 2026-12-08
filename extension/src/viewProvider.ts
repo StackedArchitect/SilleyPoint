@@ -14,7 +14,11 @@ import {
   parseFilelist,
   scanWorkspaceDirectory,
 } from "./rtlParser";
-import { loadAnalysisJson, SimulationRunner } from "./simRunner";
+import {
+  loadAnalysisJson,
+  loadScopeJson,
+  SimulationRunner,
+} from "./simRunner";
 import { generateStarterTestbench } from "./tbGenerator";
 import {
   DesignAnalysis,
@@ -42,6 +46,7 @@ const CONFIG_STATE_KEY = "silleypoint.projectConfig";
 const HISTORY_STATE_KEY = "silleypoint.runHistory";
 const PRESET_STATE_KEY = "silleypoint.activePresetId";
 const EXTERNAL_FILES_STATE_KEY = "silleypoint.externalFiles";
+const WATCHLIST_STATE_KEY = "silleypoint.pinnedWatchlist";
 
 export class SilleyPointController implements vscode.WebviewViewProvider, vscode.Disposable {
   public static readonly viewType = "silleypoint.panel";
@@ -85,6 +90,7 @@ export class SilleyPointController implements vscode.WebviewViewProvider, vscode
   };
   private history: RunHistoryEntry[] = [];
   private logs: string[] = [];
+  private pinnedWatchlist: string[] = [];
   private currentSchematicScopeId = "";
   private userClearedRtl = false;
 
@@ -105,6 +111,8 @@ export class SilleyPointController implements vscode.WebviewViewProvider, vscode
       testcase: "",
       traceFormat: vsCfg.get<"fst" | "vcd">("defaultTraceFormat", "fst"),
       traceStructs: vsCfg.get<boolean>("traceStructs", true),
+      traceDepth: vsCfg.get<number>("traceDepth", 0),
+      traceMaxArray: vsCfg.get<number>("traceMaxArray", 0),
       timing: vsCfg.get<boolean>("enableTiming", false),
       noFatal: false,
       timescale: "1ns/1ps",
@@ -127,6 +135,9 @@ export class SilleyPointController implements vscode.WebviewViewProvider, vscode
     this.externalFiles = context.workspaceState
       .get<string[]>(EXTERNAL_FILES_STATE_KEY, [])
       .filter((f) => typeof f === "string" && fs.existsSync(f));
+    this.pinnedWatchlist = context.workspaceState
+      .get<string[]>(WATCHLIST_STATE_KEY, [])
+      .filter((s) => typeof s === "string" && s.length > 0);
 
     this.refreshWorkspaceScan();
     this.loadExistingAnalysis();
@@ -190,16 +201,21 @@ export class SilleyPointController implements vscode.WebviewViewProvider, vscode
     time: number,
     units: string
   ): Promise<void> {
-    if (!this.analysis?.schematics) return;
+    if (!this.analysis) return;
+    const schematics = this.analysis.schematics || {};
+    const manifest = this.analysis.scope_manifest || {};
     const scopeId =
-      this.currentSchematicScopeId && this.analysis.schematics[this.currentSchematicScopeId]
+      this.currentSchematicScopeId &&
+      (schematics[this.currentSchematicScopeId] || manifest[this.currentSchematicScopeId])
         ? this.currentSchematicScopeId
-        : this.analysis.top_module && this.analysis.schematics[this.analysis.top_module]
+        : this.analysis.top_module &&
+          (schematics[this.analysis.top_module] || manifest[this.analysis.top_module])
         ? this.analysis.top_module
-        : Object.keys(this.analysis.schematics)[0];
+        : Object.keys(schematics)[0] || Object.keys(manifest)[0];
     if (!scopeId) return;
 
-    const scope = this.analysis.schematics[scopeId];
+    const scope = await this.resolveScope(scopeId);
+    if (!scope) return;
     const paths = new Set<string>();
     for (const e of scope.edges || []) {
       if (e.instance_path) paths.add(e.instance_path);
@@ -290,9 +306,24 @@ export class SilleyPointController implements vscode.WebviewViewProvider, vscode
     });
   }
 
+  private async resolveScope(scopeId: string): Promise<SchematicScope | undefined> {
+    if (!this.analysis) return undefined;
+    const existing = this.analysis.schematics?.[scopeId];
+    if (existing) return existing;
+    const entry = this.analysis.scope_manifest?.[scopeId];
+    if (!entry?.rel_path || !this.analysis.analysisDirHost) return undefined;
+    const vsCfg = vscode.workspace.getConfiguration("silleypoint");
+    const distro = vsCfg.get<string>("wslDistro", "Ubuntu") || "Ubuntu";
+    const loaded = loadScopeJson(this.analysis.analysisDirHost, entry.rel_path, distro);
+    if (loaded) {
+      this.analysis.schematics[scopeId] = loaded;
+    }
+    return loaded || undefined;
+  }
+
   public refreshWorkspaceScan(): void {
     const wsRoot = this.getWorkspaceRoot();
-    const globalScan = scanWorkspaceDirectory(wsRoot, this.externalFiles);
+    const globalScan = scanWorkspaceDirectory(wsRoot, this.externalFiles, this.config.defines || []);
 
     // Pick initial preset cleanly when workspace hosts subprojects (e.g. examples/ sample designs)
     if (globalScan.presets.length > 0) {
@@ -310,7 +341,7 @@ export class SilleyPointController implements vscode.WebviewViewProvider, vscode
     const effectiveRoot = activePreset ? activePreset.rootDir : wsRoot;
     const scopedScan =
       activePreset && activePreset.id !== "__root__"
-        ? scanWorkspaceDirectory(effectiveRoot, this.externalFiles)
+        ? scanWorkspaceDirectory(effectiveRoot, this.externalFiles, this.config.defines || [])
         : globalScan;
 
     this.scanResult = {
@@ -485,7 +516,8 @@ export class SilleyPointController implements vscode.WebviewViewProvider, vscode
     this.stage = res.passed ? "done" : "error";
 
     const hasSchematic = Boolean(
-      this.analysis?.schematics && Object.keys(this.analysis.schematics).length > 0
+      (this.analysis?.schematics && Object.keys(this.analysis.schematics).length > 0) ||
+      (this.analysis?.scope_manifest && Object.keys(this.analysis.scope_manifest).length > 0)
     );
     const preferredTab = hasSchematic ? "schematic" : "console";
     this.postMetaState(preferredTab);
@@ -615,7 +647,8 @@ export class SilleyPointController implements vscode.WebviewViewProvider, vscode
         relevantNets: this.analysis?.relevant_nets || [],
         autoPopulate: this.config.autoPopulateNets,
         preserveCustomNets: this.config.preserveCustomNets,
-        forcePopulate: true,
+        forcePopulate: false,
+        pinnedWatchlist: this.pinnedWatchlist,
       });
       this.vaporviewSync = syncRes;
       appendLine(`[VAPORVIEW] ${syncRes.message}`);
@@ -628,7 +661,8 @@ export class SilleyPointController implements vscode.WebviewViewProvider, vscode
 
     this.stage = result.passed ? "done" : "error";
     const hasSchematic = Boolean(
-      this.analysis?.schematics && Object.keys(this.analysis.schematics).length > 0
+      (this.analysis?.schematics && Object.keys(this.analysis.schematics).length > 0) ||
+      (this.analysis?.scope_manifest && Object.keys(this.analysis.scope_manifest).length > 0)
     );
     const preferredTab =
       !result.passed && !result.cancelled ? "console" : hasSchematic ? "schematic" : "console";
@@ -675,6 +709,7 @@ export class SilleyPointController implements vscode.WebviewViewProvider, vscode
       autoPopulate: true,
       preserveCustomNets: this.config.preserveCustomNets,
       forcePopulate: true,
+      pinnedWatchlist: this.pinnedWatchlist,
     });
     this.vaporviewSync = outcome;
     this.postMetaState();
@@ -702,6 +737,7 @@ export class SilleyPointController implements vscode.WebviewViewProvider, vscode
       autoPopulate: this.config.autoPopulateNets,
       preserveCustomNets: this.config.preserveCustomNets,
       forcePopulate: true,
+      pinnedWatchlist: this.pinnedWatchlist,
     });
     this.vaporviewSync = outcome;
     this.postMetaState();
@@ -787,6 +823,12 @@ export class SilleyPointController implements vscode.WebviewViewProvider, vscode
       this.config.traceFormat = obj.traceFormat;
     }
     if (typeof obj.traceStructs === "boolean") this.config.traceStructs = obj.traceStructs;
+    if (typeof obj.traceDepth === "number" && Number.isFinite(obj.traceDepth)) {
+      this.config.traceDepth = Math.max(0, Math.min(64, Math.round(obj.traceDepth)));
+    }
+    if (typeof obj.traceMaxArray === "number" && Number.isFinite(obj.traceMaxArray)) {
+      this.config.traceMaxArray = Math.max(0, Math.min(4096, Math.round(obj.traceMaxArray)));
+    }
     if (typeof obj.timing === "boolean") this.config.timing = obj.timing;
     if (typeof obj.noFatal === "boolean") this.config.noFatal = obj.noFatal;
     if (typeof obj.timescale === "string") this.config.timescale = obj.timescale.trim() || "1ns/1ps";
@@ -1193,11 +1235,55 @@ export class SilleyPointController implements vscode.WebviewViewProvider, vscode
         case "ready":
           this.postFullStateTo(webview);
           break;
-        case "updateConfig":
+        case "updateConfig": {
+          const prevDefs = JSON.stringify(this.config.defines || []);
           this.applySanitizedConfig(msg.config, true);
-          this.recomputeValidation();
-          this.broadcast({ type: "validation", issues: this.validationIssues });
+          if (JSON.stringify(this.config.defines || []) !== prevDefs) {
+            this.refreshWorkspaceScan();
+          } else {
+            this.recomputeValidation();
+            this.broadcast({ type: "validation", issues: this.validationIssues });
+          }
           break;
+        }
+        case "requestScope": {
+          if (typeof msg.scopeId === "string" && msg.scopeId) {
+            const sc = await this.resolveScope(msg.scopeId);
+            if (sc) {
+              void webview.postMessage({
+                type: "scopeData",
+                scopeId: msg.scopeId,
+                scope: sc,
+              });
+            }
+          }
+          break;
+        }
+        case "toggleWatchlist": {
+          if (typeof msg.instancePath === "string" && msg.instancePath) {
+            const exists = this.pinnedWatchlist.includes(msg.instancePath);
+            if (exists) {
+              this.pinnedWatchlist = this.pinnedWatchlist.filter((p) => p !== msg.instancePath);
+            } else {
+              this.pinnedWatchlist = [...this.pinnedWatchlist, msg.instancePath];
+            }
+            await this.context.workspaceState.update(WATCHLIST_STATE_KEY, this.pinnedWatchlist);
+            this.postMetaState();
+          }
+          break;
+        }
+        case "setNetRadix": {
+          if (this.analysis?.relevant_nets && typeof msg.instancePath === "string") {
+            const r = msg.radix;
+            if (r === "hex" || r === "bin" || r === "dec" || r === "signed" || r === undefined) {
+              const net = this.analysis.relevant_nets.find((n) => n.instance_path === msg.instancePath);
+              if (net) {
+                net.radix = r;
+              }
+            }
+          }
+          break;
+        }
         case "elaborate":
           await this.runElaborate();
           break;
@@ -1316,6 +1402,7 @@ export class SilleyPointController implements vscode.WebviewViewProvider, vscode
                 autoPopulate: this.config.autoPopulateNets,
                 preserveCustomNets: this.config.preserveCustomNets,
                 forcePopulate: true,
+                pinnedWatchlist: this.pinnedWatchlist,
               });
               this.vaporviewSync = outcome;
               this.postMetaState();
@@ -1552,6 +1639,7 @@ export class SilleyPointController implements vscode.WebviewViewProvider, vscode
       doctorReport: this.doctorReport,
       vaporviewSync: this.vaporviewSync,
       history: this.history,
+      pinnedWatchlist: this.pinnedWatchlist,
       analysisVersion: this.analysisVersion,
       preferredTab,
     };
@@ -1593,12 +1681,21 @@ export class SilleyPointController implements vscode.WebviewViewProvider, vscode
     return `
       <div class="schematic-controls">
         <div class="toolbar-inline" style="justify-content: space-between;">
-          <div id="schemBreadcrumbs" class="breadcrumb-bar"></div>
+          <div class="toolbar-inline" style="min-width: 0; flex: 1;">
+            <button id="btnScopeBack" class="btn-ghost" disabled title="Navigate Back in Hierarchy">←</button>
+            <button id="btnScopeFwd" class="btn-ghost" disabled title="Navigate Forward in Hierarchy">→</button>
+            <div id="schemBreadcrumbs" class="breadcrumb-bar"></div>
+          </div>
           <div class="toolbar-inline">
-            <button id="btnToggleTree" class="btn-ghost" title="Toggle Hierarchy & Netlist Tree Drawer">
+            <button id="btnQuickFind" class="btn-ghost" title="Quick-Find Module or Signal (Ctrl+K)">
+              <i class="codicon codicon-search"></i><span>Find</span>
+            </button>
+            <button id="btnToggleTree" class="btn-ghost${showTree ? " active-toggle" : ""}" title="Toggle Hierarchy & Netlist Tree Drawer">
               <i class="codicon codicon-list-tree"></i><span>Tree</span>
             </button>
             <button id="btnSchemMode" class="btn-ghost" title="Toggle Detailed RTL Blocks vs Structural Modules & Interfaces Only">Detailed RTL</button>
+            <button id="btnClkStubs" class="btn-ghost" title="Show clock & reset as compact domain badges instead of long crossing wires">Clk Stubs</button>
+            <button id="btnBundles" class="btn-ghost active-toggle" title="Collapse interface, struct & protocol bus pins into expandable groups">Bundles</button>
             <button id="btnHeatmap" class="btn-ghost" title="Color wires & blocks by toggle activity heatmap">Heatmap</button>
             <button id="btnLiveVals" class="btn-ghost active-toggle" title="Overlay live signal values at VaporView cursor timestamp">Live Values</button>
             <button id="btnZoomIn" class="btn-ghost" title="Zoom In">+</button>
@@ -1610,7 +1707,7 @@ export class SilleyPointController implements vscode.WebviewViewProvider, vscode
         </div>
         <div class="grid-2">
           <select id="schemScopeSelect"></select>
-          <input id="schemSearch" type="text" placeholder="Filter block or net..." />
+          <input id="schemSearch" type="text" placeholder="Filter block or net in scope..." />
         </div>
         <div class="schem-subbar">
           <label class="checkbox-row" style="margin-top: 0; font-size: 11px;">
@@ -1625,11 +1722,23 @@ export class SilleyPointController implements vscode.WebviewViewProvider, vscode
           <div class="schem-tree-header">Hierarchy &amp; Signals</div>
           <div id="schemTreeContent" class="schem-tree-content"></div>
         </aside>
+        <div id="treeSplitter" class="split-handle-v" title="Drag to resize Hierarchy Tree"></div>
         <div id="schematicViewport" class="schematic-viewport"></div>
       </div>
       <div class="schematic-inspector">
-        <span id="schemInspectorText" class="schematic-inspector-text">Click a block or wire to inspect; double-click module to drill down or net to add to VaporView.</span>
-        <button id="btnSchemAction" class="btn-secondary" style="display: none;">+ VaporView</button>
+        <span id="schemInspectorText" class="schematic-inspector-text">Click block/wire to inspect, right-click for Fan-In/Out Cone Trace, double-click module/pin to drill or jump to RTL.</span>
+        <div class="toolbar-inline" style="flex-shrink: 0;">
+          <button id="btnSchemFanIn" class="btn-ghost" style="display: none;" title="Isolate Fan-In Cone for selected block">Fan-In</button>
+          <button id="btnSchemFanOut" class="btn-ghost" style="display: none;" title="Isolate Fan-Out Cone for selected block">Fan-Out</button>
+          <button id="btnSchemOpenLoc" class="btn-ghost" style="display: none;" title="Jump to RTL Source Definition">RTL Line</button>
+          <button id="btnSchemAction" class="btn-secondary" style="display: none;">+ VaporView</button>
+        </div>
+      </div>
+      <div id="quickFindOverlay" class="qf-overlay" style="display:none;">
+        <div class="qf-dialog">
+          <input id="quickFindInput" type="text" placeholder="Jump to module, instance, net, or pin (Ctrl+K)..." />
+          <div id="quickFindList" class="qf-list"></div>
+        </div>
       </div>`;
   }
 
@@ -1646,10 +1755,14 @@ export class SilleyPointController implements vscode.WebviewViewProvider, vscode
     const schemBundleUri = webview.asWebviewUri(
       vscode.Uri.joinPath(this.context.extensionUri, "media", "schematic.bundle.js")
     );
+    const elkWorkerUri = webview.asWebviewUri(
+      vscode.Uri.joinPath(this.context.extensionUri, "media", "elk-worker.min.js")
+    );
     const jsUri = webview.asWebviewUri(
       vscode.Uri.joinPath(this.context.extensionUri, "media", "webview.js")
     );
     const nonce = crypto.randomBytes(16).toString("hex");
+    const csp = `default-src 'none'; font-src ${webview.cspSource}; style-src ${webview.cspSource} 'unsafe-inline'; script-src 'nonce-${nonce}'; connect-src ${webview.cspSource}; worker-src blob: ${webview.cspSource}; img-src blob: data: ${webview.cspSource};`;
     const schematicControlsHtml = this.buildSchematicHtml(mode);
 
     if (mode === "schematic-only") {
@@ -1657,13 +1770,13 @@ export class SilleyPointController implements vscode.WebviewViewProvider, vscode
 <html lang="en">
 <head>
   <meta charset="UTF-8" />
-  <meta http-equiv="Content-Security-Policy" content="default-src 'none'; font-src ${webview.cspSource}; style-src ${webview.cspSource} 'unsafe-inline'; script-src 'nonce-${nonce}';" />
+  <meta http-equiv="Content-Security-Policy" content="${csp}" />
   <meta name="viewport" content="width=device-width, initial-scale=1.0" />
   <link rel="stylesheet" href="${codiconUri}" />
   <link rel="stylesheet" href="${cssUri}" />
   <title>SilleyPoint Block Schematic</title>
 </head>
-<body data-mode="schematic-only" style="padding: 10px;">
+<body data-mode="schematic-only" data-elk-worker="${elkWorkerUri}" style="padding: 10px;">
   <div class="tab-panel schematic-panel active" style="display:flex; height:100%; padding:0;">
     ${schematicControlsHtml}
   </div>
@@ -1677,13 +1790,13 @@ export class SilleyPointController implements vscode.WebviewViewProvider, vscode
 <html lang="en">
 <head>
   <meta charset="UTF-8" />
-  <meta http-equiv="Content-Security-Policy" content="default-src 'none'; font-src ${webview.cspSource}; style-src ${webview.cspSource} 'unsafe-inline'; script-src 'nonce-${nonce}';" />
+  <meta http-equiv="Content-Security-Policy" content="${csp}" />
   <meta name="viewport" content="width=device-width, initial-scale=1.0" />
   <link rel="stylesheet" href="${codiconUri}" />
   <link rel="stylesheet" href="${cssUri}" />
   <title>SilleyPoint Verification Studio</title>
 </head>
-<body data-mode="${mode}">
+<body data-mode="${mode}" data-elk-worker="${elkWorkerUri}">
   <div class="top-chrome">
     <div class="toolbar-row">
       <div class="icon-toolbar">
@@ -1746,7 +1859,8 @@ export class SilleyPointController implements vscode.WebviewViewProvider, vscode
     </div>
   </div>
 
-  <div class="tab-panels">
+  <div class="tab-panels" id="tabPanelsRoot">
+    ${mode === "workbench" ? `<div id="workbenchSplitter" class="workbench-splitter" title="Drag to resize left/right panels"></div>` : ""}
     <div class="tab-panel active" data-panel="setup">
       <div id="presetCard" class="card preset-card" style="display: none;">
         <div class="card-header">
@@ -1838,6 +1952,16 @@ export class SilleyPointController implements vscode.WebviewViewProvider, vscode
               <input id="inputTimeoutSec" type="number" min="0" max="3600" value="120" />
             </div>
           </div>
+          <div class="grid-2" style="margin-bottom: 7px;">
+            <div class="field">
+              <label for="inputTraceDepth">Trace Depth (0=full)</label>
+              <input id="inputTraceDepth" type="number" min="0" max="64" value="0" />
+            </div>
+            <div class="field">
+              <label for="inputTraceMaxArray">Max Array (0=full)</label>
+              <input id="inputTraceMaxArray" type="number" min="0" max="4096" value="0" />
+            </div>
+          </div>
           <label class="checkbox-row"><input id="chkTiming" type="checkbox" /><span>Enable Verilator --timing</span></label>
           <label class="checkbox-row"><input id="chkNoFatal" type="checkbox" /><span>Treat lint warnings as non-fatal (-Wno-fatal)</span></label>
           <div class="field" style="margin-top: 7px;">
@@ -1880,6 +2004,7 @@ export class SilleyPointController implements vscode.WebviewViewProvider, vscode
       <div class="nets-cat-pills">
         <button class="cat-pill active" data-cat="all">All</button>
         <button class="cat-pill" data-cat="selected">Selected</button>
+        <button class="cat-pill" data-cat="watch">Watch</button>
         <button class="cat-pill" data-cat="clk_rst">Clk/Rst</button>
         <button class="cat-pill" data-cat="io">Top I/O</button>
         <button class="cat-pill" data-cat="fsm_ctrl">FSM/Ctrl</button>
@@ -1912,6 +2037,15 @@ export class SilleyPointController implements vscode.WebviewViewProvider, vscode
             </label>
             <button id="btnClearLog" class="btn-ghost">Clear</button>
           </div>
+        </div>
+        <div class="console-filter-bar">
+          <div class="console-filter-pills">
+            <button class="log-pill active" data-log-filter="all">All</button>
+            <button class="log-pill" data-log-filter="err">Errors</button>
+            <button class="log-pill" data-log-filter="warn">Warnings</button>
+            <button class="log-pill" data-log-filter="vv">Tests/Wave</button>
+          </div>
+          <input id="logSearchInput" type="text" placeholder="Filter logs..." />
         </div>
         <div id="logBox" class="log-box"></div>
       </div>

@@ -31,6 +31,8 @@ def compute_build_signature(cfg: dict) -> str:
         "top_module": cfg.get("top_module", ""),
         "trace_format": cfg.get("trace_format", "fst"),
         "trace_structs": bool(cfg.get("trace_structs", True)),
+        "trace_depth": int(cfg.get("trace_depth", 0) or 0),
+        "trace_max_array": int(cfg.get("trace_max_array", 0) or 0),
         "timing": bool(cfg.get("timing", False)),
         "no_fatal": bool(cfg.get("no_fatal", False)),
         "timescale": cfg.get("timescale", "1ns/1ps"),
@@ -180,16 +182,36 @@ def _is_runnable_binary(candidate: str) -> bool:
 
 
 def resolve_analyzer_bin(cfg: dict) -> str:
-    candidates = [
-        shutil.which("verif-analyzer") or "",
-        str(pathlib.Path.home() / ".local" / "bin" / "verif-analyzer"),
-        str(pathlib.Path.home() / ".cargo" / "bin" / "verif-analyzer"),
-        cfg.get("analyzer_bin", ""),
-    ]
-    rust_dir = cfg.get("rust_manifest_dir", "")
+    candidates: list[str] = []
+    explicit = str(cfg.get("analyzer_bin", "") or "").strip()
+    if explicit:
+        candidates.append(explicit)
+    rust_dir = str(cfg.get("rust_manifest_dir", "") or "").strip()
     if rust_dir:
         candidates.append(str(pathlib.Path(rust_dir) / "target" / "release" / "verif-analyzer"))
+    candidates.extend(
+        [
+            shutil.which("verif-analyzer") or "",
+            str(pathlib.Path.home() / ".local" / "bin" / "verif-analyzer"),
+            str(pathlib.Path.home() / ".cargo" / "bin" / "verif-analyzer"),
+        ]
+    )
     return next((c for c in candidates if _is_runnable_binary(c)), "")
+
+
+def _expected_analyzer_version(cfg: dict) -> str:
+    rust_dir = str(cfg.get("rust_manifest_dir", "") or "").strip()
+    if not rust_dir:
+        return ""
+    cargo_toml = pathlib.Path(rust_dir) / "Cargo.toml"
+    if not cargo_toml.is_file():
+        return ""
+    try:
+        text = cargo_toml.read_text(encoding="utf-8", errors="replace")
+        m = re.search(r'^version\s*=\s*"([^"]+)"', text, re.MULTILINE)
+        return m.group(1) if m else ""
+    except OSError:
+        return ""
 
 
 def run_doctor(cfg: dict) -> int:
@@ -253,6 +275,15 @@ def run_doctor(cfg: dict) -> int:
         try:
             ares = subprocess.run([analyzer_bin, "--help"], capture_output=True, text=True, timeout=5)
             report["analyzer_ok"] = ares.returncode == 0
+            expected_ver = _expected_analyzer_version(cfg)
+            if report["analyzer_ok"] and expected_ver:
+                vres = subprocess.run([analyzer_bin, "--version"], capture_output=True, text=True, timeout=5)
+                ver_out = (vres.stdout or "") + (vres.stderr or "")
+                if vres.returncode != 0 or expected_ver not in ver_out:
+                    report["analyzer_ok"] = False
+                    report["issues"].append(
+                        f"verif-analyzer version mismatch (expected {expected_ver}); click Install / Repair to rebuild."
+                    )
         except Exception as exc:
             report["issues"].append(f"verif-analyzer failed: {exc}")
     else:
@@ -276,6 +307,9 @@ def run_verif_analyzer(
         return
 
     emit_stage("analyzing", "Running native Rust AST & waveform analyzer")
+    scopes_dir = out_dir / "scopes"
+    if scopes_dir.exists():
+        shutil.rmtree(scopes_dir, ignore_errors=True)
     analysis_file = out_dir / "analysis.json"
     prev_analysis = out_dir / ".prev_analysis.json"
     if analysis_file.exists():
@@ -494,6 +528,14 @@ def main() -> int:
                 if trace_structs:
                     verilator_cmd.append("--trace-structs")
 
+            trace_depth = int(cfg.get("trace_depth", 0) or 0)
+            trace_max_array = int(cfg.get("trace_max_array", 0) or 0)
+            if trace_format in ("fst", "vcd"):
+                if trace_depth > 0:
+                    verilator_cmd.extend(["--trace-depth", str(trace_depth)])
+                if trace_max_array > 0:
+                    verilator_cmd.extend(["--trace-max-array", str(trace_max_array)])
+
             verilator_cmd.extend(common_flags)
             verilator_cmd.extend(rtl_files)
             verilator_cmd.append(verilator_cpp)
@@ -526,12 +568,13 @@ def main() -> int:
                 )
 
             ccache_bin = shutil.which("ccache")
-            make_cmd = ["make", "-j2", "-C", str(sim_build), "-f", "Vtop.mk"]
+            jobs = max(2, min(os.cpu_count() or 2, 16))
+            make_cmd = ["make", f"-j{jobs}", "-C", str(sim_build), "-f", "Vtop.mk"]
             if ccache_bin:
                 make_cmd.append("OBJCACHE=ccache")
-                emit_stage("compiling", "Compiling C++ simulation model (make -j2 + ccache)")
+                emit_stage("compiling", f"Compiling C++ simulation model (make -j{jobs} + ccache)")
             else:
-                emit_stage("compiling", "Compiling C++ simulation model (make -j2)")
+                emit_stage("compiling", f"Compiling C++ simulation model (make -j{jobs})")
 
             rc, _ = run_streaming(make_cmd, out_dir, base_env)
             if rc != 0:

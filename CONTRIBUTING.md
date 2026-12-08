@@ -52,6 +52,6 @@ npx @vscode/vsce package --no-dependencies
 ## Pull Request Checklist
 
 1. Run `cargo test` inside `extension/rust/verif-analyzer`.
-2. Run `npm run typecheck && npm run compile` inside `extension/`.
-3. Verify both sample projects under `examples/` still elaborate and pass simulation without regressions.
+2. Run `npm run typecheck && npm test && npm run compile` inside `extension/`.
+3. Verify the sample projects under `examples/` still elaborate and pass simulation without regressions.
 4. Keep generated artifacts (`sim_out/`, `node_modules/`, `target/`, `*.vsix`) out of Git commits.

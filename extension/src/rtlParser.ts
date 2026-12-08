@@ -27,15 +27,16 @@ const IGNORED_DIRS = new Set([
 const RTL_EXTS = new Set([".v", ".sv"]);
 const HEADER_EXTS = new Set([".vh", ".svh"]);
 
-export function orderSystemVerilogFiles(files: string[]): string[] {
+export function orderSystemVerilogFiles(files: string[], defines: string[] = []): string[] {
   const unique = Array.from(new Set(files.filter((f) => typeof f === "string" && f.length > 0)));
   const meta = unique.map((filePath) => {
-    let content = "";
+    let raw = "";
     try {
-      content = stripVerilogCommentsPreserveLines(fs.readFileSync(filePath, "utf-8"));
+      raw = fs.readFileSync(filePath, "utf-8");
     } catch {
-      content = "";
+      raw = "";
     }
+    const content = preprocessConditionals(stripVerilogCommentsPreserveLines(raw), defines);
     const pkgDecl = Array.from(
       content.matchAll(/\bpackage\s+(?:automatic\s+|static\s+)?([A-Za-z_]\w*)\b/g)
     ).map((m) => m[1]);
@@ -44,7 +45,20 @@ export function orderSystemVerilogFiles(files: string[]): string[] {
     const imports = Array.from(content.matchAll(/\bimport\s+([A-Za-z_]\w*)\s*::/g)).map(
       (m) => m[1]
     );
-    return { filePath, pkgDecl, hasModule, hasInterface, imports };
+    const parsedMods = parseRtlSource(content, filePath);
+    const definedModules = parsedMods
+      .filter((m) => m.kind === "module" || m.kind === "interface")
+      .map((m) => m.name);
+    const instantiated = parsedMods.flatMap((m) => m.instantiatedModules || []);
+    return {
+      filePath,
+      pkgDecl,
+      hasModule,
+      hasInterface,
+      imports,
+      definedModules,
+      instantiated,
+    };
   });
 
   const purePackages = meta.filter((m) => m.pkgDecl.length > 0 && !m.hasModule);
@@ -87,10 +101,43 @@ export function orderSystemVerilogFiles(files: string[]): string[] {
     visitPkg(p.filePath);
   }
 
+  // Topological sort (leaf modules first -> top module last) for remaining RTL files
+  const modOwner = new Map<string, string>();
+  for (const o of others) {
+    for (const mn of o.definedModules) {
+      modOwner.set(mn, o.filePath);
+    }
+  }
+  const orderedOthers: string[] = [];
+  const visitingMod = new Set<string>();
+  const visitedMod = new Set<string>();
+  const otherByPath = new Map(others.map((o) => [o.filePath, o]));
+
+  function visitMod(fp: string) {
+    if (visitedMod.has(fp) || visitingMod.has(fp)) return;
+    visitingMod.add(fp);
+    const entry = otherByPath.get(fp);
+    if (entry) {
+      for (const inst of entry.instantiated) {
+        const dep = modOwner.get(inst);
+        if (dep && dep !== fp) {
+          visitMod(dep);
+        }
+      }
+      orderedOthers.push(fp);
+    }
+    visitingMod.delete(fp);
+    visitedMod.add(fp);
+  }
+
+  for (const o of others) {
+    visitMod(o.filePath);
+  }
+
   return [
     ...orderedPkgs,
     ...interfaces.map((i) => i.filePath),
-    ...others.map((o) => o.filePath),
+    ...orderedOthers,
   ];
 }
 
@@ -169,7 +216,11 @@ export function detectProjectPresets(
   return presets;
 }
 
-export function scanWorkspaceDirectory(rootDir: string, extraFiles: string[] = []): WorkspaceScanResult {
+export function scanWorkspaceDirectory(
+  rootDir: string,
+  extraFiles: string[] = [],
+  defines: string[] = []
+): WorkspaceScanResult {
   const rtlFilesRaw: string[] = [];
   const headerFiles: string[] = [];
   const pythonFiles: string[] = [];
@@ -219,14 +270,14 @@ export function scanWorkspaceDirectory(rootDir: string, extraFiles: string[] = [
   }
 
   rtlFilesRaw.sort();
-  const rtlFiles = orderSystemVerilogFiles(rtlFilesRaw);
+  const rtlFiles = orderSystemVerilogFiles(rtlFilesRaw, defines);
   headerFiles.sort();
   pythonFiles.sort();
   filelistFiles.sort();
 
   const modules: ModuleInfo[] = [];
   for (const file of rtlFiles) {
-    modules.push(...parseRtlFile(file));
+    modules.push(...parseRtlFile(file, defines));
   }
 
   const testFiles: TestFileInfo[] = [];
@@ -254,6 +305,79 @@ function stripVerilogCommentsPreserveLines(src: string): string {
   );
   out = out.replace(/\/\/[^\n]*/g, "");
   return out;
+}
+
+export function preprocessConditionals(src: string, extraDefines: string[] = []): string {
+  const defines = new Set<string>();
+  for (const d of extraDefines) {
+    const clean = d.trim();
+    if (!clean) continue;
+    const eq = clean.indexOf("=");
+    defines.add(eq >= 0 ? clean.slice(0, eq).trim() : clean);
+  }
+
+  const lines = src.split(/\r?\n/);
+  const stack: Array<{ parentActive: boolean; branchTaken: boolean; curActive: boolean }> = [];
+  const outLines: string[] = new Array(lines.length);
+
+  for (let i = 0; i < lines.length; i++) {
+    const line = lines[i];
+    const trimmed = line.trim();
+    const currentlyActive = stack.length === 0 ? true : stack[stack.length - 1].curActive;
+
+    const ifdefMatch = trimmed.match(/^`(ifdef|ifndef)\s+([A-Za-z_]\w*)/);
+    if (ifdefMatch) {
+      const cond = defines.has(ifdefMatch[2]);
+      const match = ifdefMatch[1] === "ifdef" ? cond : !cond;
+      const curActive = currentlyActive && match;
+      stack.push({ parentActive: currentlyActive, branchTaken: match, curActive });
+      outLines[i] = "";
+      continue;
+    }
+
+    const elsifMatch = trimmed.match(/^`elsif\s+([A-Za-z_]\w*)/);
+    if (elsifMatch && stack.length > 0) {
+      const top = stack[stack.length - 1];
+      const match = !top.branchTaken && defines.has(elsifMatch[1]);
+      top.branchTaken = top.branchTaken || match;
+      top.curActive = top.parentActive && match;
+      outLines[i] = "";
+      continue;
+    }
+
+    if (/^`else\b/.test(trimmed) && stack.length > 0) {
+      const top = stack[stack.length - 1];
+      const match = !top.branchTaken;
+      top.branchTaken = true;
+      top.curActive = top.parentActive && match;
+      outLines[i] = "";
+      continue;
+    }
+
+    if (/^`endif\b/.test(trimmed) && stack.length > 0) {
+      stack.pop();
+      outLines[i] = "";
+      continue;
+    }
+
+    if (!currentlyActive) {
+      outLines[i] = "";
+      continue;
+    }
+
+    const defMatch = trimmed.match(/^`define\s+([A-Za-z_]\w*)/);
+    if (defMatch) {
+      defines.add(defMatch[1]);
+    }
+    const undefMatch = trimmed.match(/^`undef\s+([A-Za-z_]\w*)/);
+    if (undefMatch) {
+      defines.delete(undefMatch[1]);
+    }
+
+    outLines[i] = line;
+  }
+
+  return outLines.join("\n");
 }
 
 function estimateBitWidth(widthExpr: string): number {
@@ -323,14 +447,26 @@ function parseAnsiPortList(portText: string): PortInfo[] {
     const item = rawItem.replace(/\s*=[\s\S]*$/, "").trim();
     if (!item) continue;
 
+    // Recognize SystemVerilog interface / modport port (`axi_if.master m_axi`)
+    const ifModMatch = item.match(/^([A-Za-z_]\w*)\s*\.\s*([A-Za-z_]\w*)\s+([A-Za-z_]\w*)(?:\s*\[[^\]]+\])*\s*$/);
+    if (ifModMatch) {
+      ports.push({
+        name: ifModMatch[3],
+        direction: "inout",
+        widthExpr: `${ifModMatch[1]}.${ifModMatch[2]}`,
+        bitWidth: 1,
+        isInterface: true,
+        modport: ifModMatch[2],
+      });
+      continue;
+    }
+
     const dirMatch = item.match(/^\b(input|output|inout)\b\s*(.*)$/s);
     let rest = item;
     if (dirMatch) {
       lastDir = dirMatch[1] as "input" | "output" | "inout";
       rest = dirMatch[2].trim();
       lastWidthExpr = "";
-    } else if (/^[A-Za-z_]\w*\.[A-Za-z_]\w*\s+[A-Za-z_]\w*/.test(item)) {
-      continue;
     }
 
     rest = rest
@@ -357,6 +493,44 @@ function parseAnsiPortList(portText: string): PortInfo[] {
   return ports;
 }
 
+function parseNonAnsiBodyPorts(headerNames: string[], body: string): PortInfo[] {
+  const declByName = new Map<string, PortInfo>();
+  const declRe = /\b(input|output|inout)\b([^;]+);/g;
+  let m: RegExpExecArray | null;
+  while ((m = declRe.exec(body)) !== null) {
+    const dir = m[1] as "input" | "output" | "inout";
+    let rest = m[2]
+      .replace(/\b(?:wire|reg|logic|bit|signed|unsigned|var|tri)\b/g, " ")
+      .replace(/\s+/g, " ")
+      .trim();
+    let widthExpr = "";
+    const widthMatch = rest.match(/^(\[[^\]]+\](?:\s*\[[^\]]+\])*)\s*(.*)$/);
+    if (widthMatch) {
+      widthExpr = widthMatch[1].replace(/\s+/g, "");
+      rest = widthMatch[2].trim();
+    }
+    const bitWidth = estimateBitWidth(widthExpr);
+    for (const part of splitTopLevelCommas(rest)) {
+      const idMatch = part.trim().match(/^([A-Za-z_]\w*)/);
+      if (idMatch) {
+        declByName.set(idMatch[1], {
+          name: idMatch[1],
+          direction: dir,
+          widthExpr,
+          bitWidth,
+        });
+      }
+    }
+  }
+
+  const ordered: PortInfo[] = [];
+  for (const hname of headerNames) {
+    const found = declByName.get(hname);
+    if (found) ordered.push(found);
+  }
+  return ordered;
+}
+
 const SV_KEYWORDS = new Set([
   "module", "endmodule", "interface", "endinterface", "package", "endpackage",
   "begin", "end", "if", "else", "for", "while", "repeat", "forever", "case", "casex",
@@ -366,24 +540,68 @@ const SV_KEYWORDS = new Set([
   "struct", "enum", "union", "logic", "reg", "wire", "bit", "int", "integer",
   "input", "output", "inout", "modport", "import", "export", "assert", "property",
   "sequence", "fork", "join", "join_any", "join_none", "wait", "posedge", "negedge",
+  "cover", "assume", "restrict", "clocking", "constraint", "covergroup", "class", "endclass",
 ]);
 
-export function parseRtlFile(filePath: string): ModuleInfo[] {
-  let content: string;
-  try {
-    content = fs.readFileSync(filePath, "utf-8");
-  } catch {
-    return [];
-  }
+function extractInstantiatedModules(body: string, selfName: string): string[] {
+  const mods = new Set<string>();
+  // Strip behavioral procedural / function / task blocks won't confuse module header matching
+  const candRe = /(?:^|[;\n:]|\bbegin\b|\belse\b)\s*([A-Za-z_]\w*)(?:\s*#|\s+[A-Za-z_]\w*)/gm;
+  let cm: RegExpExecArray | null;
+  while ((cm = candRe.exec(body)) !== null) {
+    const modType = cm[1];
+    if (SV_KEYWORDS.has(modType) || modType === selfName) continue;
 
-  const cleaned = stripVerilogCommentsPreserveLines(content);
+    let cursor = cm.index + cm[0].indexOf(modType) + modType.length;
+    while (cursor < body.length && /\s/.test(body[cursor])) cursor++;
+
+    // Optional #( ... ) parameter list with balanced parentheses
+    if (body[cursor] === "#") {
+      cursor++;
+      while (cursor < body.length && /\s/.test(body[cursor])) cursor++;
+      if (body[cursor] !== "(") continue;
+      const closeP = findMatchingParen(body, cursor);
+      if (closeP === -1) continue;
+      cursor = closeP + 1;
+      while (cursor < body.length && /\s/.test(body[cursor])) cursor++;
+    }
+
+    // Instance identifier
+    const instMatch = body.slice(cursor).match(/^([A-Za-z_]\w*)/);
+    if (!instMatch) continue;
+    const instName = instMatch[1];
+    if (SV_KEYWORDS.has(instName)) continue;
+    cursor += instName.length;
+    while (cursor < body.length && /\s/.test(body[cursor])) cursor++;
+
+    // Optional unpacked array range `[N-1:0]`
+    while (body[cursor] === "[") {
+      const closeB = body.indexOf("]", cursor);
+      if (closeB === -1) break;
+      cursor = closeB + 1;
+      while (cursor < body.length && /\s/.test(body[cursor])) cursor++;
+    }
+
+    // Port connection `( ... )` ending with `;`
+    if (body[cursor] !== "(") continue;
+    const closeConn = findMatchingParen(body, cursor);
+    if (closeConn === -1) continue;
+    let after = closeConn + 1;
+    while (after < body.length && /\s/.test(body[after])) after++;
+    if (body[after] === ";") {
+      mods.add(modType);
+    }
+  }
+  return Array.from(mods);
+}
+
+export function parseRtlSource(cleaned: string, filePath: string): ModuleInfo[] {
   const includes = Array.from(cleaned.matchAll(/`include\s+"([^"]+)"/g)).map((m) => m[1]);
   const hasTimingConstructs =
     /(?:^|\W)(?:#\s*\d+|#\s*\([^)]+\)|wait\s*\(|fork\b|forever\b)/.test(cleaned);
 
   const results: ModuleInfo[] = [];
 
-  // Record interfaces & packages for role tagging cleanly alongside modules
   const declRe = /\b(module|interface|package)\s+(?:automatic\s+|static\s+)?([A-Za-z_]\w*)\b/g;
   let m: RegExpExecArray | null;
   while ((m = declRe.exec(cleaned)) !== null) {
@@ -407,12 +625,11 @@ export function parseRtlFile(filePath: string): ModuleInfo[] {
       continue;
     }
 
-    if (cleaned.slice(cursor, cursor + 8).startsWith("import")) {
+    while (cleaned.slice(cursor).startsWith("import")) {
       const semi = cleaned.indexOf(";", cursor);
-      if (semi !== -1) {
-        cursor = semi + 1;
-        while (cursor < cleaned.length && /\s/.test(cleaned[cursor])) cursor++;
-      }
+      if (semi === -1) break;
+      cursor = semi + 1;
+      while (cursor < cleaned.length && /\s/.test(cleaned[cursor])) cursor++;
     }
 
     let parameters: string[] = [];
@@ -431,12 +648,21 @@ export function parseRtlFile(filePath: string): ModuleInfo[] {
     while (cursor < cleaned.length && /\s/.test(cleaned[cursor])) cursor++;
 
     let ports: PortInfo[] = [];
+    let nonAnsiNames: string[] = [];
     if (cleaned[cursor] === "(") {
       const closePort = findMatchingParen(cleaned, cursor);
       if (closePort !== -1) {
         const portBlock = cleaned.slice(cursor + 1, closePort);
-        if (/\b(?:input|output|inout)\b/.test(portBlock)) {
+        cursor = closePort + 1;
+        if (
+          /\b(?:input|output|inout)\b/.test(portBlock) ||
+          /\b[A-Za-z_]\w*\s*\.\s*[A-Za-z_]\w*\s+[A-Za-z_]\w*/.test(portBlock)
+        ) {
           ports = parseAnsiPortList(portBlock);
+        } else {
+          nonAnsiNames = splitTopLevelCommas(portBlock)
+            .map((s) => s.match(/([A-Za-z_]\w*)$/)?.[1] || "")
+            .filter(Boolean);
         }
       }
     }
@@ -446,14 +672,11 @@ export function parseRtlFile(filePath: string): ModuleInfo[] {
     const endMatch = endKw.exec(restAfter);
     const body = endMatch ? restAfter.slice(0, endMatch.index) : restAfter;
 
-    const instantiatedModules = new Set<string>();
-    const instRe = /(?:^|[;\n])\s*([A-Za-z_]\w*)\s*(?:#\s*\([\s\S]*?\)\s*)?([A-Za-z_]\w*)\s*\(\s*\./gm;
-    let im: RegExpExecArray | null;
-    while ((im = instRe.exec(body)) !== null) {
-      if (!SV_KEYWORDS.has(im[1]) && im[1] !== name) {
-        instantiatedModules.add(im[1]);
-      }
+    if (ports.length === 0 && nonAnsiNames.length > 0) {
+      ports = parseNonAnsiBodyPorts(nonAnsiNames, body);
     }
+
+    const instantiatedModules = extractInstantiatedModules(body, name);
 
     results.push({
       name,
@@ -462,13 +685,26 @@ export function parseRtlFile(filePath: string): ModuleInfo[] {
       line,
       parameters,
       ports,
-      instantiatedModules: Array.from(instantiatedModules),
+      instantiatedModules,
       includes,
       hasTimingConstructs,
     });
   }
 
   return results;
+}
+
+export function parseRtlFile(filePath: string, defines: string[] = []): ModuleInfo[] {
+  let content: string;
+  try {
+    content = fs.readFileSync(filePath, "utf-8");
+  } catch {
+    return [];
+  }
+
+  const stripped = stripVerilogCommentsPreserveLines(content);
+  const preprocessed = preprocessConditionals(stripped, defines);
+  return parseRtlSource(preprocessed, filePath);
 }
 
 export function parsePythonTestFile(filePath: string): TestFileInfo {

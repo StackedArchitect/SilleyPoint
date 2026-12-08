@@ -16,6 +16,8 @@ export interface PortInfo {
   direction: "input" | "output" | "inout";
   widthExpr: string;
   bitWidth: number;
+  isInterface?: boolean;
+  modport?: string;
 }
 
 export interface ModuleInfo {
@@ -114,6 +116,8 @@ export interface SimulationConfig {
   testcase: string;
   traceFormat: TraceFormat;
   traceStructs: boolean;
+  traceDepth?: number;
+  traceMaxArray?: number;
   timing: boolean;
   noFatal: boolean;
   timescale: string;
@@ -159,6 +163,11 @@ export interface SchematicPin {
   kind: "clock" | "reset" | "control" | "bus" | "wire";
   instance_path: string;
   toggle_count: number;
+  file_path?: string;
+  line?: number;
+  tie_off?: string;
+  bundle_id?: string;
+  bundle_label?: string;
 }
 
 export interface SchematicNode {
@@ -172,11 +181,18 @@ export interface SchematicNode {
     | "interface"
     | "always_ff"
     | "always_comb"
+    | "always_mux"
+    | "always_latch"
     | "cont_assign"
+    | "logic_cluster"
+    | "initial"
     | "fsm";
   target_scope_id: string | null;
   file_path: string;
   line: number;
+  clock_domain?: string;
+  reset_domain?: string;
+  collapsed_count?: number;
   pins: SchematicPin[];
 }
 
@@ -201,10 +217,26 @@ export interface SchematicScope {
   file_path: string;
   line: number;
   max_toggle_count?: number;
+  clock_domains?: string[];
+  clustered_blocks?: number;
   nodes: SchematicNode[];
   edges: SchematicEdge[];
   structural_nodes?: SchematicNode[];
   structural_edges?: SchematicEdge[];
+}
+
+export interface ScopeManifestEntry {
+  scope_id: string;
+  module_name: string;
+  orig_name: string;
+  is_interface: boolean;
+  file_path: string;
+  line: number;
+  node_count: number;
+  edge_count: number;
+  inlined: boolean;
+  rel_path?: string;
+  clock_domains?: string[];
 }
 
 export interface RelevantNet {
@@ -222,6 +254,7 @@ export interface RelevantNet {
   reason: string;
   selected: boolean;
   pinned: boolean;
+  radix?: "hex" | "bin" | "dec" | "signed";
 }
 
 export interface RunDiffSummary {
@@ -247,11 +280,14 @@ export interface DesignAnalysis {
   total_waveform_signals: number;
   selected_count: number;
   dead_count?: number;
+  total_scopes?: number;
   analyze_ms: number;
   hierarchy: HierarchyNode | null;
+  scope_manifest?: Record<string, ScopeManifestEntry>;
   schematics: Record<string, SchematicScope>;
   relevant_nets: RelevantNet[];
   run_diff?: RunDiffSummary | null;
+  analysisDirHost?: string;
 }
 
 export interface RunHistoryEntry {

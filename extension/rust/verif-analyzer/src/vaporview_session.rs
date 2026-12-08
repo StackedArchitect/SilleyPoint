@@ -60,6 +60,23 @@ fn extract_time_unit(timescale: &str) -> String {
     "ns".to_string()
 }
 
+fn resolve_number_format(net: &RelevantNet) -> String {
+    if let Some(ref radix) = net.radix {
+        match radix.as_str() {
+            "hex" | "hexadecimal" => return "hexadecimal".to_string(),
+            "bin" | "binary" => return "binary".to_string(),
+            "dec" | "decimal" | "unsigned" => return "decimal".to_string(),
+            "signed" => return "signed".to_string(),
+            _ => {}
+        }
+    }
+    if net.width > 1 {
+        "hexadecimal".to_string()
+    } else {
+        "binary".to_string()
+    }
+}
+
 fn to_saved_var(net: &RelevantNet, name_type: &str) -> SavedNetlistVariable {
     let custom_name = if net.name.starts_with('[') && !net.scope_path.is_empty() {
         format!(
@@ -79,11 +96,7 @@ fn to_saved_var(net: &RelevantNet, name_type: &str) -> SavedNetlistVariable {
         data_type: "netlist-variable".to_string(),
         name: net.name.clone(),
         scope_path: net.scope_path.clone(),
-        number_format: if net.width > 1 {
-            "hexadecimal".to_string()
-        } else {
-            "binary".to_string()
-        },
+        number_format: resolve_number_format(net),
         color_index: color_index(&net.color),
         row_height: 1,
         vertical_scale: 1,

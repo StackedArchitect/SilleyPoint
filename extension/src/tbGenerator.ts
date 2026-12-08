@@ -26,7 +26,8 @@ export function generateStarterTestbench(
   const clkPort = detectClockPort(mod.ports);
   const { port: rstPort, activeLow } = detectResetPort(mod.ports);
 
-  const dataInputs = mod.ports.filter(
+  const ports: PortInfo[] = mod.ports;
+  const dataInputs = ports.filter(
     (p) =>
       (p.direction === "input" || p.direction === "inout") &&
       p.name !== clkPort?.name &&
@@ -34,10 +35,14 @@ export function generateStarterTestbench(
   );
   const outputs = mod.ports.filter((p) => p.direction === "output");
 
+  const scalarDataInputs = dataInputs.filter((p) => !p.isInterface);
+  const ifacePorts = ports.filter((p) => p.isInterface);
+  const scalarOutputs = outputs.filter((p) => !p.isInterface);
+
   if (framework === "cocotb") {
-    return buildCocotbTemplate(mod, clkPort, rstPort, activeLow, dataInputs, outputs);
+    return buildCocotbTemplate(mod, clkPort, rstPort, activeLow, scalarDataInputs, scalarOutputs, ifacePorts);
   }
-  return buildPyuvmTemplate(mod, clkPort, rstPort, activeLow, dataInputs, outputs);
+  return buildPyuvmTemplate(mod, clkPort, rstPort, activeLow, scalarDataInputs, scalarOutputs, ifacePorts);
 }
 
 function buildCocotbTemplate(
@@ -46,9 +51,15 @@ function buildCocotbTemplate(
   rstPort: PortInfo | undefined,
   activeLow: boolean,
   dataInputs: PortInfo[],
-  outputs: PortInfo[]
+  outputs: PortInfo[],
+  ifacePorts: PortInfo[]
 ): string {
-  const initInputs = dataInputs.map((p) => `    dut.${p.name}.value = 0`).join("\n");
+  const ifaceComments = ifacePorts
+    .map((p) => `    # Interface port '${p.name}' (${p.widthExpr}): drive members via dut.${p.name}.<signal>.value`)
+    .join("\n");
+  const initInputs = [ifaceComments, dataInputs.map((p) => `    dut.${p.name}.value = 0`).join("\n")]
+    .filter(Boolean)
+    .join("\n");
   const randDrive = dataInputs
     .map((p) => {
       const maxVal = p.bitWidth <= 16 ? (1 << p.bitWidth) - 1 : 0xffff;
@@ -120,7 +131,8 @@ function buildPyuvmTemplate(
   rstPort: PortInfo | undefined,
   activeLow: boolean,
   dataInputs: PortInfo[],
-  outputs: PortInfo[]
+  outputs: PortInfo[],
+  ifacePorts: PortInfo[]
 ): string {
   const itemInitArgs = dataInputs.map((p) => `${p.name}=0`).join(", ");
   const itemFields =
@@ -173,7 +185,12 @@ function buildPyuvmTemplate(
     ? `            if int(self.dut.${rstPort.name}.value) == ${activeLow ? 0 : 1}:\n                continue`
     : ``;
 
+  const ifaceComments = ifacePorts
+    .map((p) => `        # Interface port '${p.name}' (${p.widthExpr}): drive members via dut.${p.name}.<signal>.value`)
+    .join("\n");
+
   const resetBody: string[] = [`        dut = cocotb.top`];
+  if (ifaceComments) resetBody.push(ifaceComments);
   if (clkPort) {
     resetBody.push(`        cocotb.start_soon(Clock(dut.${clkPort.name}, 10, unit="ns").start())`);
   }

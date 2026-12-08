@@ -1,7 +1,10 @@
-use crate::ast::{is_clock_name, is_reset_name, AstModule, ParsedDesignAst, VarDir};
+use crate::ast::{
+    is_clock_name, is_reset_name, normalize_verilator_ident, AstModule, AstVar, ParsedDesignAst,
+    VarDir,
+};
 use crate::waveform::WaveSignalInfo;
 use serde::{Deserialize, Serialize};
-use std::collections::{HashMap, HashSet};
+use std::collections::{HashMap, HashSet, VecDeque};
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct RelevantNet {
@@ -19,6 +22,8 @@ pub struct RelevantNet {
     pub reason: String,
     pub selected: bool,
     pub pinned: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub radix: Option<String>,
 }
 
 fn is_control_name(name: &str) -> bool {
@@ -39,6 +44,68 @@ fn is_control_name(name: &str) -> bool {
         || l.contains("flush")
 }
 
+fn map_scope_and_var<'a>(
+    scope_path: &[String],
+    sig_name: &str,
+    ast: &'a ParsedDesignAst,
+) -> (Option<&'a AstModule>, Option<&'a AstVar>) {
+    let Some(top_addr) = ast.modules_by_name.get(&ast.top_module) else {
+        return (None, None);
+    };
+    let Some(mut cur) = ast.modules_by_addr.get(top_addr) else {
+        return (None, None);
+    };
+
+    let norm_segs: Vec<String> = scope_path
+        .iter()
+        .map(|s| normalize_verilator_ident(s))
+        .collect();
+
+    let mut idx = 0usize;
+    if norm_segs.get(idx).map(|s| s.as_str()) == Some("TOP") {
+        idx += 1;
+    }
+    if norm_segs.get(idx).map(|s| s.as_str()) == Some(cur.orig_name.as_str())
+        || norm_segs.get(idx).map(|s| s.as_str()) == Some(cur.name.as_str())
+    {
+        idx += 1;
+    }
+
+    while idx < norm_segs.len() {
+        let mut matched = false;
+        let max_k = (norm_segs.len() - idx).min(6);
+        for span in 1..=max_k {
+            let candidate = norm_segs[idx..idx + span].join(".");
+            if let Some(cell) = cur.cells.iter().find(|c| c.inst_name == candidate) {
+                let next_mod = ast.modules_by_addr.get(&cell.mod_addr).or_else(|| {
+                    ast.modules_by_name
+                        .get(&cell.mod_name)
+                        .and_then(|a| ast.modules_by_addr.get(a))
+                });
+                if let Some(nm) = next_mod {
+                    cur = nm;
+                    idx += span;
+                    matched = true;
+                    break;
+                }
+            }
+        }
+        if !matched {
+            let gen_prefix = norm_segs[idx..].join(".");
+            let norm_sig = normalize_verilator_ident(sig_name);
+            let scoped_key = format!("{gen_prefix}.{norm_sig}");
+            if let Some(v) = cur.vars.get(&scoped_key) {
+                return (Some(cur), Some(v));
+            }
+            return (None, None);
+        }
+    }
+
+    let norm_sig = normalize_verilator_ident(sig_name);
+    let var = cur.vars.get(&norm_sig).or_else(|| cur.vars.get(sig_name));
+    (Some(cur), var)
+}
+
 fn map_scope_to_module<'a>(
     scope_path: &[String],
     ast: &'a ParsedDesignAst,
@@ -46,38 +113,38 @@ fn map_scope_to_module<'a>(
     let top_addr = ast.modules_by_name.get(&ast.top_module)?;
     let mut cur = ast.modules_by_addr.get(top_addr)?;
 
-    let mut idx = 0;
-    if scope_path.get(idx).map(|s| s.as_str()) == Some("TOP") {
+    let norm_segs: Vec<String> = scope_path
+        .iter()
+        .map(|s| normalize_verilator_ident(s))
+        .collect();
+
+    let mut idx = 0usize;
+    if norm_segs.get(idx).map(|s| s.as_str()) == Some("TOP") {
         idx += 1;
     }
-    if scope_path.get(idx).map(|s| s.as_str()) == Some(cur.orig_name.as_str())
-        || scope_path.get(idx).map(|s| s.as_str()) == Some(cur.name.as_str())
+    if norm_segs.get(idx).map(|s| s.as_str()) == Some(cur.orig_name.as_str())
+        || norm_segs.get(idx).map(|s| s.as_str()) == Some(cur.name.as_str())
     {
         idx += 1;
     }
 
-    while idx < scope_path.len() {
-        let seg = &scope_path[idx];
-        if let Some(cell) = cur.cells.iter().find(|c| c.inst_name == *seg) {
-            cur = ast.modules_by_addr.get(&cell.mod_addr).or_else(|| {
-                ast.modules_by_name
-                    .get(&cell.mod_name)
-                    .and_then(|a| ast.modules_by_addr.get(a))
-            })?;
-            idx += 1;
-        } else if idx + 1 < scope_path.len() {
-            let joined = format!("{}.{}", seg, scope_path[idx + 1]);
-            if let Some(cell) = cur.cells.iter().find(|c| c.inst_name == joined) {
+    while idx < norm_segs.len() {
+        let mut matched = false;
+        let max_k = (norm_segs.len() - idx).min(6);
+        for span in 1..=max_k {
+            let candidate = norm_segs[idx..idx + span].join(".");
+            if let Some(cell) = cur.cells.iter().find(|c| c.inst_name == candidate) {
                 cur = ast.modules_by_addr.get(&cell.mod_addr).or_else(|| {
                     ast.modules_by_name
                         .get(&cell.mod_name)
                         .and_then(|a| ast.modules_by_addr.get(a))
                 })?;
-                idx += 2;
-            } else {
-                return None;
+                idx += span;
+                matched = true;
+                break;
             }
-        } else {
+        }
+        if !matched {
             return None;
         }
     }
@@ -93,59 +160,143 @@ fn synthesize_ast_only_nets(ast: &ParsedDesignAst, max_signals: usize) -> Vec<Re
     };
 
     let mut nets = Vec::new();
-    for v in top_mod.vars.values() {
-        if v.is_param || v.is_memory || v.is_iface_ref {
-            continue;
+    let mut queue: VecDeque<(Vec<String>, &AstModule, usize)> = VecDeque::new();
+    let mut visited_mods_per_depth: HashSet<(String, usize)> = HashSet::new();
+    let mut seen_paths: HashSet<String> = HashSet::new();
+    queue.push_back((vec![top_mod.orig_name.clone()], top_mod, 0));
+
+    let mut scope_budget = 0usize;
+    while let Some((scope_path, cur_mod, depth)) = queue.pop_front() {
+        if scope_budget >= 64 {
+            break;
         }
-        let dir = match v.dir {
-            VarDir::Input => "input",
-            VarDir::Output => "output",
-            VarDir::Inout => "inout",
-            VarDir::None => "internal",
-        };
-        let (category, role_group, color, score, pinned) = if v.is_clock {
-            ("clock", "clocks", "blue", 1050, true)
-        } else if v.is_reset {
-            ("reset", "clocks", "orange", 950, false)
-        } else if v.is_enum {
-            ("fsm", "fsm_ctrl", "purple", 850, false)
-        } else if v.is_port {
-            let c = if dir == "output" { "green" } else { "custom1" };
-            ("primary_io", "top_ports", c, 780, false)
-        } else if is_control_name(&v.name) {
-            ("control", "fsm_ctrl", "custom3", 620, false)
-        } else {
-            ("internal", "internal", "custom2", 340, false)
-        };
-        let selected = pinned || category == "reset" || category == "primary_io" || category == "fsm";
-        nets.push(RelevantNet {
-            instance_path: format!("{}.{}", top_mod.orig_name, v.name),
-            scope_path: vec![top_mod.orig_name.clone()],
-            name: v.name.clone(),
-            width: v.width,
-            category: category.to_string(),
-            role_group: role_group.to_string(),
-            direction: dir.to_string(),
-            color: color.to_string(),
-            score,
-            toggle_count: 0,
-            is_dead: false,
-            reason: "Elaborated RTL net (pre-simulation)".to_string(),
-            selected,
-            pinned,
-        });
+        scope_budget += 1;
+        let is_top = depth == 0;
+        let scope_prefix = scope_path.join(".");
+
+        for v in cur_mod.vars.values() {
+            if v.is_param || v.is_memory || v.is_iface_ref {
+                continue;
+            }
+            // In submodules, only surface clocks/resets, enums, ports, interfaces, or handshake control signals pre-sim
+            if !is_top
+                && !v.is_clock
+                && !v.is_reset
+                && !v.is_enum
+                && !v.is_port
+                && !cur_mod.is_interface
+                && !is_control_name(&v.orig_name)
+            {
+                continue;
+            }
+
+            let inst_path = format!("{scope_prefix}.{}", v.name);
+            if !seen_paths.insert(inst_path.clone()) {
+                continue;
+            }
+
+            let dir = match v.dir {
+                VarDir::Input => "input",
+                VarDir::Output => "output",
+                VarDir::Inout => "inout",
+                VarDir::None => "internal",
+            };
+            let depth_pen = (depth as i32) * 35;
+            let (category, role_group, color, score, pinned) = if is_top && v.is_clock {
+                ("clock", "clocks", "blue", 1100, true)
+            } else if is_top && v.is_reset {
+                ("reset", "clocks", "orange", 1000, false)
+            } else if v.is_enum {
+                ("fsm", "fsm_ctrl", "purple", 850 - depth_pen, false)
+            } else if is_top && v.is_port {
+                let c = if dir == "output" { "green" } else { "custom1" };
+                ("primary_io", "top_ports", c, 790, false)
+            } else if cur_mod.is_interface {
+                ("submodule_io", "submodules", "custom4", 710 - depth_pen, false)
+            } else if is_control_name(&v.orig_name) {
+                ("control", "fsm_ctrl", "custom3", 640 - depth_pen, false)
+            } else if !is_top && v.is_port && !v.is_clock && !v.is_reset {
+                ("submodule_io", "submodules", "custom4", 560 - depth_pen, false)
+            } else if v.is_clock || v.is_reset {
+                // Skip redundant child clock/reset duplicates in elaborated view
+                continue;
+            } else {
+                ("internal", "internal", "custom2", 340 - depth_pen, false)
+            };
+
+            let mut full_scope_path = scope_path.clone();
+            if !v.scope_prefix.is_empty() {
+                for seg in v.scope_prefix.split('.') {
+                    full_scope_path.push(seg.to_string());
+                }
+            }
+
+            let selected =
+                pinned || (is_top && (category == "reset" || category == "primary_io")) || category == "fsm";
+            nets.push(RelevantNet {
+                instance_path: inst_path,
+                scope_path: full_scope_path,
+                name: v.orig_name.clone(),
+                width: v.width,
+                category: category.to_string(),
+                role_group: role_group.to_string(),
+                direction: dir.to_string(),
+                color: color.to_string(),
+                score,
+                toggle_count: 0,
+                is_dead: false,
+                reason: if is_top {
+                    "Elaborated top RTL net (pre-simulation)".to_string()
+                } else {
+                    format!("Elaborated submodule '{}' net", cur_mod.orig_name)
+                },
+                selected,
+                pinned,
+                radix: None,
+            });
+        }
+
+        if depth < 4 {
+            for cell in &cur_mod.cells {
+                let child_mod = ast.modules_by_addr.get(&cell.mod_addr).or_else(|| {
+                    ast.modules_by_name
+                        .get(&cell.mod_name)
+                        .and_then(|a| ast.modules_by_addr.get(a))
+                });
+                if let Some(cm) = child_mod {
+                    if visited_mods_per_depth.len() < 120
+                        && visited_mods_per_depth.insert((format!("{scope_prefix}.{}", cell.inst_name), depth + 1))
+                    {
+                        let mut child_scope = scope_path.clone();
+                        for seg in cell.inst_name.split('.') {
+                            child_scope.push(seg.to_string());
+                        }
+                        queue.push_back((child_scope, cm, depth + 1));
+                    }
+                }
+            }
+        }
     }
 
-    nets.sort_by(|a, b| b.score.cmp(&a.score).then_with(|| a.instance_path.cmp(&b.instance_path)));
+    nets.sort_by(|a, b| {
+        b.score
+            .cmp(&a.score)
+            .then_with(|| a.scope_path.len().cmp(&b.scope_path.len()))
+            .then_with(|| a.instance_path.cmp(&b.instance_path))
+    });
+    let main_budget = max_signals.max(32);
     let mut sel_cnt = nets.iter().filter(|n| n.selected).count();
     for n in &mut nets {
-        if sel_cnt >= max_signals {
+        if sel_cnt >= main_budget {
             break;
         }
         if !n.selected && n.score >= 300 {
             n.selected = true;
             sel_cnt += 1;
         }
+    }
+    if nets.len() > 1500 {
+        nets.truncate(1500);
     }
     nets
 }
@@ -210,8 +361,10 @@ pub fn rank_relevant_nets(
     let mut ranked: Vec<RelevantNet> = best_by_sig_ref
         .into_values()
         .map(|ws| {
-            let ast_mod = ast.and_then(|d| map_scope_to_module(&ws.scope_path, d));
-            let ast_var = ast_mod.and_then(|m| m.vars.get(&ws.name));
+            let (ast_mod, ast_var) = match ast {
+                Some(d) => map_scope_and_var(&ws.scope_path, &ws.name, d),
+                None => (None, None),
+            };
             // Check if this wave signal is an unpacked array element like `scope.arr.[0]`
             let parent_array_var = if ws.name.starts_with('[') && ws.scope_path.len() >= 2 {
                 let arr_name = &ws.scope_path[ws.scope_path.len() - 1];
@@ -396,6 +549,7 @@ pub fn rank_relevant_nets(
                 reason,
                 selected: false,
                 pinned,
+                radix: None,
             }
         })
         .collect();

@@ -322,7 +322,7 @@ body {
 @media (min-width: 960px) {
   body[data-mode="workbench"] .tab-panels {
     display: grid;
-    grid-template-columns: minmax(360px, 430px) 1fr;
+    grid-template-columns: minmax(290px, var(--wb-left-w, 410px)) 5px 1fr;
     grid-template-rows: 1fr;
     overflow: hidden;
   }
@@ -332,13 +332,28 @@ body {
   body[data-mode="workbench"] .tab-panel[data-panel="console"] {
     grid-column: 1;
     grid-row: 1;
+  }
+
+  body[data-mode="workbench"] .workbench-splitter {
+    display: block;
+    grid-column: 2;
+    grid-row: 1;
+    cursor: col-resize;
+    border-left: 1px solid var(--vr-border);
     border-right: 1px solid var(--vr-border);
+    background: rgba(128, 128, 128, 0.08);
+    transition: background-color 120ms ease;
+  }
+
+  body[data-mode="workbench"] .workbench-splitter:hover,
+  body[data-mode="workbench"] .workbench-splitter.dragging {
+    background: rgba(56, 139, 253, 0.45);
   }
 
   body[data-mode="workbench"] .tab-panel[data-panel="schematic"] {
     display: flex !important;
     flex-direction: column;
-    grid-column: 2;
+    grid-column: 3;
     grid-row: 1;
     overflow: hidden;
     padding: 8px 10px;
@@ -347,6 +362,10 @@ body {
   body[data-mode="workbench"] .tab-btn[data-tab="schematic"] {
     display: none;
   }
+}
+
+.workbench-splitter {
+  display: none;
 }
 
 /* ---------- Cards, Fields, Buttons ---------- */
@@ -748,15 +767,35 @@ details > summary {
 
 .schem-tree-drawer {
   display: none;
-  width: 215px;
-  flex: 0 0 215px;
+  width: var(--tree-w, 220px);
+  flex: 0 0 var(--tree-w, 220px);
+  min-width: 140px;
+  max-width: 440px;
   flex-direction: column;
   border-right: 1px solid var(--vr-border);
   background: rgba(20, 24, 33, 0.96);
 }
 
+.split-handle-v {
+  display: none;
+  width: 5px;
+  flex: 0 0 5px;
+  cursor: col-resize;
+  background: rgba(128, 128, 128, 0.08);
+  border-right: 1px solid var(--vr-border);
+}
+
+.split-handle-v:hover,
+.split-handle-v.dragging {
+  background: rgba(56, 139, 253, 0.45);
+}
+
 .schematic-split.tree-open .schem-tree-drawer {
   display: flex;
+}
+
+.schematic-split.tree-open .split-handle-v {
+  display: block;
 }
 
 .schem-tree-header {
@@ -917,9 +956,35 @@ details > summary {
   stroke: #d7ba7d;
 }
 
+.schem-node.node-type-always_mux .schem-node-rect {
+  fill: #2e2214;
+  stroke: #f59e0b;
+}
+
+.schem-node.node-type-always_latch .schem-node-rect {
+  fill: #33191d;
+  stroke: #f87171;
+}
+
+.schem-node.node-type-logic_cluster .schem-node-rect {
+  fill: #221d36;
+  stroke: #a78bfa;
+}
+
+.schem-node.node-type-initial .schem-node-rect {
+  fill: #1b202a;
+  stroke: #94a3b8;
+  stroke-dasharray: 3 2;
+}
+
 .schem-node.node-type-cont_assign .schem-node-rect {
   fill: #1c222b;
   stroke: #64748b;
+}
+
+.schem-pin-label.is-bundle {
+  fill: #7dd3fc;
+  font-weight: 600;
 }
 
 .schem-node.node-heat-4 .schem-node-rect {
@@ -1218,7 +1283,11 @@ details > summary {
 }
 
 .log-line.is-vv {
-  color: #6ee7b7;
+  color: var(--sp-teal-text, #6ee7b7);
+}
+
+.log-line.is-hidden {
+  display: none;
 }
 
 .history-row {
@@ -1260,4 +1329,377 @@ details > summary {
   border: 1px solid var(--vr-border);
   background: var(--vscode-menu-background, #1e2430);
   box-shadow: 0 6px 18px rgba(0, 0, 0, 0.45);
+}
+
+/* ---------- v0.2 Overlays: Minimap, Cone Banner, Context Menu, Quick-Find ---------- */
+.schem-minimap {
+  position: absolute;
+  right: 10px;
+  bottom: 10px;
+  z-index: 12;
+  padding: 4px;
+  border-radius: var(--vr-radius);
+  border: 1px solid var(--vr-border);
+  background: rgba(17, 21, 28, 0.88);
+  box-shadow: 0 4px 12px rgba(0, 0, 0, 0.38);
+  cursor: pointer;
+}
+
+.schem-cone-banner {
+  position: absolute;
+  left: 10px;
+  top: 10px;
+  z-index: 14;
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  padding: 4px 8px;
+  border-radius: 999px;
+  border: 1px solid rgba(56, 189, 248, 0.55);
+  background: rgba(15, 23, 42, 0.92);
+  color: #bae6fd;
+  font-size: 10.5px;
+  box-shadow: 0 4px 12px rgba(0, 0, 0, 0.35);
+}
+
+.cone-hop-btn,
+.cone-clear-btn {
+  border: 1px solid rgba(56, 189, 248, 0.4);
+  background: rgba(56, 189, 248, 0.14);
+  color: #e0f2fe;
+  border-radius: 999px;
+  padding: 1px 6px;
+  font-size: 9.5px;
+  cursor: pointer;
+}
+
+.cone-hop-btn.active {
+  background: #0284c7;
+  color: #ffffff;
+}
+
+.schem-context-menu {
+  position: fixed;
+  z-index: 10050;
+  min-width: 190px;
+  display: flex;
+  flex-direction: column;
+  padding: 4px;
+  border-radius: var(--vr-radius);
+  border: 1px solid var(--vr-border);
+  background: var(--vscode-menu-background, #1e2430);
+  box-shadow: 0 8px 24px rgba(0, 0, 0, 0.5);
+}
+
+.schem-context-item {
+  border: none;
+  background: transparent;
+  color: var(--vscode-menu-foreground, var(--vscode-foreground));
+  text-align: left;
+  padding: 5px 8px;
+  border-radius: var(--vr-radius-sm);
+  font-size: 11px;
+  cursor: pointer;
+}
+
+.schem-context-item:hover {
+  background: var(--vscode-menu-selectionBackground, rgba(56, 139, 253, 0.25));
+  color: var(--vscode-menu-selectionForeground, #ffffff);
+}
+
+.qf-overlay {
+  position: fixed;
+  inset: 0;
+  z-index: 10100;
+  background: rgba(0, 0, 0, 0.48);
+  display: flex;
+  align-items: flex-start;
+  justify-content: center;
+  padding-top: 56px;
+}
+
+.qf-dialog {
+  width: min(520px, 92vw);
+  max-height: 70vh;
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+  padding: 10px;
+  border-radius: var(--vr-radius);
+  border: 1px solid var(--vscode-focusBorder, #007fd4);
+  background: var(--vscode-editorWidget-background, #1e2430);
+  box-shadow: 0 12px 32px rgba(0, 0, 0, 0.55);
+}
+
+.qf-list {
+  max-height: 52vh;
+  overflow-y: auto;
+  display: flex;
+  flex-direction: column;
+  gap: 3px;
+}
+
+.qf-item {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  padding: 5px 8px;
+  border-radius: var(--vr-radius-sm);
+  border: 1px solid transparent;
+  background: transparent;
+  color: var(--vscode-foreground);
+  text-align: left;
+  cursor: pointer;
+  font-size: 11px;
+}
+
+.qf-item:hover,
+.qf-item.is-selected {
+  background: rgba(56, 139, 253, 0.22);
+  border-color: rgba(56, 139, 253, 0.5);
+}
+
+.qf-kind-tag {
+  font-size: 9px;
+  padding: 1px 5px;
+  border-radius: 3px;
+  background: rgba(128, 128, 128, 0.2);
+  color: var(--vr-muted);
+  text-transform: uppercase;
+  flex: 0 0 auto;
+}
+
+/* ---------- Nets Radix & Watch Controls ---------- */
+.net-actions-col {
+  display: flex;
+  align-items: center;
+  gap: 4px;
+  flex: 0 0 auto;
+}
+
+.net-radix-sel {
+  width: auto !important;
+  padding: 2px 4px !important;
+  font-size: 10px !important;
+}
+
+.net-watch-btn {
+  border: 1px solid var(--vr-border);
+  background: transparent;
+  color: var(--vr-muted);
+  border-radius: var(--vr-radius-sm);
+  padding: 1px 5px;
+  font-size: 11px;
+  cursor: pointer;
+}
+
+.net-watch-btn.active {
+  color: #f59e0b;
+  border-color: rgba(245, 158, 11, 0.55);
+  background: rgba(245, 158, 11, 0.14);
+}
+
+/* ---------- Console Filter Bar ---------- */
+.console-filter-bar {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 6px;
+  margin-bottom: 6px;
+  flex-wrap: wrap;
+}
+
+.console-filter-pills {
+  display: flex;
+  align-items: center;
+  gap: 4px;
+}
+
+.console-filter-bar input {
+  flex: 1 1 110px;
+  min-width: 90px;
+}
+
+.log-pill {
+  padding: 1px 7px;
+  font-size: 10px;
+  border-radius: 999px;
+  border: 1px solid var(--vr-border);
+  background: transparent;
+  color: var(--vr-muted);
+  cursor: pointer;
+}
+
+.log-pill.active {
+  background: rgba(56, 139, 253, 0.22);
+  border-color: rgba(56, 139, 253, 0.55);
+  color: #79c0ff;
+  font-weight: 600;
+}
+
+/* ---------- Adaptive VS Code Light & High Contrast Theme Palette ---------- */
+body.vscode-light .schematic-split {
+  background: #f8fafc;
+}
+
+body.vscode-light .schem-tree-drawer {
+  background: #ffffff;
+}
+
+body.vscode-light .tree-row {
+  color: #334155;
+}
+
+body.vscode-light .tree-row.active {
+  background: rgba(2, 132, 199, 0.14);
+  color: #0369a1;
+}
+
+body.vscode-light .schematic-viewport {
+  background-image: radial-gradient(rgba(15, 23, 42, 0.14) 1px, transparent 1px);
+}
+
+body.vscode-light .schem-node-rect {
+  fill: #ffffff;
+  stroke: #cbd5e1;
+}
+
+body.vscode-light .schem-node.node-type-port_in .schem-node-rect {
+  fill: #f0fdfa;
+  stroke: #0d9488;
+}
+
+body.vscode-light .schem-node.node-type-port_out .schem-node-rect {
+  fill: #faf5ff;
+  stroke: #9333ea;
+}
+
+body.vscode-light .schem-node.node-type-submodule .schem-node-rect {
+  fill: #eff6ff;
+  stroke: #2563eb;
+}
+
+body.vscode-light .schem-node.node-type-interface .schem-node-rect {
+  fill: #f0fdfa;
+  stroke: #0f766e;
+}
+
+body.vscode-light .schem-node.node-type-fsm .schem-node-rect {
+  fill: #faf5ff;
+  stroke: #9333ea;
+}
+
+body.vscode-light .schem-node.node-type-always_ff .schem-node-rect {
+  fill: #eff6ff;
+  stroke: #1d4ed8;
+}
+
+body.vscode-light .schem-node.node-type-always_comb .schem-node-rect {
+  fill: #fffbeb;
+  stroke: #d97706;
+}
+
+body.vscode-light .schem-node.node-type-always_mux .schem-node-rect {
+  fill: #fef3c7;
+  stroke: #d97706;
+}
+
+body.vscode-light .schem-node.node-type-always_latch .schem-node-rect {
+  fill: #fef2f2;
+  stroke: #dc2626;
+}
+
+body.vscode-light .schem-node.node-type-logic_cluster .schem-node-rect {
+  fill: #f5f3ff;
+  stroke: #6d28d9;
+}
+
+body.vscode-light .schem-node.node-type-cont_assign .schem-node-rect,
+body.vscode-light .schem-node.node-type-initial .schem-node-rect {
+  fill: #f8fafc;
+  stroke: #64748b;
+}
+
+body.vscode-light .schem-node-header {
+  fill: rgba(15, 23, 42, 0.045);
+}
+
+body.vscode-light .schem-node-title {
+  fill: #0f172a;
+}
+
+body.vscode-light .schem-node-subtitle {
+  fill: #475569;
+}
+
+body.vscode-light .schem-pin-label {
+  fill: #334155;
+}
+
+body.vscode-light .schem-pin-label.is-bundle {
+  fill: #0369a1;
+}
+
+body.vscode-light .schem-wire-label-bg {
+  fill: rgba(255, 255, 255, 0.94);
+  stroke: rgba(100, 116, 139, 0.35);
+}
+
+body.vscode-light .schem-wire-label-text {
+  fill: #1e293b;
+}
+
+body.vscode-light .schem-wire-live-span {
+  fill: #047857;
+}
+
+body.vscode-light .schem-live-pill-bg {
+  fill: rgba(209, 250, 229, 0.95);
+  stroke: rgba(5, 150, 105, 0.55);
+}
+
+body.vscode-light .schem-live-pill-text {
+  fill: #065f46;
+}
+
+body.vscode-light .schem-minimap {
+  background: rgba(255, 255, 255, 0.9);
+}
+
+body.vscode-light .schem-cone-banner {
+  background: rgba(255, 255, 255, 0.95);
+  color: #0369a1;
+}
+
+body.vscode-light .cone-hop-btn,
+body.vscode-light .cone-clear-btn {
+  color: #0369a1;
+}
+
+body.vscode-light .cone-hop-btn.active {
+  color: #ffffff;
+}
+
+body.vscode-light .log-box {
+  background: rgba(0, 0, 0, 0.04);
+}
+
+body.vscode-light .log-line.is-err {
+  color: #b91c1c;
+}
+
+body.vscode-light .log-line.is-warn {
+  color: #b45309;
+}
+
+body.vscode-light .log-line.is-vv {
+  color: #047857;
+}
+
+body.vscode-light .cat-pill.active,
+body.vscode-light .log-pill.active,
+body.vscode-light .btn-ghost.active-toggle,
+body.vscode-light .crumb-btn.active {
+  color: #0369a1;
 }

@@ -1,7 +1,9 @@
 # Extension dependencies & generated bundles
 extension/node_modules/
 extension/dist/
+extension/.test_build/
 extension/media/schematic.bundle.js
+extension/media/elk-worker.min.js
 extension/media/codicons/
 extension/*.vsix
 

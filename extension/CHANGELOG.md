@@ -2,6 +2,13 @@
 
 All notable changes to **SilleyPoint** are documented in this file.
 
+## [0.2.0] - 2026-12-08
+
+Full-scale SystemVerilog netlist fidelity, Web Worker schematics, interactive cone tracing, and VaporView reliability upgrade:
+- **Zero-Truncation AST & Netlist (`verif-analyzer`)**: 2-pass `varp` + generate-local scoping, `STRUCTDTYPE` bitfield recovery (`STRUCTSEL`/`MEMBERSEL`), constant input tie-off pills (`1'b0`), bidirectional vector/slice driver lookup, `logic_cluster` grouping replacing the 20-block limit, cycle-guarded hierarchy with lazy on-demand `sim_out/scopes/` loading, semantic block classification (`FF`, `LATCH`, `MUX`, `FSM`, `COMB`, `INIT`), and multi-scope pre-sim relevance synthesis.
+- **Worker ELK Layout & Interactive Schematic UX**: Asynchronous `elk-worker.min.js` Web Worker layout, Fan-In/Fan-Out cone isolation & shortest-path tracing, **Clk/Rst Stubs** mode, collapsible **Bundles**, floating **Minimap**, **Back/Forward** scope history, pin-level RTL jump, and adaptive Light/Dark/High-Contrast SVG palettes.
+- **UI/UX, VaporView & Preflight**: `Ctrl+K` **Quick-Find**, resizable splitters, per-signal VaporView radix (`hex`/`bin`/`dec`/`signed`), persistent Watch-List stars, fixed `autoPopulateNets: false` & Nets category pills, non-ANSI/modport/`` `ifdef ``/nested-`.f` parser upgrades, CPU-scaled `make`, and `--trace-depth`/`--trace-max-array` settings.
+
 ## [0.1.0] - 2026-12-07
 
 First public release of **SilleyPoint — RTL-to-GDS Verification Studio**.

@@ -1,6 +1,6 @@
 # SilleyPoint Example Projects
 
-Both designs under `examples/` are self-contained and ready to elaborate or simulate directly inside **SilleyPoint** with zero manual terminal setup.
+All three designs under `examples/` are self-contained and ready to elaborate or simulate directly inside **SilleyPoint** with zero manual terminal setup.
 
 ## 1. `sample_axi_router/` — Dual-Lane AXI-Stream Router
 
@@ -23,8 +23,21 @@ Ideal lightweight starting design showing single-module RTL verification with fu
 - **Features Verified**: Full/empty/almost flags, pointer wrap-around, synchronous reset, enum state tracking (`fifo_state_t`), and scoreboard reference checks.
 - **Verification**: [`tb/test_sync_fifo.py`](sample_fifo_uvm/tb/test_sync_fifo.py) (`pyuvm` driver, monitor, reference model & scoreboard)
 
+## 3. `complex_soc_switch/` — Multi-Lane SystemVerilog SoC Stress Benchmark
+
+Built to exercise **SilleyPoint v0.2** scaling and netlist extraction features end to end without truncation.
+
+- **Top Module**: `complex_soc_switch` ([`rtl/complex_soc_switch.sv`](complex_soc_switch/rtl/complex_soc_switch.sv))
+- **Sources & Features Exercised**:
+  - `rtl/soc_pkg.sv` — packed structs (`flit_t`), enums, parameters, and `-DSOC_SIM=1` macros
+  - `rtl/soc_axis_if.sv` — SystemVerilog `interface` arrays with `modport`s
+  - `rtl/legacy_pipe_stage.v` — legacy Verilog-2001 non-ANSI module + constant tie-off (`1'b0`) + whole-vector to slice fan-in
+  - `rtl/dense_scoreboard_lut.sv` — >25 combinational & sequential logic blocks exercising semantic `logic_cluster` grouping
+  - Nested `generate for` / `generate if` lanes (19 total hierarchy scopes) and nested `.f` filelist ([`files.f`](complex_soc_switch/files.f) -> [`rtl/files_rtl.f`](complex_soc_switch/rtl/files_rtl.f))
+- **Verification**: [`tb/test_complex_soc_switch.py`](complex_soc_switch/tb/test_complex_soc_switch.py) (`cocotb` packet routing, backpressure & scoreboard stress)
+
 ## Running the Examples
 
 1. Open `SilleyPoint/examples/` in VS Code (or click **Load Demo** right inside the SilleyPoint Setup panel).
-2. Switch between `sample_axi_router` and `sample_fifo_uvm` using the **Project Profile** selector.
-3. Click **Elaborate & Lint** to inspect the schematic immediately, or **Run Simulation** to run `pyuvm`, extract toggle heatmaps, and open VaporView.
+2. Switch between `sample_axi_router`, `sample_fifo_uvm`, and `complex_soc_switch` using the **Project Profile** selector.
+3. Click **Elaborate & Lint** to inspect the schematic immediately, or **Run Simulation** to run `cocotb` / `pyuvm`, extract toggle heatmaps, and open VaporView.

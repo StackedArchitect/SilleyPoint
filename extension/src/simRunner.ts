@@ -8,6 +8,7 @@ import {
   DesignAnalysis,
   DoctorReport,
   PipelineStage,
+  SchematicScope,
   SimulationConfig,
   SimulationResult,
   TestCaseResult,
@@ -100,13 +101,29 @@ export function parseCocotbResultsXml(xmlPath: string): TestCaseResult[] {
   return results;
 }
 
+function convertScopePaths(sc: SchematicScope, distro: string): void {
+  const convertLoc = (fp: string) => (fp ? wslToHostPath(fp, distro) : "");
+  sc.file_path = convertLoc(sc.file_path);
+  for (const n of sc.nodes || []) {
+    n.file_path = convertLoc(n.file_path);
+    for (const p of n.pins || []) {
+      if (p.file_path) p.file_path = convertLoc(p.file_path);
+    }
+  }
+  for (const n of sc.structural_nodes || []) {
+    n.file_path = convertLoc(n.file_path);
+    for (const p of n.pins || []) {
+      if (p.file_path) p.file_path = convertLoc(p.file_path);
+    }
+  }
+}
+
 export function loadAnalysisJson(analysisPath: string, distro: string): DesignAnalysis | null {
   if (!fs.existsSync(analysisPath)) {
     return null;
   }
   try {
     const parsed = JSON.parse(fs.readFileSync(analysisPath, "utf-8")) as DesignAnalysis;
-
     const convertLoc = (fp: string) => (fp ? wslToHostPath(fp, distro) : "");
     const convertHier = (node: DesignAnalysis["hierarchy"]): void => {
       if (!node) return;
@@ -116,16 +133,34 @@ export function loadAnalysisJson(analysisPath: string, distro: string): DesignAn
       }
     };
     convertHier(parsed.hierarchy);
-    for (const sc of Object.values(parsed.schematics || {})) {
-      sc.file_path = convertLoc(sc.file_path);
-      for (const n of sc.nodes || []) {
-        n.file_path = convertLoc(n.file_path);
-      }
-      for (const n of sc.structural_nodes || []) {
-        n.file_path = convertLoc(n.file_path);
-      }
+    for (const entry of Object.values(parsed.scope_manifest || {})) {
+      if (entry.file_path) entry.file_path = convertLoc(entry.file_path);
     }
+    for (const sc of Object.values(parsed.schematics || {})) {
+      convertScopePaths(sc, distro);
+    }
+    parsed.analysisDirHost = path.dirname(analysisPath);
     return parsed;
+  } catch {
+    return null;
+  }
+}
+
+export function loadScopeJson(
+  analysisDirHost: string,
+  relPath: string,
+  distro: string
+): SchematicScope | null {
+  if (!analysisDirHost || !relPath || relPath.includes("\0")) return null;
+  const scopesRoot = path.resolve(analysisDirHost, "scopes") + path.sep;
+  const resolved = path.resolve(analysisDirHost, relPath);
+  if (!resolved.startsWith(scopesRoot) || !fs.existsSync(resolved)) {
+    return null;
+  }
+  try {
+    const sc = JSON.parse(fs.readFileSync(resolved, "utf-8")) as SchematicScope;
+    convertScopePaths(sc, distro);
+    return sc;
   } catch {
     return null;
   }
@@ -328,6 +363,8 @@ export class SimulationRunner {
       python_paths: pythonPaths,
       trace_format: config.traceFormat,
       trace_structs: config.traceStructs,
+      trace_depth: config.traceDepth ?? 0,
+      trace_max_array: config.traceMaxArray ?? 0,
       timing: Boolean(config.timing),
       no_fatal: Boolean(config.noFatal),
       timescale: config.timescale || "1ns/1ps",

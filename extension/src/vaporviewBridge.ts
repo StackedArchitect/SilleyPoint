@@ -310,35 +310,96 @@ function extractManualRows(
   return Array.from(dedup.values());
 }
 
-function buildFallbackSession(
+function mapRadixFormat(radix: RelevantNet["radix"] | undefined, width: number): string {
+  switch (radix) {
+    case "hex":
+      return "hexadecimal";
+    case "bin":
+      return "binary";
+    case "dec":
+      return "decimal";
+    case "signed":
+      return "signed";
+    default:
+      return width > 1 ? "hexadecimal" : "binary";
+  }
+}
+
+export function buildSessionFromRelevantNets(
   waveformPath: string,
   topModule: string,
-  relevantNets: RelevantNet[]
+  relevantNets: RelevantNet[],
+  displayTimeUnit = "ns",
+  pinnedWatchlist: string[] = []
 ): VaporViewViewerState {
-  const selected = relevantNets.filter((n) => n.selected);
+  const watchSet = new Set(pinnedWatchlist);
+  const selected = relevantNets.filter((n) => n.selected || watchSet.has(n.instance_path));
   const byGroup = new Map<string, VaporViewSavedRow[]>();
+  const addedPaths = new Set<string>();
+
   for (const n of selected) {
-    const grp = n.role_group || (n.category === "clock" || n.category === "reset" ? "clocks" : n.category === "primary_io" ? "top_ports" : n.category === "fsm" || n.category === "control" ? "fsm_ctrl" : "submodules");
+    addedPaths.add(n.instance_path);
+    const isWatch = watchSet.has(n.instance_path) && !n.selected;
+    const grp = isWatch
+      ? "watch"
+      : n.role_group ||
+        (n.category === "clock" || n.category === "reset"
+          ? "clocks"
+          : n.category === "primary_io"
+          ? "top_ports"
+          : n.category === "fsm" || n.category === "control"
+          ? "fsm_ctrl"
+          : "submodules");
     const arr = byGroup.get(grp) || [];
+    const customName =
+      n.name.startsWith("[") && n.scope_path.length > 0
+        ? `${n.scope_path[n.scope_path.length - 1]}${n.name}`
+        : "";
     arr.push({
       dataType: "netlist-variable",
       name: n.name,
       scopePath: n.scope_path,
-      numberFormat: n.width > 1 ? "hexadecimal" : "binary",
+      numberFormat: mapRadixFormat(n.radix, n.width),
       colorIndex: colorToIndex(n.color),
       rowHeight: 1,
       verticalScale: 1,
-      nameType: grp === "clocks" || grp === "top_ports" ? "signalName" : "fullPath",
-      customName: "",
+      nameType: customName
+        ? "custom"
+        : grp === "clocks" || grp === "top_ports"
+        ? "signalName"
+        : "fullPath",
+      customName,
       renderType: "multiBit",
       valueLinkEnable: false,
     });
     byGroup.set(grp, arr);
   }
 
+  for (const wp of pinnedWatchlist) {
+    if (addedPaths.has(wp) || !wp.includes(".")) continue;
+    const segs = wp.split(".");
+    const sig = segs.pop() || wp;
+    const arr = byGroup.get("watch") || [];
+    arr.push({
+      dataType: "netlist-variable",
+      name: sig,
+      scopePath: segs,
+      numberFormat: "hexadecimal",
+      colorIndex: colorToIndex("purple"),
+      rowHeight: 1,
+      verticalScale: 1,
+      nameType: "fullPath",
+      customName: "",
+      renderType: "multiBit",
+      valueLinkEnable: false,
+    });
+    byGroup.set("watch", arr);
+  }
+
   const labelMap: Array<[string, string]> = [
     ["clocks", "Clocks & Resets"],
     ["top_ports", topModule ? `Top Module (${topModule})` : "Top Module Ports"],
+    ["watch", "Watch List"],
     ["fsm_ctrl", "FSM & Control"],
     ["submodules", "Submodules & Interfaces"],
     ["internal", "Relevant Internals"],
@@ -360,7 +421,7 @@ function buildFallbackSession(
   return {
     extensionVersion: "1.6.1",
     fileName: waveformPath,
-    displayTimeUnit: "ns",
+    displayTimeUnit,
     displayedSignals,
   };
 }
@@ -373,6 +434,7 @@ export interface PopulateOptions {
   autoPopulate: boolean;
   preserveCustomNets: boolean;
   forcePopulate?: boolean;
+  pinnedWatchlist?: string[];
 }
 
 export async function openAndPopulateVaporView(opts: PopulateOptions): Promise<VaporViewSyncInfo> {
@@ -456,18 +518,33 @@ export async function openAndPopulateVaporView(opts: PopulateOptions): Promise<V
     };
   }
 
-  // 4. Build merged grouped session JSON and load atomically via waveformViewer.loadViewerState
-  let sessionObj: VaporViewViewerState | undefined;
+  // 4. Build merged grouped session JSON honoring user net selection, radix & Watch List
+  let fileTimeUnit = "ns";
+  let fileSessionObj: VaporViewViewerState | undefined;
   if (opts.sessionFilePath && fs.existsSync(opts.sessionFilePath)) {
     try {
-      sessionObj = JSON.parse(fs.readFileSync(opts.sessionFilePath, "utf-8")) as VaporViewViewerState;
-      sessionObj.fileName = uri.fsPath;
+      fileSessionObj = JSON.parse(fs.readFileSync(opts.sessionFilePath, "utf-8")) as VaporViewViewerState;
+      if (fileSessionObj.displayTimeUnit) {
+        fileTimeUnit = fileSessionObj.displayTimeUnit;
+      }
     } catch {
-      sessionObj = undefined;
+      fileSessionObj = undefined;
     }
   }
-  if (!sessionObj || !sessionObj.displayedSignals || sessionObj.displayedSignals.length === 0) {
-    sessionObj = buildFallbackSession(uri.fsPath, opts.topModule || "", opts.relevantNets);
+  let sessionObj: VaporViewViewerState;
+  if (opts.relevantNets.length > 0 || (opts.pinnedWatchlist && opts.pinnedWatchlist.length > 0)) {
+    sessionObj = buildSessionFromRelevantNets(
+      uri.fsPath,
+      opts.topModule || "",
+      opts.relevantNets,
+      fileTimeUnit,
+      opts.pinnedWatchlist || []
+    );
+  } else if (fileSessionObj && fileSessionObj.displayedSignals && fileSessionObj.displayedSignals.length > 0) {
+    sessionObj = fileSessionObj;
+    sessionObj.fileName = uri.fsPath;
+  } else {
+    sessionObj = buildSessionFromRelevantNets(uri.fsPath, opts.topModule || "", [], fileTimeUnit);
   }
 
   const autoPaths = flattenSessionPaths(sessionObj.displayedSignals);

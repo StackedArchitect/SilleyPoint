@@ -63,6 +63,7 @@ jobs:
           cache-dependency-path: extension/package-lock.json
       - run: npm ci
       - run: npm run typecheck
+      - run: npm test
       - run: npm run compile
       - run: npx --yes @vscode/vsce package --no-dependencies --out /tmp/silleypoint-ci.vsix
 
@@ -101,7 +102,9 @@ jobs:
           cat > /tmp/ci_doctor.json <<EOF
           {
             "mode": "doctor",
-            "analyzer_bin": "$(pwd)/extension/rust/verif-analyzer/target/release/verif-analyzer"
+            "analyzer_bin": "$(pwd)/extension/rust/verif-analyzer/target/release/verif-analyzer",
+            "rust_manifest_dir": "$(pwd)/extension/rust/verif-analyzer"
           }
           EOF
           /tmp/verif_venv/bin/python extension/resources/run_sim.py /tmp/ci_doctor.json
+          ./extension/rust/verif-analyzer/target/release/verif-analyzer --version

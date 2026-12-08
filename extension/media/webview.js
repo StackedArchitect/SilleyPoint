@@ -11,23 +11,46 @@
     "vaporview",
   ];
 
+  const savedUi = (typeof vscode.getState === "function" && vscode.getState()) || {};
+
   const state = {
     meta: null,
     analysis: null,
     renderedAnalysisVersion: -1,
     activeScopeId: "",
+    scopeHistory: [],
+    scopeHistIdx: -1,
     schemMode: "detailed",
+    clkRstStubs: Boolean(savedUi.clkRstStubs),
+    collapseBundles: savedUi.collapseBundles !== undefined ? Boolean(savedUi.collapseBundles) : true,
     heatmap: false,
     showLiveValues: true,
     liveValues: {},
     liveCursorText: "",
     netFilterCat: "all",
     netSearch: "",
+    logFilter: "all",
+    logSearch: "",
     schemSearchTimer: null,
     currentSelection: null,
+    pendingFocusQuery: "",
+    pinnedWatchlist: [],
     doctorDismissed: false,
     doctorExplicit: false,
+    wbLeftW: Number(savedUi.wbLeftW) || 410,
+    treeW: Number(savedUi.treeW) || 220,
   };
+
+  function persistUiState() {
+    if (typeof vscode.setState === "function") {
+      vscode.setState({
+        clkRstStubs: state.clkRstStubs,
+        collapseBundles: state.collapseBundles,
+        wbLeftW: state.wbLeftW,
+        treeW: state.treeW,
+      });
+    }
+  }
 
   function $(id) {
     return document.getElementById(id);
@@ -300,6 +323,14 @@
     const n = parseInt(ev.target.value, 10);
     if (Number.isFinite(n)) pushConfigUpdate({ timeoutSec: Math.max(0, Math.min(3600, n)) });
   });
+  $("inputTraceDepth")?.addEventListener("change", (ev) => {
+    const n = parseInt(ev.target.value, 10);
+    if (Number.isFinite(n)) pushConfigUpdate({ traceDepth: Math.max(0, Math.min(64, n)) });
+  });
+  $("inputTraceMaxArray")?.addEventListener("change", (ev) => {
+    const n = parseInt(ev.target.value, 10);
+    if (Number.isFinite(n)) pushConfigUpdate({ traceMaxArray: Math.max(0, Math.min(4096, n)) });
+  });
   $("inputSeed")?.addEventListener("change", (ev) => {
     pushConfigUpdate({ seed: ev.target.value.trim() });
   });
@@ -320,6 +351,26 @@
   });
 
   // ---------- Schematic Controls ----------
+  function updateScopeNavButtons() {
+    const backBtn = $("btnScopeBack");
+    const fwdBtn = $("btnScopeFwd");
+    if (backBtn) backBtn.disabled = state.scopeHistIdx <= 0;
+    if (fwdBtn) fwdBtn.disabled = state.scopeHistIdx < 0 || state.scopeHistIdx >= state.scopeHistory.length - 1;
+  }
+
+  $("btnScopeBack")?.addEventListener("click", () => {
+    if (state.scopeHistIdx > 0) {
+      state.scopeHistIdx--;
+      setScope(state.scopeHistory[state.scopeHistIdx], false);
+    }
+  });
+  $("btnScopeFwd")?.addEventListener("click", () => {
+    if (state.scopeHistIdx >= 0 && state.scopeHistIdx < state.scopeHistory.length - 1) {
+      state.scopeHistIdx++;
+      setScope(state.scopeHistory[state.scopeHistIdx], false);
+    }
+  });
+
   $("btnToggleTree")?.addEventListener("click", () => {
     const split = $("schematicSplit");
     if (!split) return;
@@ -335,6 +386,20 @@
       btn.textContent = state.schemMode === "detailed" ? "Detailed RTL" : "Structural";
       btn.classList.toggle("active-toggle", state.schemMode === "structural");
     }
+    renderActiveSchematic(true);
+  });
+
+  $("btnClkStubs")?.addEventListener("click", () => {
+    state.clkRstStubs = !state.clkRstStubs;
+    $("btnClkStubs")?.classList.toggle("active-toggle", state.clkRstStubs);
+    persistUiState();
+    renderActiveSchematic(true);
+  });
+
+  $("btnBundles")?.addEventListener("click", () => {
+    state.collapseBundles = !state.collapseBundles;
+    $("btnBundles")?.classList.toggle("active-toggle", state.collapseBundles);
+    persistUiState();
     renderActiveSchematic(true);
   });
 
@@ -419,6 +484,25 @@
     state.schemSearchTimer = setTimeout(() => renderActiveSchematic(false), 120);
   });
 
+  $("btnSchemFanIn")?.addEventListener("click", () => {
+    const sel = state.currentSelection;
+    if (sel?.nodeId && schematicCtrl) {
+      schematicCtrl.isolateCone(sel.nodeId, sel.label, "fanin", 2);
+    }
+  });
+  $("btnSchemFanOut")?.addEventListener("click", () => {
+    const sel = state.currentSelection;
+    if (sel?.nodeId && schematicCtrl) {
+      schematicCtrl.isolateCone(sel.nodeId, sel.label, "fanout", 2);
+    }
+  });
+  $("btnSchemOpenLoc")?.addEventListener("click", () => {
+    const sel = state.currentSelection;
+    if (sel?.filePath) {
+      vscode.postMessage({ type: "openLocation", filePath: sel.filePath, line: sel.line || 1 });
+    }
+  });
+
   $("btnSchemAction")?.addEventListener("click", () => {
     const sel = state.currentSelection;
     if (!sel) return;
@@ -433,6 +517,241 @@
     } else if (sel.filePath) {
       vscode.postMessage({ type: "openLocation", filePath: sel.filePath, line: sel.line || 1 });
     }
+  });
+
+  // ---------- Resizable Workbench & Tree Splitters ----------
+  const tabPanelsEl = document.querySelector(".tab-panels");
+  if (tabPanelsEl && state.wbLeftW) {
+    tabPanelsEl.style.setProperty("--wb-left-w", `${state.wbLeftW}px`);
+  }
+  const schemSplitEl = $("schematicSplit");
+  if (schemSplitEl && state.treeW) {
+    schemSplitEl.style.setProperty("--tree-w", `${state.treeW}px`);
+  }
+
+  function bindVerticalSplitter(splitterId, onDragX, onDone) {
+    const el = $(splitterId);
+    if (!el) return;
+    let dragging = false;
+    el.addEventListener("mousedown", (ev) => {
+      ev.preventDefault();
+      dragging = true;
+      el.classList.add("dragging");
+    });
+    window.addEventListener("mousemove", (ev) => {
+      if (!dragging) return;
+      onDragX(ev.clientX);
+    });
+    window.addEventListener("mouseup", () => {
+      if (!dragging) return;
+      dragging = false;
+      el.classList.remove("dragging");
+      persistUiState();
+      onDone?.();
+    });
+  }
+
+  bindVerticalSplitter("workbenchSplitter", (cx) => {
+    if (!tabPanelsEl) return;
+    const rect = tabPanelsEl.getBoundingClientRect();
+    const w = Math.max(290, Math.min(720, Math.round(cx - rect.left)));
+    state.wbLeftW = w;
+    tabPanelsEl.style.setProperty("--wb-left-w", `${w}px`);
+  }, () => requestAnimationFrame(() => schematicCtrl?.fitView()));
+
+  bindVerticalSplitter("treeSplitter", (cx) => {
+    if (!schemSplitEl) return;
+    const rect = schemSplitEl.getBoundingClientRect();
+    const w = Math.max(140, Math.min(440, Math.round(cx - rect.left)));
+    state.treeW = w;
+    schemSplitEl.style.setProperty("--tree-w", `${w}px`);
+  }, () => requestAnimationFrame(() => schematicCtrl?.fitView()));
+
+  // ---------- Quick-Find (Ctrl+K) ----------
+  let qfItems = [];
+  let qfSelIdx = 0;
+
+  function buildQuickFindEntries() {
+    const entries = [];
+    const a = state.analysis;
+    if (!a) return entries;
+    const manifest = a.scope_manifest || {};
+    const scopeKeys = Object.keys(manifest).length > 0 ? Object.keys(manifest) : Object.keys(a.schematics || {});
+    for (const sid of scopeKeys) {
+      const m = manifest[sid] || (a.schematics && a.schematics[sid]);
+      if (!m) continue;
+      entries.push({
+        kind: m.is_interface ? "IF" : "MOD",
+        label: sid,
+        detail: `${m.orig_name || m.module_name} (${(m.node_count ?? (m.nodes ? m.nodes.length : 0))} blocks)`,
+        scopeId: sid,
+        focusQuery: "",
+      });
+    }
+    const curScope = a.schematics && state.activeScopeId && a.schematics[state.activeScopeId];
+    if (curScope) {
+      for (const n of curScope.nodes || []) {
+        entries.push({
+          kind: "BLK",
+          label: n.label,
+          detail: `${n.node_type} in ${curScope.scope_id}`,
+          scopeId: curScope.scope_id,
+          focusQuery: n.id,
+        });
+      }
+    }
+    for (const net of a.relevant_nets || []) {
+      const stripped = (net.scope_path || []).filter((s) => s !== "TOP");
+      let targetScope = stripped.join(".");
+      if (a.top_module && targetScope && !scopeKeys.includes(targetScope)) {
+        const idx = stripped.indexOf(a.top_module);
+        if (idx >= 0) targetScope = stripped.slice(idx).join(".");
+      }
+      entries.push({
+        kind: "NET",
+        label: net.instance_path,
+        detail: `${net.category} (${net.toggle_count}t)`,
+        scopeId: scopeKeys.includes(targetScope) ? targetScope : state.activeScopeId || a.top_module || "",
+        focusQuery: net.name,
+      });
+    }
+    return entries;
+  }
+
+  function renderQuickFindList() {
+    const listEl = $("quickFindList");
+    const inp = $("quickFindInput");
+    if (!listEl || !inp) return;
+    const q = inp.value.trim().toLowerCase();
+    const all = buildQuickFindEntries();
+    qfItems = q
+      ? all.filter(
+          (x) =>
+            x.label.toLowerCase().includes(q) || x.detail.toLowerCase().includes(q)
+        ).slice(0, 40)
+      : all.slice(0, 30);
+    if (qfSelIdx >= qfItems.length) qfSelIdx = 0;
+
+    listEl.innerHTML = "";
+    if (qfItems.length === 0) {
+      listEl.innerHTML = `<div class="val-detail" style="padding:8px;">No matching scopes, blocks, or nets.</div>`;
+      return;
+    }
+    qfItems.forEach((item, idx) => {
+      const btn = document.createElement("button");
+      btn.className = `qf-item${idx === qfSelIdx ? " is-selected" : ""}`;
+      btn.innerHTML = `
+        <div style="min-width:0;overflow:hidden;text-overflow:ellipsis;white-space:nowrap;">
+          <div><strong>${escapeHtml(item.label)}</strong></div>
+          <div class="val-detail">${escapeHtml(item.detail)}</div>
+        </div>
+        <span class="qf-kind-tag">${escapeHtml(item.kind)}</span>`;
+      btn.addEventListener("click", () => acceptQuickFind(item));
+      listEl.appendChild(btn);
+    });
+  }
+
+  function acceptQuickFind(item) {
+    closeQuickFind();
+    if (!item) return;
+    if (item.scopeId) {
+      setActiveTab("schematic");
+      if (
+        item.scopeId === state.activeScopeId &&
+        item.focusQuery &&
+        state.analysis &&
+        state.analysis.schematics &&
+        state.analysis.schematics[item.scopeId] &&
+        schematicCtrl
+      ) {
+        schematicCtrl.focusElement(item.focusQuery);
+        return;
+      }
+      state.pendingFocusQuery = item.focusQuery || "";
+      setScope(item.scopeId, true);
+    } else if (item.focusQuery && schematicCtrl) {
+      setActiveTab("schematic");
+      schematicCtrl.focusElement(item.focusQuery);
+    }
+  }
+
+  function openQuickFind() {
+    const ov = $("quickFindOverlay");
+    const inp = $("quickFindInput");
+    if (!ov || !inp) return;
+    ov.style.display = "flex";
+    inp.value = "";
+    qfSelIdx = 0;
+    renderQuickFindList();
+    setTimeout(() => inp.focus(), 10);
+  }
+
+  function closeQuickFind() {
+    const ov = $("quickFindOverlay");
+    if (ov) ov.style.display = "none";
+  }
+
+  $("btnQuickFind")?.addEventListener("click", openQuickFind);
+  $("quickFindOverlay")?.addEventListener("click", (ev) => {
+    if (ev.target === $("quickFindOverlay")) closeQuickFind();
+  });
+  $("quickFindInput")?.addEventListener("input", () => {
+    qfSelIdx = 0;
+    renderQuickFindList();
+  });
+  $("quickFindInput")?.addEventListener("keydown", (ev) => {
+    if (ev.key === "Escape") {
+      ev.preventDefault();
+      closeQuickFind();
+    } else if (ev.key === "ArrowDown") {
+      ev.preventDefault();
+      if (qfItems.length > 0) qfSelIdx = (qfSelIdx + 1) % qfItems.length;
+      renderQuickFindList();
+    } else if (ev.key === "ArrowUp") {
+      ev.preventDefault();
+      if (qfItems.length > 0) qfSelIdx = (qfSelIdx - 1 + qfItems.length) % qfItems.length;
+      renderQuickFindList();
+    } else if (ev.key === "Enter") {
+      ev.preventDefault();
+      if (qfItems[qfSelIdx]) acceptQuickFind(qfItems[qfSelIdx]);
+    }
+  });
+  window.addEventListener("keydown", (ev) => {
+    if ((ev.ctrlKey || ev.metaKey) && ev.key.toLowerCase() === "k") {
+      ev.preventDefault();
+      openQuickFind();
+    }
+  });
+
+  // ---------- Console Filters ----------
+  function applyLogFilters() {
+    const box = $("logBox");
+    if (!box) return;
+    const f = state.logFilter;
+    const q = state.logSearch;
+    for (const child of box.children) {
+      let show = true;
+      if (f === "err" && !child.classList.contains("is-err")) show = false;
+      else if (f === "warn" && !child.classList.contains("is-warn") && !child.classList.contains("is-err")) show = false;
+      else if (f === "vv" && !child.classList.contains("is-vv") && !/PASS|FAIL|SUMMARY/i.test(child.textContent || "")) show = false;
+      if (show && q && !(child.textContent || "").toLowerCase().includes(q)) {
+        show = false;
+      }
+      child.classList.toggle("is-hidden", !show);
+    }
+  }
+
+  document.querySelectorAll(".log-pill[data-log-filter]").forEach((pill) => {
+    pill.addEventListener("click", () => {
+      document.querySelectorAll(".log-pill").forEach((p) => p.classList.remove("active"));
+      pill.classList.add("active");
+      state.logFilter = pill.getAttribute("data-log-filter") || "all";
+      applyLogFilters();
+    });
+  });
+  $("logSearchInput")?.addEventListener("input", (ev) => {
+    state.logSearch = ev.target.value.trim().toLowerCase();
+    applyLogFilters();
   });
 
   // ---------- Nets Filter & Clear Log ----------
@@ -466,11 +785,11 @@
     if ($("btnCleanRun")) $("btnCleanRun").disabled = running;
     if ($("btnStop")) $("btnStop").disabled = !running;
 
-    const hasSchematics = Boolean(
-      state.analysis &&
-        state.analysis.schematics &&
-        Object.keys(state.analysis.schematics).length > 0
-    );
+    const scopeCount = state.analysis
+      ? state.analysis.total_scopes ||
+        Object.keys(state.analysis.scope_manifest || state.analysis.schematics || {}).length
+      : 0;
+    const hasSchematics = scopeCount > 0;
     const hasWave = Boolean(
       (meta.lastResult && meta.lastResult.waveformPath) ||
         (meta.history && meta.history.some((h) => Boolean(h.waveformPath)))
@@ -505,8 +824,10 @@
       if (running && meta.stageDetail) {
         statusMeta.textContent = meta.stageDetail;
       } else if (state.analysis && state.analysis.mode === "elaborate") {
-        const modCnt = Object.keys(state.analysis.schematics || {}).length;
-        statusMeta.textContent = `Elaborated ${modCnt} scope(s) in ${state.analysis.analyze_ms || 0}ms`;
+        const modCnt =
+          state.analysis.total_scopes ||
+          Object.keys(state.analysis.scope_manifest || state.analysis.schematics || {}).length;
+        statusMeta.textContent = `Elaborated ${modCnt} scope(s) in ${Number(state.analysis.analyze_ms || 0).toFixed(0)}ms`;
       } else if (meta.lastResult) {
         const total = (meta.lastResult.testResults || []).length;
         const pass = (meta.lastResult.testResults || []).filter((t) => t.status === "pass").length;
@@ -570,10 +891,10 @@
   }
 
   function updateTabBadges() {
-    const schemCnt =
-      state.analysis && state.analysis.schematics
-        ? Object.keys(state.analysis.schematics).length
-        : 0;
+    const schemCnt = state.analysis
+      ? state.analysis.total_scopes ||
+        Object.keys(state.analysis.scope_manifest || state.analysis.schematics || {}).length
+      : 0;
     const netCnt =
       state.analysis && Array.isArray(state.analysis.relevant_nets)
         ? state.analysis.relevant_nets.filter((n) => n.selected).length
@@ -910,12 +1231,20 @@
     setChk("chkNoFatal", cfg.noFatal);
     setValIfIdle("inputMaxSignals", String(cfg.maxSignals ?? 40));
     setValIfIdle("inputTimeoutSec", String(cfg.timeoutSec ?? 120));
+    setValIfIdle("inputTraceDepth", String(cfg.traceDepth ?? 0));
+    setValIfIdle("inputTraceMaxArray", String(cfg.traceMaxArray ?? 0));
     setValIfIdle("inputSeed", cfg.seed || "");
     setValIfIdle("inputIncludes", (cfg.includeDirs || []).join(", "));
     setValIfIdle("inputLibDirs", (cfg.libDirs || []).join(", "));
     setValIfIdle("inputDefines", (cfg.defines || []).join(", "));
     setValIfIdle("inputParams", (cfg.parameters || []).join(", "));
     setValIfIdle("inputExtraArgs", (cfg.extraVerilatorArgs || []).join(" "));
+
+    $("btnClkStubs")?.classList.toggle("active-toggle", state.clkRstStubs);
+    $("btnBundles")?.classList.toggle("active-toggle", state.collapseBundles);
+    if (Array.isArray(meta.pinnedWatchlist)) {
+      state.pinnedWatchlist = meta.pinnedWatchlist;
+    }
   }
 
   // ---------- Hierarchy Tree, Breadcrumbs & Schematic ----------
@@ -1009,7 +1338,9 @@
   function populateScopeSelect() {
     const sel = $("schemScopeSelect");
     const schematics = (state.analysis && state.analysis.schematics) || {};
-    const keys = Object.keys(schematics);
+    const manifest = (state.analysis && state.analysis.scope_manifest) || {};
+    const keys =
+      Object.keys(manifest).length > 0 ? Object.keys(manifest) : Object.keys(schematics);
     if (!sel) return;
     sel.innerHTML = "";
     if (keys.length === 0) {
@@ -1020,28 +1351,49 @@
       return;
     }
     for (const k of keys) {
-      const sc = schematics[k];
+      const meta = manifest[k] || schematics[k];
       const opt = document.createElement("option");
       opt.value = k;
-      opt.textContent = `${k} (${sc.module_name}${sc.is_interface ? " [IF]" : ""})`;
+      opt.textContent = `${k} (${meta.module_name}${meta.is_interface ? " [IF]" : ""})`;
       sel.appendChild(opt);
     }
-    if (!state.activeScopeId || !schematics[state.activeScopeId]) {
+    if (!state.activeScopeId || (!schematics[state.activeScopeId] && !manifest[state.activeScopeId])) {
       const top = state.analysis.top_module;
-      state.activeScopeId = top && schematics[top] ? top : keys[0];
+      state.activeScopeId = top && (schematics[top] || manifest[top]) ? top : keys[0];
+      state.scopeHistory = state.activeScopeId ? [state.activeScopeId] : [];
+      state.scopeHistIdx = state.activeScopeId ? 0 : -1;
+      updateScopeNavButtons();
       vscode.postMessage({ type: "setActiveScope", scopeId: state.activeScopeId });
     }
     sel.value = state.activeScopeId;
   }
 
-  function setScope(scopeId) {
+  function setScope(scopeId, pushHistory = true) {
     const schematics = (state.analysis && state.analysis.schematics) || {};
-    if (!schematics[scopeId]) return;
+    const manifest = (state.analysis && state.analysis.scope_manifest) || {};
+    if (!schematics[scopeId] && !manifest[scopeId]) return;
+
+    if (pushHistory && state.scopeHistory[state.scopeHistIdx] !== scopeId) {
+      state.scopeHistory = state.scopeHistory.slice(0, state.scopeHistIdx + 1);
+      state.scopeHistory.push(scopeId);
+      if (state.scopeHistory.length > 50) state.scopeHistory.shift();
+      state.scopeHistIdx = state.scopeHistory.length - 1;
+    }
+    updateScopeNavButtons();
+
     state.activeScopeId = scopeId;
     if ($("schemScopeSelect")) $("schemScopeSelect").value = scopeId;
     vscode.postMessage({ type: "setActiveScope", scopeId });
     renderBreadcrumbs();
     renderHierarchyTree();
+
+    if (!schematics[scopeId] && manifest[scopeId]) {
+      const insp = $("schemInspectorText");
+      if (insp) insp.textContent = `Loading scope ${scopeId}...`;
+      schematicCtrl?.clear(`Loading scope ${scopeId}...`);
+      vscode.postMessage({ type: "requestScope", scopeId });
+      return;
+    }
     renderActiveSchematic(false);
   }
 
@@ -1056,30 +1408,52 @@
     }
     const hideClkRst = Boolean($("chkHideClkRst") && $("chkHideClkRst").checked);
     const searchQuery = ($("schemSearch") && $("schemSearch").value) || "";
-    void schematicCtrl.renderScope(scope, {
-      mode: state.schemMode,
-      hideClkRst,
-      searchQuery,
-      heatmap: state.heatmap,
-      showLiveValues: state.showLiveValues,
-      liveValues: state.liveValues,
-      preserveTransform,
-    });
+    const focusAfter = state.pendingFocusQuery;
+    state.pendingFocusQuery = "";
+    void schematicCtrl
+      .renderScope(scope, {
+        mode: state.schemMode,
+        hideClkRst,
+        clkRstStubs: state.clkRstStubs,
+        collapseBundles: state.collapseBundles,
+        searchQuery,
+        heatmap: state.heatmap,
+        showLiveValues: state.showLiveValues,
+        liveValues: state.liveValues,
+        preserveTransform,
+      })
+      .then(() => {
+        if (focusAfter && schematicCtrl) {
+          schematicCtrl.focusElement(focusAfter);
+        }
+      });
   }
 
   function updateInspector(sel) {
     const textEl = $("schemInspectorText");
     const btnEl = $("btnSchemAction");
+    const btnIn = $("btnSchemFanIn");
+    const btnOut = $("btnSchemFanOut");
+    const btnLoc = $("btnSchemOpenLoc");
     if (!textEl || !btnEl) return;
     if (!sel) {
       textEl.textContent =
-        "Click a block or wire to inspect; double-click submodule to drill down or net to add to VaporView.";
+        "Click block/wire to inspect, right-click for Fan-In/Out Cone Trace, double-click module/pin to drill or jump to RTL.";
       btnEl.style.display = "none";
+      if (btnIn) btnIn.style.display = "none";
+      if (btnOut) btnOut.style.display = "none";
+      if (btnLoc) btnLoc.style.display = "none";
       return;
     }
     const valStr = sel.liveValue ? ` | @cursor = ${sel.liveValue}` : "";
     const pathStr = sel.instancePath ? ` [${sel.instancePath}]` : "";
-    textEl.textContent = `${sel.label}: ${sel.subtitle}${pathStr}${valStr}`;
+    const lineStr = sel.filePath && sel.line ? ` (${basename(sel.filePath)}:${sel.line})` : "";
+    textEl.textContent = `${sel.label}: ${sel.subtitle}${pathStr}${lineStr}${valStr}`;
+
+    const showTrace = Boolean(sel.nodeId);
+    if (btnIn) btnIn.style.display = showTrace ? "inline-block" : "none";
+    if (btnOut) btnOut.style.display = showTrace ? "inline-block" : "none";
+    if (btnLoc) btnLoc.style.display = sel.filePath ? "inline-block" : "none";
 
     if (sel.kind === "node" && sel.targetScopeId) {
       btnEl.textContent = "Drill Down";
@@ -1107,18 +1481,16 @@
 
     const q = state.netSearch;
     const cat = state.netFilterCat;
+    const watchSet = new Set(state.pinnedWatchlist || []);
     const filtered = nets.filter((n) => {
       const dead = Boolean(n.is_dead) || n.toggle_count === 0;
       if (cat === "selected" && !n.selected) return false;
+      if (cat === "watch" && !watchSet.has(n.instance_path)) return false;
       if (cat === "dead" && !dead) return false;
-      if (
-        cat !== "all" &&
-        cat !== "selected" &&
-        cat !== "dead" &&
-        n.category !== cat
-      ) {
-        return false;
-      }
+      if (cat === "clk_rst" && n.category !== "clock" && n.category !== "reset") return false;
+      if (cat === "io" && n.category !== "primary_io") return false;
+      if (cat === "fsm_ctrl" && n.category !== "fsm" && n.category !== "control") return false;
+      if (cat === "internal" && n.category !== "internal" && n.category !== "submodule_io") return false;
       if (q) {
         const hay = `${n.instance_path} ${n.reason} ${n.role_group || ""}`.toLowerCase();
         if (!hay.includes(q)) return false;
@@ -1149,6 +1521,8 @@
 
       for (const n of items) {
         const dead = Boolean(n.is_dead) || n.toggle_count === 0;
+        const isWatched = watchSet.has(n.instance_path);
+        const curRadix = n.radix || "";
         const row = document.createElement("div");
         row.className = "net-row";
         row.innerHTML = `
@@ -1164,7 +1538,17 @@
             </div>
             <div class="net-meta-line">${n.toggle_count} toggles • score ${Number(n.score || 0).toFixed(1)} • ${escapeHtml(n.reason)}</div>
           </div>
-          <button class="btn-ghost" title="Add signal immediately to open VaporView">+ Wave</button>`;
+          <div class="net-actions-col">
+            <select class="net-radix-sel" title="VaporView Radix Override">
+              <option value="" ${curRadix === "" ? "selected" : ""}>Auto</option>
+              <option value="hex" ${curRadix === "hex" ? "selected" : ""}>Hex</option>
+              <option value="bin" ${curRadix === "bin" ? "selected" : ""}>Bin</option>
+              <option value="dec" ${curRadix === "dec" ? "selected" : ""}>Dec</option>
+              <option value="signed" ${curRadix === "signed" ? "selected" : ""}>Sign</option>
+            </select>
+            <button class="net-watch-btn${isWatched ? " active" : ""}" title="Pin signal to persistent Watch List">${isWatched ? "★" : "☆"}</button>
+            <button class="btn-ghost btn-add-wave" title="Add signal immediately to open VaporView">+ Wave</button>
+          </div>`;
 
         const chk = row.querySelector('input[type="checkbox"]');
         chk?.addEventListener("change", (ev) => {
@@ -1177,11 +1561,27 @@
           updateTabBadges();
         });
 
-        row.querySelector("button")?.addEventListener("click", () => {
+        row.querySelector(".net-radix-sel")?.addEventListener("change", (ev) => {
+          n.radix = ev.target.value || undefined;
+          vscode.postMessage({
+            type: "setNetRadix",
+            instancePath: n.instance_path,
+            radix: ev.target.value,
+          });
+        });
+
+        row.querySelector(".net-watch-btn")?.addEventListener("click", () => {
+          vscode.postMessage({
+            type: "toggleWatchlist",
+            instancePath: n.instance_path,
+          });
+        });
+
+        row.querySelector(".btn-add-wave")?.addEventListener("click", () => {
           vscode.postMessage({
             type: "addNetToVaporView",
             instancePath: n.instance_path,
-            kind: n.category === "clk_rst" ? "clock" : "bus",
+            kind: n.category === "clock" || n.category === "reset" ? "clock" : "bus",
           });
         });
 
@@ -1331,6 +1731,7 @@
       box.removeChild(box.firstElementChild);
     }
 
+    applyLogFilters();
     const chk = $("chkAutoScroll");
     if (!chk || chk.checked) {
       box.scrollTop = box.scrollHeight;
@@ -1369,6 +1770,21 @@
         }
         renderConsoleExtras();
         renderStatusAndChrome();
+        break;
+      }
+      case "scopeData": {
+        if (state.analysis && typeof msg.scopeId === "string" && msg.scope) {
+          state.analysis.schematics = state.analysis.schematics || {};
+          state.analysis.schematics[msg.scopeId] = msg.scope;
+          if (state.activeScopeId === msg.scopeId) {
+            renderActiveSchematic(false);
+          }
+        }
+        break;
+      }
+      case "watchlistUpdate": {
+        state.pinnedWatchlist = Array.isArray(msg.pinnedWatchlist) ? msg.pinnedWatchlist : [];
+        renderNetsList();
         break;
       }
       case "stageProgress": {

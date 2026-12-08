@@ -1,0 +1,290 @@
+import assert from "node:assert/strict";
+import fs from "node:fs";
+import os from "node:os";
+import path from "node:path";
+import test from "node:test";
+import Module from "node:module";
+
+// Lightweight mock for `vscode` when running Node unit tests outside VS Code host
+let mockVaporViewExt: unknown = undefined;
+const origLoad = (Module as unknown as { _load: (req: string, parent: unknown, isMain: boolean) => unknown })._load;
+(Module as unknown as { _load: (req: string, parent: unknown, isMain: boolean) => unknown })._load = function (
+  request: string,
+  parent: unknown,
+  isMain: boolean
+) {
+  if (request === "vscode") {
+    return {
+      ViewColumn: { Beside: 2 },
+      Uri: { file: (p: string) => ({ fsPath: p, toString: () => `file://${p}` }) },
+      extensions: { getExtension: () => mockVaporViewExt },
+      commands: { executeCommand: async () => ({}) },
+      workspace: { getConfiguration: () => ({ get: (_k: string, d: unknown) => d }) },
+      window: { tabGroups: { all: [] } },
+      DiagnosticSeverity: { Error: 0, Warning: 1 },
+      Range: class {
+        constructor(public a: number, public b: number, public c: number, public d: number) {}
+      },
+      Diagnostic: class {
+        public source = "";
+        constructor(public range: unknown, public message: string, public severity: number) {}
+      },
+    };
+  }
+  return origLoad.call(this, request, parent, isMain);
+};
+
+import { validateProjectConfig } from "../src/preflight";
+import {
+  orderSystemVerilogFiles,
+  parseFilelist,
+  parseRtlFile,
+  preprocessConditionals,
+  scanWorkspaceDirectory,
+} from "../src/rtlParser";
+import { generateStarterTestbench } from "../src/tbGenerator";
+import { buildSessionFromRelevantNets, openAndPopulateVaporView } from "../src/vaporviewBridge";
+import { computeConeSubgraph, SchematicEdge, SchematicNode } from "../src/webview/schematicRenderer";
+
+function makeTempDir(prefix: string): string {
+  return fs.mkdtempSync(path.join(os.tmpdir(), prefix));
+}
+
+test("rtlParser handles non-ANSI ports, modports, positional instances, and `ifdef", () => {
+  const dir = makeTempDir("sp_parser_");
+  try {
+    const legacySv = path.join(dir, "legacy.v");
+    fs.writeFileSync(
+      legacySv,
+      `module legacy_fifo(clk, rst_n, wr_data, rd_data, empty);
+  input clk;
+  input rst_n;
+  input [15:0] wr_data;
+  output reg [15:0] rd_data;
+  output wire empty;
+  ` + "`ifdef SYNTHESIS\n  module dup_shadow(); endmodule\n`endif" + `
+endmodule
+`,
+      "utf-8"
+    );
+
+    const svMod = path.join(dir, "top_mod.sv");
+    fs.writeFileSync(
+      svMod,
+      `module top_mod #(parameter int W = 16) (
+  input logic clk,
+  axi_if.master m_axi,
+  output logic done
+);
+  legacy_fifo u_fifo(clk, 1'b1, 16'h0, , );
+  sub_a #(.N($clog2(W))) u_a [3:0] (.clk(clk));
+endmodule
+`,
+      "utf-8"
+    );
+
+    const legacyInfo = parseRtlFile(legacySv);
+    assert.equal(legacyInfo.length, 1, "Inactive `ifdef SYNTHESIS branch must not declare phantom module");
+    assert.equal(legacyInfo[0].ports.length, 5);
+    assert.deepEqual(
+      legacyInfo[0].ports.map((p) => [p.name, p.direction, p.bitWidth]),
+      [
+        ["clk", "input", 1],
+        ["rst_n", "input", 1],
+        ["wr_data", "input", 16],
+        ["rd_data", "output", 16],
+        ["empty", "output", 1],
+      ]
+    );
+
+    const topInfo = parseRtlFile(svMod);
+    assert.equal(topInfo.length, 1);
+    const modport = topInfo[0].ports.find((p) => p.name === "m_axi");
+    assert.ok(modport?.isInterface);
+    assert.equal(modport?.modport, "master");
+    assert.ok(topInfo[0].instantiatedModules?.includes("legacy_fifo"));
+    assert.ok(topInfo[0].instantiatedModules?.includes("sub_a"));
+
+    // Topological compile order puts leaf `legacy.v` BEFORE caller `top_mod.sv`
+    const ordered = orderSystemVerilogFiles([svMod, legacySv]);
+    assert.deepEqual(ordered, [legacySv, svMod]);
+
+    // Starter testbench skips direct scalar drive on `interface.modport` & drives non-ANSI ports properly
+    const tbCode = generateStarterTestbench(legacyInfo[0], "cocotb");
+    assert.ok(tbCode.includes("dut.wr_data.value"));
+    const topTb = generateStarterTestbench(topInfo[0], "pyuvm");
+    assert.ok(topTb.includes("Interface port 'm_axi'"));
+    assert.ok(!topTb.includes("self.dut.m_axi.value ="));
+
+    // Preprocess `ifdef / `else explicitly
+    const condSrc = "`ifdef USE_A\nmodule a(); endmodule\n`else\nmodule b(); endmodule\n`endif";
+    assert.ok(preprocessConditionals(condSrc, []).includes("module b"));
+    assert.ok(preprocessConditionals(condSrc, ["USE_A=1"]).includes("module a"));
+  } finally {
+    fs.rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test("parseFilelist resolves nested -F and preflight treats missing submods as non-blocking warnings", () => {
+  const dir = makeTempDir("sp_flist_");
+  try {
+    const subDir = path.join(dir, "sub");
+    fs.mkdirSync(subDir, { recursive: true });
+    const childSv = path.join(subDir, "leaf.sv");
+    const topSv = path.join(dir, "top.sv");
+    fs.writeFileSync(childSv, "module leaf(input logic a); vendor_bbox u_v(.i(a)); endmodule\n");
+    fs.writeFileSync(topSv, "module top(input logic clk); leaf u_l(.a(clk)); endmodule\n");
+
+    const nestedF = path.join(subDir, "sub.f");
+    fs.writeFileSync(nestedF, "leaf.sv\n+define+SIM_FAST=1\n");
+    const rootF = path.join(dir, "files.f");
+    fs.writeFileSync(rootF, "-F sub/sub.f\ntop.sv\n");
+
+    const parsedF = parseFilelist(rootF);
+    assert.equal(parsedF.rtlFiles.length, 2);
+    assert.deepEqual(parsedF.defines, ["SIM_FAST=1"]);
+
+    const scan = scanWorkspaceDirectory(dir);
+    const issues = validateProjectConfig(
+      {
+        rtlFiles: parsedF.rtlFiles,
+        includeDirs: [],
+        libDirs: [],
+        libExts: [".v", ".sv"],
+        defines: [],
+        parameters: [],
+        topModule: "top",
+        testFilePath: "",
+        testcase: "",
+        traceFormat: "fst",
+        traceStructs: true,
+        timing: false,
+        noFatal: false,
+        timescale: "1ns/1ps",
+        seed: "",
+        timeoutSec: 120,
+        maxSignals: 40,
+        extraVerilatorArgs: [],
+        plusargs: [],
+        autoOpenVaporView: true,
+        autoPopulateNets: true,
+        preserveCustomNets: true,
+      },
+      scan,
+      "elaborate"
+    );
+
+    const missingSub = issues.find((i) => i.id === "missing-submod");
+    assert.ok(missingSub);
+    assert.equal(missingSub.severity, "warning", "Unresolved vendor cell must remain non-blocking warning");
+  } finally {
+    fs.rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test("buildSessionFromRelevantNets honors radix overrides & persistent Watch List", () => {
+  const sess = buildSessionFromRelevantNets(
+    "C:\\tmp\\dump.fst",
+    "top",
+    [
+      {
+        instance_path: "top.clk",
+        scope_path: ["top"],
+        name: "clk",
+        width: 1,
+        category: "clock",
+        role_group: "clocks",
+        direction: "input",
+        color: "blue",
+        score: 1100,
+        toggle_count: 100,
+        reason: "Clock",
+        selected: true,
+        pinned: true,
+      },
+      {
+        instance_path: "top.cnt",
+        scope_path: ["top"],
+        name: "cnt",
+        width: 8,
+        category: "primary_io",
+        role_group: "top_ports",
+        direction: "output",
+        color: "green",
+        score: 850,
+        toggle_count: 20,
+        reason: "Port",
+        selected: true,
+        pinned: false,
+        radix: "dec",
+      },
+    ],
+    "1ns",
+    ["top.sub.debug_flag"]
+  );
+
+  assert.equal(sess.displayedSignals?.length, 3);
+  const topGrp = sess.displayedSignals?.find((g) => g.groupName === "Top Module (top)");
+  assert.equal(topGrp?.children?.[0]?.numberFormat, "decimal");
+  const watchGrp = sess.displayedSignals?.find((g) => g.groupName === "Watch List");
+  assert.equal(watchGrp?.children?.[0]?.name, "debug_flag");
+});
+
+test("computeConeSubgraph isolates fanin, fanout, and shortest path skipping clock broadcast", () => {
+  const nodes: SchematicNode[] = [
+    { id: "__inputs__", label: "Inputs", subtitle: "", node_type: "port_in", target_scope_id: null, file_path: "", line: 1, pins: [] },
+    { id: "n_a", label: "Block A", subtitle: "", node_type: "always_ff", target_scope_id: null, file_path: "", line: 2, pins: [] },
+    { id: "n_b", label: "Block B", subtitle: "", node_type: "always_comb", target_scope_id: null, file_path: "", line: 3, pins: [] },
+    { id: "n_c", label: "Unrelated FF", subtitle: "", node_type: "always_ff", target_scope_id: null, file_path: "", line: 4, pins: [] },
+  ];
+  const edges: SchematicEdge[] = [
+    { id: "e0", net_name: "clk", instance_path: "top.clk", source_node: "__inputs__", source_port: "p_clk", target_node: "n_a", target_port: "clk", width: 1, kind: "clock", toggle_count: 10 },
+    { id: "e1", net_name: "clk", instance_path: "top.clk", source_node: "__inputs__", source_port: "p_clk", target_node: "n_c", target_port: "clk", width: 1, kind: "clock", toggle_count: 10 },
+    { id: "e2", net_name: "req", instance_path: "top.req", source_node: "__inputs__", source_port: "p_req", target_node: "n_a", target_port: "in", width: 1, kind: "control", toggle_count: 4 },
+    { id: "e3", net_name: "mid", instance_path: "top.mid", source_node: "n_a", source_port: "out", target_node: "n_b", target_port: "in", width: 8, kind: "bus", toggle_count: 4 },
+  ];
+
+  const fanin = computeConeSubgraph(nodes, edges, {
+    mode: "fanin",
+    anchorNodeId: "n_b",
+    anchorLabel: "Block B",
+    maxHops: 2,
+  });
+  const ids = new Set(fanin.nodes.map((n) => n.id));
+  assert.ok(ids.has("n_b") && ids.has("n_a") && ids.has("__inputs__"));
+  assert.ok(!ids.has("n_c"), "Unrelated FF connected only via clock broadcast must stay isolated out");
+
+  const pathRes = computeConeSubgraph(nodes, edges, {
+    mode: "path",
+    anchorNodeId: "__inputs__",
+    anchorLabel: "Inputs",
+    targetNodeId: "n_b",
+    targetLabel: "Block B",
+    maxHops: 99,
+  });
+  assert.equal(pathRes.nodes.length, 3);
+});
+
+test("openAndPopulateVaporView respects autoPopulate=false when forcePopulate is false", async () => {
+  const dir = makeTempDir("sp_vv_");
+  const fakeWave = path.join(dir, "dump.fst");
+  fs.writeFileSync(fakeWave, "fake-fst");
+  mockVaporViewExt = {
+    isActive: true,
+    exports: { getOpenDocuments: async () => [] },
+    activate: async () => {},
+  };
+  try {
+    const res = await openAndPopulateVaporView({
+      waveformPath: fakeWave,
+      relevantNets: [],
+      autoPopulate: false,
+      preserveCustomNets: true,
+      forcePopulate: false,
+    });
+    assert.equal(res.status, "skipped");
+  } finally {
+    mockVaporViewExt = undefined;
+    fs.rmSync(dir, { recursive: true, force: true });
+  }
+});

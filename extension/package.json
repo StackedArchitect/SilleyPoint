@@ -2,7 +2,7 @@
   "name": "silleypoint",
   "displayName": "SilleyPoint — RTL-to-GDS Verification Studio",
   "description": "Zero-CLI SystemVerilog/Verilog verification studio inside VS Code: Verilator + cocotb/pyuvm execution, native Rust AST/waveform analyzer, interactive ELK block schematic, grouped VaporView wave sync, and live cursor back-annotation.",
-  "version": "0.1.0",
+  "version": "0.2.0",
   "publisher": "StackedArchitect",
   "license": "MIT",
   "icon": "media/icon.png",
@@ -216,6 +216,20 @@
           "type": "boolean",
           "default": false,
           "description": "Pass --timing to Verilator for SystemVerilog delay/timing constructs."
+        },
+        "silleypoint.traceDepth": {
+          "type": "number",
+          "default": 0,
+          "minimum": 0,
+          "maximum": 64,
+          "description": "Maximum Verilator waveform trace hierarchy depth (0 = unlimited)."
+        },
+        "silleypoint.traceMaxArray": {
+          "type": "number",
+          "default": 0,
+          "minimum": 0,
+          "maximum": 4096,
+          "description": "Maximum unpacked array entries traced into waveforms (0 = unlimited)."
         }
       }
     }
@@ -223,7 +237,8 @@
   "scripts": {
     "compile": "node esbuild.js",
     "watch": "node esbuild.js --watch",
-    "typecheck": "tsc --noEmit"
+    "typecheck": "tsc --noEmit",
+    "test": "tsc -p tsconfig.test.json && node --test .test_build/test/*.test.js"
   },
   "dependencies": {
     "@vscode/codicons": "^0.0.44",
