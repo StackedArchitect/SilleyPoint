@@ -243,7 +243,8 @@ export function detectProjectPresets(
       (subPy.length > 0 ||
         subF.length > 0 ||
         fs.existsSync(path.join(subPath, ".silleypoint.json")) ||
-        fs.existsSync(path.join(subPath, ".verif_runner.json")))
+        fs.existsSync(path.join(subPath, ".verif_runner.json")) ||
+        subRtl.some((f) => /(?:^|[\\/])(?:tb_|.*_tb\.|test_)|[\\/](?:tb|sim)[\\/]/i.test(f)))
     ) {
       return {
         id: label,
@@ -312,7 +313,11 @@ export function detectProjectPresets(
     return !subDirs.includes(first) || first === "tb" || first === "tests";
   });
 
-  if (presets.length > 0 && directRtl.length > 0 && directPy.length > 0) {
+  const hasPureSvTbDir = (dir: string) => {
+    const p = path.join(rootDir, dir);
+    return fs.existsSync(p) && rtlFiles.some((f) => path.resolve(f).startsWith(rootPrefix) && /(?:tb_|_tb\.|test_)/i.test(path.basename(f)));
+  };
+  if (presets.length > 0 && directRtl.length > 0 && (directPy.length > 0 || hasPureSvTbDir("tb") || hasPureSvTbDir("rtl"))) {
     presets.unshift({
       id: "__root__",
       name: path.basename(rootDir) || "Workspace Root",
@@ -637,7 +642,7 @@ function parseParameterList(paramText: string): string[] {
   return params;
 }
 
-function parseAnsiPortList(portText: string): PortInfo[] {
+function parseAnsiPortList(portText: string, knownInterfaces: Set<string> = new Set()): PortInfo[] {
   const ports: PortInfo[] = [];
   let lastDir: "input" | "output" | "inout" = "input";
   let lastWidthExpr = "";
@@ -646,7 +651,7 @@ function parseAnsiPortList(portText: string): PortInfo[] {
     const item = rawItem.replace(/\s*=[\s\S]*$/, "").trim();
     if (!item) continue;
 
-    // Recognize SystemVerilog interface / modport port (`axi_if.master m_axi`)
+    // Recognize SystemVerilog interface / modport port (`axi_if.master m_axi`) OR un-modported interface port (`axi_if m_axi`)
     const ifModMatch = item.match(/^([A-Za-z_]\w*)\s*\.\s*([A-Za-z_]\w*)\s+([A-Za-z_]\w*)(?:\s*\[[^\]]+\])*\s*$/);
     if (ifModMatch) {
       ports.push({
@@ -656,6 +661,22 @@ function parseAnsiPortList(portText: string): PortInfo[] {
         bitWidth: 1,
         isInterface: true,
         modport: ifModMatch[2],
+      });
+      continue;
+    }
+
+    const ifBareMatch = item.match(/^([A-Za-z_]\w*)\s+([A-Za-z_]\w*)(?:\s*\[[^\]]+\])*\s*$/);
+    if (
+      ifBareMatch &&
+      !SV_KEYWORDS.has(ifBareMatch[1]) &&
+      (knownInterfaces.has(ifBareMatch[1]) || /_if$/i.test(ifBareMatch[1]))
+    ) {
+      ports.push({
+        name: ifBareMatch[2],
+        direction: "inout",
+        widthExpr: ifBareMatch[1],
+        bitWidth: 1,
+        isInterface: true,
       });
       continue;
     }
@@ -1021,11 +1042,15 @@ export function parseRtlSource(cleaned: string, filePath: string): ModuleInfo[] 
     new Set(Array.from(cleaned.matchAll(/\b([A-Za-z_]\w*)\s*::/g)).map((m) => m[1]))
   );
   const hasTimingConstructs =
-    /\b(?:wait\s*\(|fork\b|forever\b)|(?:^|[;\n:]|\bbegin\b|\belse\b|<=|=)\s*#\s*(?:\d+(?:\.\d+)?(?:\s*(?:fs|ps|ns|us|ms|s))?|\([^)]+\))/m.test(
+    /\b(?:wait\s*\(|fork\b|forever\b)|(?:^|[;\n:]|\bbegin\b|\belse\b|\balways\b|\bassign\b|<=|=)\s*#\s*(?:\d+(?:\.\d+)?(?:\s*(?:fs|ps|ns|us|ms|s))?|\([^)]+\))/m.test(
       cleaned
     );
 
   const results: ModuleInfo[] = [];
+  const localInterfaces = new Set<string>(
+    Array.from(cleaned.matchAll(/\binterface\s+(?:automatic\s+|static\s+)?([A-Za-z_]\w*)\b/g)).map((x) => x[1])
+  );
+  const fileHasDumpfile = /\$dumpfile\s*\(/.test(cleaned);
 
   const declRe = /\b(module|interface|package)\s+(?:automatic\s+|static\s+)?([A-Za-z_]\w*)\b/g;
   let m: RegExpExecArray | null;
@@ -1082,9 +1107,10 @@ export function parseRtlSource(cleaned: string, filePath: string): ModuleInfo[] 
         cursor = closePort + 1;
         if (
           /\b(?:input|output|inout)\b/.test(portBlock) ||
-          /\b[A-Za-z_]\w*\s*\.\s*[A-Za-z_]\w*\s+[A-Za-z_]\w*/.test(portBlock)
+          /\b[A-Za-z_]\w*\s*\.\s*[A-Za-z_]\w*\s+[A-Za-z_]\w*/.test(portBlock) ||
+          /^[A-Za-z_]\w*\s+[A-Za-z_]\w*\s*(?:,|$)/m.test(portBlock)
         ) {
-          ports = parseAnsiPortList(portBlock);
+          ports = parseAnsiPortList(portBlock, localInterfaces);
         } else {
           nonAnsiNames = splitTopLevelCommas(portBlock)
             .map((s) => s.match(/([A-Za-z_]\w*)$/)?.[1] || "")
@@ -1105,6 +1131,14 @@ export function parseRtlSource(cleaned: string, filePath: string): ModuleInfo[] 
 
     const instantiations = extractInstantiations(body, name, bodyStartLine);
     const instantiatedModules = Array.from(new Set(instantiations.map((r) => r.moduleName)));
+    const bodyHasFinishOrDump =
+      /\$(?:finish|stop|fatal|error|dumpfile|dumpvars)\b/.test(body) ||
+      /\b(?:uvm_fatal|uvm_error|TEST_PASS|TEST_FAIL)\b/.test(body);
+    const isTbByName = /^(?:tb_|tb$|test_|testbench)/i.test(name) || /(?:_tb|_testbench)$/i.test(name);
+    const isTestbench =
+      declKind === "module" &&
+      (isTbByName ||
+        (ports.length === 0 && /\binitial\b/.test(body) && bodyHasFinishOrDump));
 
     results.push({
       name,
@@ -1118,6 +1152,8 @@ export function parseRtlSource(cleaned: string, filePath: string): ModuleInfo[] 
       importedPackages,
       includes,
       hasTimingConstructs,
+      isTestbench,
+      hasDumpfile: fileHasDumpfile,
     });
   }
 
@@ -1130,7 +1166,11 @@ export function analyzeRtlHierarchy(
   autoDetect = true
 ): RtlHierarchyAnalysis {
   const candidates = selectedModules.filter((m) => m.kind !== "package");
-  const moduleCandidates = candidates.filter((m) => m.kind === "module");
+  const dutCandidates = candidates.filter((m) => m.kind === "module" && !m.isTestbench);
+  const moduleCandidates = dutCandidates.length > 0 ? dutCandidates : candidates.filter((m) => m.kind === "module");
+  const svTestbenchModules = candidates
+    .filter((m) => m.kind === "module" && Boolean(m.isTestbench))
+    .map((m) => m.name);
   const modMap = new Map<string, ModuleInfo>();
   for (const m of candidates) {
     if (!modMap.has(m.name)) {
@@ -1138,11 +1178,14 @@ export function analyzeRtlHierarchy(
     }
   }
 
+  // Compute DUT in-degree ignoring instantiations originating from SystemVerilog testbenches
+  // so tb_dut instantiating dut does not displace `dut` as the detected DUT Top Module.
   const inDegree = new Map<string, number>();
   for (const m of candidates) {
     inDegree.set(m.name, 0);
   }
   for (const m of candidates) {
+    if (m.isTestbench && dutCandidates.length > 0) continue;
     const refs =
       m.instantiations ||
       (m.instantiatedModules || []).map((mn) => ({
@@ -1283,6 +1326,7 @@ export function analyzeRtlHierarchy(
       kind: def.kind === "interface" ? "interface" : "module",
       filePath: def.filePath,
       line: def.line,
+      isTestbench: def.isTestbench,
       children,
     };
   };
@@ -1296,11 +1340,17 @@ export function analyzeRtlHierarchy(
       roots.push(buildNode(cand, cand, 1, cand, new Set(), false));
     }
   }
+  for (const tbName of svTestbenchModules) {
+    if (tbName !== activeTopModule && !candidateRoots.includes(tbName)) {
+      roots.push(buildNode(tbName, tbName, 1, tbName, new Set(), false));
+    }
+  }
 
   return {
     detectedTopModule,
     activeTopModule,
     candidateRoots,
+    svTestbenchModules,
     roots,
     unresolvedModules: Array.from(unresolvedSet),
   };

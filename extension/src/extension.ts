@@ -45,6 +45,9 @@ export function activate(context: vscode.ExtensionContext): void {
     }),
     vscode.commands.registerCommand("silleypoint.installToolchain", () => {
       controller.installToolchain();
+    }),
+    vscode.commands.registerCommand("silleypoint.toggleCoverageGutter", () => {
+      controller.toggleCoverageGutter();
     })
   );
 

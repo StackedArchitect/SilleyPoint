@@ -108,11 +108,17 @@ function convertScopePaths(sc: SchematicScope, distro: string): void {
     for (const p of n.pins || []) {
       if (p.file_path) p.file_path = convertLoc(p.file_path);
     }
+    for (const h of n.hazards || []) {
+      if (h.file_path) h.file_path = convertLoc(h.file_path);
+    }
   }
   for (const n of sc.structural_nodes || []) {
     n.file_path = convertLoc(n.file_path);
     for (const p of n.pins || []) {
       if (p.file_path) p.file_path = convertLoc(p.file_path);
+    }
+    for (const h of n.hazards || []) {
+      if (h.file_path) h.file_path = convertLoc(h.file_path);
     }
   }
 }
@@ -162,6 +168,11 @@ function parseAnalysisContent(
     for (const sc of Object.values(parsed.schematics || {})) {
       convertScopePaths(sc, distro);
     }
+    if (parsed.coverage?.files) {
+      for (const f of parsed.coverage.files) {
+        if (f.file_path) f.file_path = convertLoc(f.file_path);
+      }
+    }
     parsed.analysisDirHost = path.dirname(analysisPath);
     return parsed;
   } catch {
@@ -208,9 +219,9 @@ export class SimulationRunner {
       try {
         const pgid = fs.readFileSync(this.activePgidFileHost, "utf-8").trim();
         if (/^\d+$/.test(pgid)) {
-          cp.spawnSync("wsl.exe", ["-d", this.activeDistro, "-e", "kill", "-TERM", `-${pgid}`], {
+          cp.spawn("wsl.exe", ["-d", this.activeDistro, "-e", "kill", "-TERM", `-${pgid}`], {
             windowsHide: true,
-          });
+          }).unref();
         }
       } catch {
         // Ignore cleanup errors
@@ -379,9 +390,20 @@ export class SimulationRunner {
         : undefined;
     const sessionHostPath = path.join(outDirHost, "dump.vaporview.json");
 
+    const simRunner: "python" | "sv_binary" =
+      config.simMode === "sv_binary" ||
+      (config.simMode !== "python" && Boolean(config.svTbTopModule) && !config.testFilePath)
+        ? "sv_binary"
+        : "python";
+    const compileTop =
+      simRunner === "sv_binary"
+        ? (config.svTbTopModule || config.topModule || "").trim()
+        : (config.topModule || "").trim();
+
     const rustDirHost = path.join(this.extensionPath, "rust", "verif-analyzer");
     const payload = {
       mode,
+      sim_runner: simRunner,
       rtl_files: config.rtlFiles.map(hostToWslPath),
       include_dirs: config.includeDirs.map(hostToWslPath),
       lib_dirs: (config.libDirs || []).map(hostToWslPath),
@@ -389,6 +411,9 @@ export class SimulationRunner {
       defines: config.defines,
       parameters: config.parameters,
       top_module: config.topModule,
+      compile_top_module: compileTop,
+      sv_tb_top_module: config.svTbTopModule || "",
+      enable_coverage: Boolean(config.enableCoverage),
       test_modules: testModule,
       testcase: config.testcase,
       python_paths: pythonPaths,
@@ -463,6 +488,9 @@ export class SimulationRunner {
             mode === "sim" && fs.existsSync(sessionHostPath) ? sessionHostPath : undefined;
           const resultsXmlPath =
             mode === "sim" && fs.existsSync(resultsXmlHost) ? resultsXmlHost : undefined;
+          const covHost = path.join(outDirHost, "coverage.dat");
+          const coverageDatPath =
+            mode === "sim" && fs.existsSync(covHost) ? covHost : undefined;
           const analysis = loadAnalysisJson(analysisHost, distro);
           const diagnostics = parseVerilatorDiagnostics(capturedLines, distro);
 
@@ -476,12 +504,14 @@ export class SimulationRunner {
 
           resolve({
             mode,
+            simRunner,
             passed,
             exitCode: code,
             durationSec,
             waveformPath,
             vaporviewSessionPath,
             resultsXmlPath,
+            coverageDatPath,
             analysis,
             testResults,
             diagnostics,

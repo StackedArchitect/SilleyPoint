@@ -1,0 +1,420 @@
+use serde::Serialize;
+use std::collections::{BTreeMap, HashMap};
+use std::fs;
+use std::path::Path;
+
+#[derive(Debug, Clone, Serialize)]
+pub struct FileCoverageInfo {
+    pub file_path: String,
+    pub line_hits: Vec<u32>,
+    pub line_misses: Vec<u32>,
+    pub line_pct: f64,
+    pub toggle_covered: usize,
+    pub toggle_total: usize,
+    pub toggle_pct: f64,
+    pub branch_covered: usize,
+    pub branch_total: usize,
+}
+
+#[derive(Debug, Clone, Serialize)]
+pub struct ModuleCoverageInfo {
+    pub module_name: String,
+    pub line_covered: usize,
+    pub line_total: usize,
+    pub line_pct: f64,
+    pub toggle_covered: usize,
+    pub toggle_total: usize,
+    pub toggle_pct: f64,
+}
+
+#[derive(Debug, Clone, Serialize)]
+pub struct CoverageReport {
+    pub line_pct: f64,
+    pub line_covered: usize,
+    pub line_total: usize,
+    pub toggle_pct: f64,
+    pub toggle_covered: usize,
+    pub toggle_total: usize,
+    pub branch_pct: f64,
+    pub branch_covered: usize,
+    pub branch_total: usize,
+    pub files: Vec<FileCoverageInfo>,
+    pub modules: Vec<ModuleCoverageInfo>,
+}
+
+#[derive(Default, Clone)]
+struct CovCounters {
+    line_cov: usize,
+    line_tot: usize,
+    tog_cov: usize,
+    tog_tot: usize,
+    br_cov: usize,
+    br_tot: usize,
+}
+
+#[derive(Default)]
+struct FileCovAcc {
+    lines: BTreeMap<u32, u64>,
+    tog_cov: usize,
+    tog_tot: usize,
+    br_cov: usize,
+    br_tot: usize,
+}
+
+pub struct ParsedCoverage {
+    pub report: CoverageReport,
+    by_scope: HashMap<String, CovCounters>,
+    by_module: HashMap<String, CovCounters>,
+    by_file_line: HashMap<String, BTreeMap<u32, u64>>,
+    basename_to_full: HashMap<String, String>,
+}
+
+fn calc_pct(covered: usize, total: usize) -> f64 {
+    if total == 0 {
+        0.0
+    } else {
+        ((covered as f64 / total as f64) * 1000.0).round() / 10.0
+    }
+}
+
+fn parse_cov_fields(payload: &str) -> HashMap<String, String> {
+    let mut map = HashMap::new();
+    if payload.contains('\x01') || payload.contains('\x02') {
+        for seg in payload.split('\x01') {
+            let trimmed = seg.trim();
+            if trimmed.is_empty() {
+                continue;
+            }
+            if let Some((k, v)) = trimmed.split_once('\x02') {
+                map.insert(k.trim().to_string(), v.trim().to_string());
+            } else if let Some((k, v)) = trimmed.split_once(char::is_whitespace) {
+                map.insert(k.trim().to_string(), v.trim().to_string());
+            }
+        }
+        return map;
+    }
+
+    let known_keys = ["f", "l", "n", "t", "page", "o", "h", "S", "u", "v", "c"];
+    let tokens: Vec<&str> = payload.split_whitespace().collect();
+    let mut i = 0usize;
+    while i < tokens.len() {
+        let tok = tokens[i];
+        if known_keys.contains(&tok) && i + 1 < tokens.len() {
+            if tok == "o" || tok == "h" || tok == "f" {
+                let mut parts = vec![tokens[i + 1]];
+                let mut j = i + 2;
+                while j < tokens.len() && !known_keys.contains(&tokens[j]) {
+                    parts.push(tokens[j]);
+                    j += 1;
+                }
+                map.insert(tok.to_string(), parts.join(" "));
+                i = j;
+                continue;
+            }
+            map.insert(tok.to_string(), tokens[i + 1].to_string());
+            i += 2;
+        } else {
+            i += 1;
+        }
+    }
+    map
+}
+
+fn normalize_cov_file(
+    raw_file: &str,
+    known_files: &HashMap<String, String>,
+    basename_map: &HashMap<String, String>,
+) -> String {
+    if raw_file.is_empty() {
+        return String::new();
+    }
+    if known_files.contains_key(raw_file) {
+        return raw_file.to_string();
+    }
+    let clean = raw_file.trim();
+    if let Some(full) = basename_map.get(clean) {
+        return full.clone();
+    }
+    if let Some(base) = Path::new(clean).file_name().and_then(|s| s.to_str()) {
+        if let Some(full) = basename_map.get(base) {
+            return full.clone();
+        }
+    }
+    clean.to_string()
+}
+
+pub fn parse_coverage_file(
+    cov_path: &Path,
+    meta_files: &HashMap<String, String>,
+) -> Result<ParsedCoverage, String> {
+    let content = fs::read_to_string(cov_path)
+        .map_err(|e| format!("Failed reading coverage file {}: {e}", cov_path.display()))?;
+
+    let mut exact_known = HashMap::new();
+    let mut basename_to_full = HashMap::new();
+    for full in meta_files.values() {
+        if full.starts_with('<') || full.is_empty() {
+            continue;
+        }
+        exact_known.insert(full.clone(), full.clone());
+        if let Some(base) = Path::new(full).file_name().and_then(|s| s.to_str()) {
+            basename_to_full
+                .entry(base.to_string())
+                .or_insert_with(|| full.clone());
+        }
+    }
+
+    let mut files_acc: BTreeMap<String, FileCovAcc> = BTreeMap::new();
+    let mut mods_acc: HashMap<String, CovCounters> = HashMap::new();
+    let mut scope_acc: HashMap<String, CovCounters> = HashMap::new();
+    let mut by_file_line: HashMap<String, BTreeMap<u32, u64>> = HashMap::new();
+
+    let mut tot = CovCounters::default();
+
+    for raw_line in content.lines() {
+        let trimmed = raw_line.trim();
+        if !trimmed.starts_with("C ") && !trimmed.starts_with("C\t") {
+            continue;
+        }
+        let Some(first_q) = trimmed.find('\'') else {
+            continue;
+        };
+        let Some(last_q) = trimmed.rfind('\'') else {
+            continue;
+        };
+        if last_q <= first_q {
+            continue;
+        }
+        let payload = &trimmed[first_q + 1..last_q];
+        let count_str = trimmed[last_q + 1..].trim();
+        let hits: u64 = count_str.parse().unwrap_or(0);
+        let covered = hits > 0;
+
+        let fields = parse_cov_fields(payload);
+        let cov_type = fields.get("t").map(|s| s.as_str()).unwrap_or("");
+        if cov_type.is_empty() {
+            continue;
+        }
+        let raw_file = fields.get("f").map(|s| s.as_str()).unwrap_or("");
+        let resolved_file = normalize_cov_file(raw_file, &exact_known, &basename_to_full);
+        let line_num: u32 = fields
+            .get("l")
+            .and_then(|s| s.parse().ok())
+            .unwrap_or(0);
+
+        let page_mod = fields
+            .get("page")
+            .and_then(|p| p.split('/').nth(1))
+            .unwrap_or("")
+            .trim()
+            .to_string();
+        let hier_raw = fields.get("h").map(|s| s.trim()).unwrap_or("");
+        let norm_hier = hier_raw.strip_prefix("TOP.").unwrap_or(hier_raw).to_string();
+
+        let update_cnt = |c: &mut CovCounters| match cov_type {
+            "line" | "block" | "case" => {
+                c.line_tot += 1;
+                if covered {
+                    c.line_cov += 1;
+                }
+            }
+            "toggle" => {
+                c.tog_tot += 1;
+                if covered {
+                    c.tog_cov += 1;
+                }
+            }
+            "branch" => {
+                c.br_tot += 1;
+                if covered {
+                    c.br_cov += 1;
+                }
+            }
+            _ => {}
+        };
+
+        update_cnt(&mut tot);
+        if !page_mod.is_empty() {
+            update_cnt(mods_acc.entry(page_mod).or_default());
+        }
+        if !norm_hier.is_empty() {
+            update_cnt(scope_acc.entry(norm_hier).or_default());
+        }
+
+        if !resolved_file.is_empty() {
+            let fa = files_acc.entry(resolved_file.clone()).or_default();
+            match cov_type {
+                "line" | "block" | "case" => {
+                    if line_num > 0 {
+                        let entry = fa.lines.entry(line_num).or_insert(0);
+                        *entry = (*entry).max(hits);
+                        let fl = by_file_line.entry(resolved_file).or_default();
+                        let le = fl.entry(line_num).or_insert(0);
+                        *le = (*le).max(hits);
+                    }
+                }
+                "toggle" => {
+                    fa.tog_tot += 1;
+                    if covered {
+                        fa.tog_cov += 1;
+                    }
+                }
+                "branch" => {
+                    fa.br_tot += 1;
+                    if covered {
+                        fa.br_cov += 1;
+                    }
+                }
+                _ => {}
+            }
+        }
+    }
+
+    // Recalculate global/file line totals based on distinct (file, line) points too when page totals differ,
+    // keeping Verilator point counts consistent.
+    let files: Vec<FileCoverageInfo> = files_acc
+        .into_iter()
+        .map(|(fp, acc)| {
+            let mut hits = Vec::new();
+            let mut misses = Vec::new();
+            for (ln, cnt) in &acc.lines {
+                if *cnt > 0 {
+                    hits.push(*ln);
+                } else {
+                    misses.push(*ln);
+                }
+            }
+            let lt = hits.len() + misses.len();
+            FileCoverageInfo {
+                file_path: fp,
+                line_pct: calc_pct(hits.len(), lt),
+                line_hits: hits,
+                line_misses: misses,
+                toggle_covered: acc.tog_cov,
+                toggle_total: acc.tog_tot,
+                toggle_pct: calc_pct(acc.tog_cov, acc.tog_tot),
+                branch_covered: acc.br_cov,
+                branch_total: acc.br_tot,
+            }
+        })
+        .collect();
+
+    let mut modules: Vec<ModuleCoverageInfo> = mods_acc
+        .iter()
+        .map(|(m, c)| ModuleCoverageInfo {
+            module_name: m.clone(),
+            line_covered: c.line_cov,
+            line_total: c.line_tot,
+            line_pct: calc_pct(c.line_cov, c.line_tot),
+            toggle_covered: c.tog_cov,
+            toggle_total: c.tog_tot,
+            toggle_pct: calc_pct(c.tog_cov, c.tog_tot),
+        })
+        .collect();
+    modules.sort_by(|a, b| a.line_pct.partial_cmp(&b.line_pct).unwrap_or(std::cmp::Ordering::Equal));
+
+    let report = CoverageReport {
+        line_pct: calc_pct(tot.line_cov, tot.line_tot),
+        line_covered: tot.line_cov,
+        line_total: tot.line_tot,
+        toggle_pct: calc_pct(tot.tog_cov, tot.tog_tot),
+        toggle_covered: tot.tog_cov,
+        toggle_total: tot.tog_tot,
+        branch_pct: calc_pct(tot.br_cov, tot.br_tot),
+        branch_covered: tot.br_cov,
+        branch_total: tot.br_tot,
+        files,
+        modules,
+    };
+
+    Ok(ParsedCoverage {
+        report,
+        by_scope: scope_acc,
+        by_module: mods_acc,
+        by_file_line,
+        basename_to_full,
+    })
+}
+
+impl ParsedCoverage {
+    pub fn scope_metrics(&self, scope_id: &str, module_name: &str) -> (Option<f64>, Option<f64>) {
+        let norm_sid = scope_id.strip_prefix("TOP.").unwrap_or(scope_id);
+        let stats = self
+            .by_scope
+            .get(norm_sid)
+            .or_else(|| self.by_module.get(module_name));
+        match stats {
+            Some(c) => (
+                if c.line_tot > 0 { Some(calc_pct(c.line_cov, c.line_tot)) } else { None },
+                if c.tog_tot > 0 { Some(calc_pct(c.tog_cov, c.tog_tot)) } else { None },
+            ),
+            None => (None, None),
+        }
+    }
+
+    pub fn block_line_coverage(&self, file_path: &str, line: u32, max_span: u32) -> Option<(usize, usize, f64)> {
+        if file_path.is_empty() || line == 0 {
+            return None;
+        }
+        let map = self.by_file_line.get(file_path).or_else(|| {
+            Path::new(file_path)
+                .file_name()
+                .and_then(|s| s.to_str())
+                .and_then(|b| self.basename_to_full.get(b))
+                .and_then(|full| self.by_file_line.get(full))
+        })?;
+        let mut hits = 0usize;
+        let mut tot = 0usize;
+        for (&ln, &cnt) in map.range(line..=line.saturating_add(max_span)) {
+            let _ = ln;
+            tot += 1;
+            if cnt > 0 {
+                hits += 1;
+            }
+        }
+        if tot == 0 {
+            if let Some(&cnt) = map.get(&line) {
+                return Some((if cnt > 0 { 1 } else { 0 }, 1, if cnt > 0 { 100.0 } else { 0.0 }));
+            }
+            return None;
+        }
+        Some((hits, tot, calc_pct(hits, tot)))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::time::{SystemTime, UNIX_EPOCH};
+
+    #[test]
+    fn test_parse_verilator_coverage_dat() {
+        let stamp = SystemTime::now().duration_since(UNIX_EPOCH).unwrap().as_nanos();
+        let tmp = std::env::temp_dir().join(format!("sp_cov_test_{stamp}.dat"));
+        let sample = "\
+# SystemC::Coverage-3
+C '\x01f\x02dut.sv\x01l\x021\x01t\x02toggle\x01page\x02v_toggle/fsm_dut\x01o\x02clk:0->1\x01h\x02tb.u_dut' 4
+C '\x01f\x02dut.sv\x01l\x021\x01t\x02toggle\x01page\x02v_toggle/fsm_dut\x01o\x02clk:1->0\x01h\x02tb.u_dut' 0
+C '\x01f\x02dut.sv\x01l\x0210\x01t\x02line\x01page\x02v_line/fsm_dut\x01o\x02case\x01h\x02tb.u_dut' 1
+C '\x01f\x02dut.sv\x01l\x0214\x01t\x02line\x01page\x02v_line/fsm_dut\x01o\x02case\x01h\x02tb.u_dut' 0
+";
+        fs::write(&tmp, sample).unwrap();
+        let mut meta = HashMap::new();
+        meta.insert("f1".to_string(), "/proj/rtl/dut.sv".to_string());
+        let parsed = parse_coverage_file(&tmp, &meta).unwrap();
+        let _ = fs::remove_file(&tmp);
+
+        assert_eq!(parsed.report.line_covered, 1);
+        assert_eq!(parsed.report.line_total, 2);
+        assert_eq!(parsed.report.line_pct, 50.0);
+        assert_eq!(parsed.report.toggle_covered, 1);
+        assert_eq!(parsed.report.toggle_total, 2);
+        assert_eq!(parsed.report.files.len(), 1);
+        assert_eq!(parsed.report.files[0].file_path, "/proj/rtl/dut.sv");
+        assert_eq!(parsed.report.files[0].line_hits, vec![10]);
+        assert_eq!(parsed.report.files[0].line_misses, vec![14]);
+        let (lc, tc) = parsed.scope_metrics("tb.u_dut", "fsm_dut");
+        assert_eq!(lc, Some(50.0));
+        assert_eq!(tc, Some(50.0));
+    }
+}

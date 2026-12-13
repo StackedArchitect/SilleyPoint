@@ -2,6 +2,21 @@
 
 All notable changes to **SilleyPoint** are documented in this file.
 
+## [0.3.0] - 2026-12-10
+
+Pure SystemVerilog simulation (`verilator --binary`), end-to-end Verilator coverage overlays & editor gutters, interactive FSM state diagrams, generate-array folding, AST/lint hazard checks, and bidirectional VaporView integration.
+
+### Added
+- **Unified Pure SystemVerilog & Python Runner (`verilator --binary`)**: Automatically detects self-checking SV testbenches (`tb_*.sv`, `initial` stimulus/clocks, `$finish`/`$fatal`) vs Python `.py` testbenches (`Auto` / `Python` / `Pure SV --binary` selector) while keeping the DUT as the schematic Top Module. Synthesizes `results.xml` test cases from `[PASS]`/`[FAIL]`/`$error`/`$fatal` output, automatically injects an `SP_TRACE_FILE` FST/VCD harness when `$dumpfile` is omitted, and adds a **SystemVerilog (`--binary`)** starter testbench generator.
+- **Verilator Code & Toggle Coverage (`--coverage`)**: Added `extension/rust/verif-analyzer/src/coverage.rs` (`verilator --coverage` + `coverage.dat` parser) feeding Line/Toggle/Branch breakdowns into Console **Code & Toggle Coverage**, per-scope `%` badges in Hierarchy Tree, green/amber/red **Coverage** overlay mode on Schematic blocks (and SVG/PNG exports), and toggleable green/red **Coverage Gutters** directly inside VS Code RTL editors.
+- **Interactive FSM Diagrams, Gen-Array Folding & Cluster Inspection**: Added Verilator 5.054 `sentreep` (`POS`/`NEG` edge) and enum transition extraction to render interactive **FSM State Diagrams** (highlighting live `@cursor` states), collapsible **Array Fold** stacks for `generate for` instances (`gen_lane[0..3]`), expandable **Logic Cluster** equation inspection, D-FF clock triangle pins, and **`!`** hazard pills (`latch`, `multi_driver`, `undriven`, `dead_logic`).
+- **Bidirectional VaporView & Global `Ctrl+K`**: Subscribed to `VaporView.onDidSelectSignal` to jump and highlight schematic blocks/nets directly when clicking signals in VaporView, and added cross-scope Rust `quick_index` indexing so `Ctrl+K` finds modules and blocks even inside unloaded lazy `scopes/*.json` partitions.
+- **Pure-SV Example (`examples/sample_sv_tb/`) & CI Verification**: Added self-checking arbiter DUT + Pure-SV testbench + `.silleypoint.json` profile, updated `examples/README.md`, and extended GitHub Actions CI with an automated Verilator `--binary --coverage` + `verif-analyzer --cov` E2E check.
+
+### Fixed
+- Fixed Verilator 5.054 AST `sentreep` / `"POS"` / `"NEG"` edge detection and `PACKARRAYDTYPE` field propagation in `ast.rs`, plus inverted `!rst_n` active-low reset polarity in `extract_fsm_graph`.
+- Fixed header-change cache misses by hashing `.svh`/`.vh`/`.v`/`.sv` include/lib directories in `compute_build_signature`, ignored comments when checking `$dumpfile` or `hasTimingConstructs`, removed redundant `--bbox-sys`/`--bbox-unsup` omissions, made `stop()` process termination non-blocking, fixed minimap `mousemove`/`mouseup` listener cleanup, prevented stale `analysis` display after Top Module changes, and suppressed spurious `--timing` warnings in Pure-SV mode while surfacing `no-sv-tb` Quick-Fixes cleanly.
+
 ## [0.2.2] - 2026-12-08
 
 Startup latency overhaul, mid-level codebase scaling optimizations, reachable-only Verilator pruning, and interactive sub-submodule hierarchy UX.

@@ -22,6 +22,7 @@ pub struct StructMember {
 pub struct AstTypeInfo {
     pub width: u32,
     pub is_enum: bool,
+    pub enum_items: Vec<(String, String)>,
     pub is_struct: bool,
     pub is_unpacked_array: bool,
     #[allow(dead_code)]
@@ -40,6 +41,7 @@ pub struct AstVar {
     pub scope_prefix: String,
     pub dtype_name: String,
     pub struct_members: Vec<StructMember>,
+    pub enum_items: Vec<(String, String)>,
     pub dir: VarDir,
     pub is_primary_io: bool,
     pub is_port: bool,
@@ -114,6 +116,22 @@ pub struct AstCell {
 }
 
 #[derive(Debug, Clone)]
+pub struct AstFsmTransition {
+    pub from_state: String,
+    pub to_state: String,
+    pub condition: String,
+    pub line: u32,
+    pub is_reset: bool,
+}
+
+#[derive(Debug, Clone)]
+pub struct AstFsmGraph {
+    pub state_var: String,
+    pub states: Vec<(String, String)>,
+    pub transitions: Vec<AstFsmTransition>,
+}
+
+#[derive(Debug, Clone)]
 pub struct AstAlways {
     #[allow(dead_code)]
     pub id: usize,
@@ -128,6 +146,8 @@ pub struct AstAlways {
     pub reset_vars: Vec<String>,
     pub reset_active_low: bool,
     pub is_simple_alias: bool,
+    pub fsm_graph: Option<AstFsmGraph>,
+    pub expr_summary: Option<String>,
 }
 
 #[derive(Debug, Clone)]
@@ -149,6 +169,7 @@ pub struct ParsedDesignAst {
     pub top_module: String,
     pub modules_by_addr: HashMap<String, AstModule>,
     pub modules_by_name: HashMap<String, String>, // name -> addr
+    pub files: HashMap<String, String>,
 }
 
 pub fn normalize_verilator_ident(raw: &str) -> String {
@@ -236,6 +257,7 @@ fn default_type_info(name: String) -> AstTypeInfo {
     AstTypeInfo {
         width: 1,
         is_enum: false,
+        enum_items: Vec::new(),
         is_struct: false,
         is_unpacked_array: false,
         array_len: 1,
@@ -282,9 +304,32 @@ fn resolve_type(addr: &str, raw_types: &HashMap<String, &Value>, depth: u8) -> A
                 .or_else(|| node.get("refDTypep"))
                 .and_then(|v| v.as_str())
                 .map(|a| resolve_type(a, raw_types, depth + 1));
+            let mut enum_items = Vec::new();
+            if let Some(items) = node.get("itemsp").and_then(|v| v.as_array()) {
+                for it in items {
+                    let iname = it
+                        .get("name")
+                        .and_then(|v| v.as_str())
+                        .unwrap_or("")
+                        .to_string();
+                    if iname.is_empty() {
+                        continue;
+                    }
+                    let cval = it
+                        .get("valuep")
+                        .and_then(|v| v.as_array())
+                        .and_then(|a| a.first())
+                        .and_then(|c| c.get("name"))
+                        .and_then(|v| v.as_str())
+                        .unwrap_or("")
+                        .to_string();
+                    enum_items.push((iname, cval));
+                }
+            }
             AstTypeInfo {
                 width: sub.as_ref().map(|s| s.width).unwrap_or(1),
                 is_enum: true,
+                enum_items,
                 ..default_type_info(name)
             }
         }
@@ -353,9 +398,13 @@ fn resolve_type(addr: &str, raw_types: &HashMap<String, &Value>, depth: u8) -> A
                 .and_then(|v| v.as_str())
                 .and_then(parse_range_width)
                 .unwrap_or(1);
+            let s = sub.unwrap_or_else(|| default_type_info(String::new()));
             AstTypeInfo {
-                width: sub.as_ref().map(|s| s.width).unwrap_or(1) * mult,
-                is_struct: sub.as_ref().map(|s| s.is_struct).unwrap_or(false),
+                width: s.width * mult,
+                is_enum: s.is_enum,
+                enum_items: s.enum_items,
+                is_struct: s.is_struct,
+                struct_members: s.struct_members,
                 ..default_type_info(name)
             }
         }
@@ -374,6 +423,7 @@ fn resolve_type(addr: &str, raw_types: &HashMap<String, &Value>, depth: u8) -> A
             AstTypeInfo {
                 width: sub.as_ref().map(|s| s.width).unwrap_or(1),
                 is_enum: sub.as_ref().map(|s| s.is_enum).unwrap_or(false),
+                enum_items: sub.as_ref().map(|s| s.enum_items.clone()).unwrap_or_default(),
                 is_struct: sub.as_ref().map(|s| s.is_struct).unwrap_or(false),
                 is_unpacked_array: true,
                 array_len,
@@ -851,9 +901,9 @@ fn collect_sensitivity(
                     );
                 }
                 for h in hits {
-                    if edge == "POSEDGE" || edge == "NEGEDGE" {
+                    if edge == "POSEDGE" || edge == "NEGEDGE" || edge == "POS" || edge == "NEG" {
                         if is_reset_name(&h.base_name) {
-                            if edge == "NEGEDGE" {
+                            if edge == "NEGEDGE" || edge == "NEG" {
                                 *reset_active_low = true;
                             }
                             resets.insert(h.base_name);
@@ -903,6 +953,401 @@ fn child_stmt_lists<'a>(stmt: &'a Value) -> Vec<&'a Vec<Value>> {
         }
     }
     lists
+}
+
+fn unwrap_ast_first(val: Option<&Value>) -> Option<&Value> {
+    match val? {
+        Value::Array(arr) => arr.first(),
+        obj @ Value::Object(_) => Some(obj),
+        _ => None,
+    }
+}
+
+fn format_ast_expr(
+    val: &Value,
+    enum_by_const: &HashMap<u64, String>,
+    depth: u8,
+) -> String {
+    if depth > 6 {
+        return "...".to_string();
+    }
+    if let Some(arr) = val.as_array() {
+        return arr
+            .first()
+            .map(|n| format_ast_expr(n, enum_by_const, depth))
+            .unwrap_or_default();
+    }
+    let Some(map) = val.as_object() else {
+        return String::new();
+    };
+    let t = map.get("type").and_then(|v| v.as_str()).unwrap_or("");
+    match t {
+        "VARREF" | "VARXREF" => map
+            .get("name")
+            .and_then(|v| v.as_str())
+            .map(normalize_verilator_ident)
+            .unwrap_or_default(),
+        "CONST" => {
+            let cname = map.get("name").and_then(|v| v.as_str()).unwrap_or("");
+            if let Some(v) = parse_sv_const(cname) {
+                if let Some(en) = enum_by_const.get(&v) {
+                    return en.clone();
+                }
+            }
+            cname.to_string()
+        }
+        "NOT" | "LOGNOT" => {
+            let inner = unwrap_ast_first(map.get("lhsp"))
+                .map(|n| format_ast_expr(n, enum_by_const, depth + 1))
+                .unwrap_or_default();
+            if inner.is_empty() { String::new() } else { format!("!{inner}") }
+        }
+        "CCAST" => unwrap_ast_first(map.get("lhsp"))
+            .map(|n| format_ast_expr(n, enum_by_const, depth + 1))
+            .unwrap_or_default(),
+        "SEL" => {
+            let from = unwrap_ast_first(map.get("fromp"))
+                .map(|n| format_ast_expr(n, enum_by_const, depth + 1))
+                .unwrap_or_default();
+            let lsb = extract_const_idx(map.get("lsbp"));
+            let w = map.get("widthConst").and_then(|v| v.as_u64()).unwrap_or(1);
+            match (from.is_empty(), lsb, w) {
+                (false, Some(l), 1) => format!("{from}[{l}]"),
+                (false, Some(l), width) if width > 1 => format!("{from}[{}:{l}]", l + width - 1),
+                _ => from,
+            }
+        }
+        "EQ" | "NEQ" | "AND" | "OR" | "LOGAND" | "LOGOR" | "ADD" | "SUB" | "LT" | "GT" | "LTE" | "GTE" => {
+            let op = match t {
+                "EQ" => "==",
+                "NEQ" => "!=",
+                "AND" => "&",
+                "OR" => "|",
+                "LOGAND" => "&&",
+                "LOGOR" => "||",
+                "ADD" => "+",
+                "SUB" => "-",
+                "LT" => "<",
+                "GT" => ">",
+                "LTE" => "<=",
+                "GTE" => ">=",
+                _ => "?",
+            };
+            let l = unwrap_ast_first(map.get("lhsp"))
+                .map(|n| format_ast_expr(n, enum_by_const, depth + 1))
+                .unwrap_or_default();
+            let r = unwrap_ast_first(map.get("rhsp"))
+                .map(|n| format_ast_expr(n, enum_by_const, depth + 1))
+                .unwrap_or_default();
+            if l.is_empty() || r.is_empty() {
+                String::new()
+            } else {
+                format!("{l} {op} {r}")
+            }
+        }
+        _ => t.to_ascii_lowercase(),
+    }
+}
+
+fn summarize_always_expr(stmtsp: Option<&Value>) -> Option<String> {
+    let arr = stmtsp?.as_array()?;
+    if arr.is_empty() {
+        return None;
+    }
+    let empty_enum = HashMap::new();
+    for st in arr.iter().take(2) {
+        let t = st.get("type").and_then(|v| v.as_str()).unwrap_or("");
+        if t == "ASSIGNW" || t == "ASSIGNDLY" || t == "ASSIGN" {
+            let lhs = unwrap_ast_first(st.get("lhsp"))
+                .map(|n| format_ast_expr(n, &empty_enum, 0))
+                .unwrap_or_default();
+            let rhs = unwrap_ast_first(st.get("rhsp"))
+                .map(|n| format_ast_expr(n, &empty_enum, 0))
+                .unwrap_or_default();
+            if !lhs.is_empty() && !rhs.is_empty() {
+                let s = format!("{lhs} = {rhs}");
+                return Some(if s.len() > 48 {
+                    format!("{}...", &s[..45])
+                } else {
+                    s
+                });
+            }
+        }
+    }
+    None
+}
+
+#[allow(clippy::too_many_arguments)]
+fn walk_fsm_stmts(
+    stmts: &[Value],
+    state_var: &str,
+    enum_by_const: &HashMap<u64, String>,
+    reset_vars: &HashSet<String>,
+    var_addr_map: &HashMap<String, String>,
+    files: &HashMap<String, String>,
+    cur_state: Option<&str>,
+    cond_stack: &[String],
+    in_reset_branch: bool,
+    out: &mut Vec<AstFsmTransition>,
+) {
+    let resolve_var_name = |node: &Value| -> String {
+        let varp = node.get("varp").and_then(|v| v.as_str()).unwrap_or("");
+        if !varp.is_empty() {
+            if let Some(mapped) = var_addr_map.get(varp) {
+                return mapped.clone();
+            }
+        }
+        node.get("name")
+            .and_then(|v| v.as_str())
+            .map(normalize_verilator_ident)
+            .unwrap_or_default()
+    };
+
+    let resolve_enum_val = |node: &Value| -> Option<String> {
+        let t = node.get("type").and_then(|v| v.as_str()).unwrap_or("");
+        if t == "CONST" {
+            let cname = node.get("name").and_then(|v| v.as_str())?;
+            if let Some(v) = parse_sv_const(cname) {
+                return Some(enum_by_const.get(&v).cloned().unwrap_or_else(|| cname.to_string()));
+            }
+            return Some(cname.to_string());
+        }
+        if t == "CCAST" {
+            if let Some(inner) = unwrap_ast_first(node.get("lhsp")) {
+                if inner.get("type").and_then(|v| v.as_str()) == Some("CONST") {
+                    let cname = inner.get("name").and_then(|v| v.as_str())?;
+                    if let Some(v) = parse_sv_const(cname) {
+                        return Some(enum_by_const.get(&v).cloned().unwrap_or_else(|| cname.to_string()));
+                    }
+                    return Some(cname.to_string());
+                }
+            }
+        }
+        None
+    };
+
+    for stmt in stmts {
+        let st = stmt.get("type").and_then(|v| v.as_str()).unwrap_or("");
+        match st {
+            "BEGIN" | "GENBLOCK" => {
+                for sub in child_stmt_lists(stmt) {
+                    walk_fsm_stmts(
+                        sub,
+                        state_var,
+                        enum_by_const,
+                        reset_vars,
+                        var_addr_map,
+                        files,
+                        cur_state,
+                        cond_stack,
+                        in_reset_branch,
+                        out,
+                    );
+                }
+            }
+            "IF" => {
+                let cond_str = unwrap_ast_first(stmt.get("condp"))
+                    .map(|n| format_ast_expr(n, enum_by_const, 0))
+                    .unwrap_or_default();
+                let mut cond_vars = Vec::new();
+                if let Some(cp) = stmt.get("condp") {
+                    fn collect_names(v: &Value, map: &HashMap<String, String>, out: &mut Vec<String>) {
+                        match v {
+                            Value::Object(m) => {
+                                if m.get("type").and_then(|x| x.as_str()) == Some("VARREF") {
+                                    let vp = m.get("varp").and_then(|x| x.as_str()).unwrap_or("");
+                                    let nm = map.get(vp).cloned().unwrap_or_else(|| {
+                                        m.get("name").and_then(|x| x.as_str()).map(normalize_verilator_ident).unwrap_or_default()
+                                    });
+                                    out.push(nm);
+                                }
+                                for val in m.values() {
+                                    collect_names(val, map, out);
+                                }
+                            }
+                            Value::Array(a) => {
+                                for it in a { collect_names(it, map, out); }
+                            }
+                            _ => {}
+                        }
+                    }
+                    collect_names(cp, var_addr_map, &mut cond_vars);
+                }
+                let is_rst_cond = cond_vars.iter().any(|n| reset_vars.contains(n) || is_reset_name(n));
+                let var_is_active_low = cond_vars.iter().any(|n| {
+                    let l = n.to_ascii_lowercase();
+                    l.ends_with("_n") || l.ends_with("rstn") || l.ends_with("_b") || l.contains("reset_n")
+                });
+                let trimmed_cond = cond_str.trim();
+                let has_negation = trimmed_cond.starts_with('!')
+                    || trimmed_cond.starts_with('~')
+                    || trimmed_cond.contains("== 0")
+                    || trimmed_cond.contains("=='0")
+                    || trimmed_cond.contains("1'b0");
+                let cond_asserts_reset = if var_is_active_low {
+                    has_negation
+                } else {
+                    !has_negation
+                };
+                if let Some(Value::Array(then_list)) = stmt.get("thensp") {
+                    let mut next_cond = cond_stack.to_vec();
+                    let then_rst = in_reset_branch || (is_rst_cond && cond_asserts_reset);
+                    if !cond_str.is_empty() && !is_rst_cond {
+                        next_cond.push(cond_str.clone());
+                    }
+                    walk_fsm_stmts(
+                        then_list,
+                        state_var,
+                        enum_by_const,
+                        reset_vars,
+                        var_addr_map,
+                        files,
+                        cur_state,
+                        &next_cond,
+                        then_rst,
+                        out,
+                    );
+                }
+                if let Some(Value::Array(else_list)) = stmt.get("elsesp") {
+                    let mut next_cond = cond_stack.to_vec();
+                    let else_rst = in_reset_branch || (is_rst_cond && !cond_asserts_reset);
+                    if !cond_str.is_empty() && !is_rst_cond {
+                        let neg = if let Some(s) = cond_str.strip_prefix('!') {
+                            s.to_string()
+                        } else {
+                            format!("!({cond_str})")
+                        };
+                        next_cond.push(neg);
+                    }
+                    walk_fsm_stmts(
+                        else_list,
+                        state_var,
+                        enum_by_const,
+                        reset_vars,
+                        var_addr_map,
+                        files,
+                        cur_state,
+                        &next_cond,
+                        else_rst,
+                        out,
+                    );
+                }
+            }
+            "CASE" => {
+                let expr_is_state = unwrap_ast_first(stmt.get("exprp"))
+                    .map(|n| resolve_var_name(n) == state_var)
+                    .unwrap_or(false);
+                let items = stmt
+                    .get("itemsp")
+                    .or_else(|| stmt.get("casesp"))
+                    .and_then(|v| v.as_array());
+                if let Some(item_arr) = items {
+                    for ci in item_arr {
+                        let item_state = if expr_is_state {
+                            unwrap_ast_first(ci.get("condsp"))
+                                .and_then(resolve_enum_val)
+                                .or_else(|| Some("default".to_string()))
+                        } else {
+                            cur_state.map(|s| s.to_string())
+                        };
+                        for sub in child_stmt_lists(ci) {
+                            walk_fsm_stmts(
+                                sub,
+                                state_var,
+                                enum_by_const,
+                                reset_vars,
+                                var_addr_map,
+                                files,
+                                item_state.as_deref(),
+                                cond_stack,
+                                in_reset_branch,
+                                out,
+                            );
+                        }
+                    }
+                }
+            }
+            "ASSIGN" | "ASSIGNDLY" | "ASSIGNW" => {
+                let writes_state = unwrap_ast_first(stmt.get("lhsp"))
+                    .map(|n| resolve_var_name(n) == state_var)
+                    .unwrap_or(false);
+                if writes_state {
+                    if let Some(rhs) = unwrap_ast_first(stmt.get("rhsp")) {
+                        if let Some(to_state) = resolve_enum_val(rhs) {
+                            let from = if in_reset_branch {
+                                "RESET".to_string()
+                            } else {
+                                cur_state.unwrap_or("*").to_string()
+                            };
+                            let loc = stmt.get("loc").and_then(|v| v.as_str()).unwrap_or("");
+                            let (_, line) = parse_loc(loc, files);
+                            out.push(AstFsmTransition {
+                                from_state: from,
+                                to_state,
+                                condition: cond_stack.join(" && "),
+                                line,
+                                is_reset: in_reset_branch,
+                            });
+                        }
+                    }
+                }
+            }
+            _ => {}
+        }
+    }
+}
+
+fn extract_fsm_graph(
+    stmtsp: Option<&Value>,
+    writes: &[VarAccess],
+    vars: &BTreeMap<String, AstVar>,
+    reset_vars: &HashSet<String>,
+    var_addr_map: &HashMap<String, String>,
+    files: &HashMap<String, String>,
+) -> Option<AstFsmGraph> {
+    let stmts = stmtsp?.as_array()?;
+    let enum_var = writes
+        .iter()
+        .find_map(|w| vars.get(&w.base_name).filter(|v| v.is_enum && !v.enum_items.is_empty()))?;
+
+    let mut enum_by_const: HashMap<u64, String> = HashMap::new();
+    for (iname, cval) in &enum_var.enum_items {
+        if let Some(num) = parse_sv_const(cval) {
+            enum_by_const.insert(num, iname.clone());
+        }
+    }
+
+    let mut raw_transitions = Vec::new();
+    walk_fsm_stmts(
+        stmts,
+        &enum_var.name,
+        &enum_by_const,
+        reset_vars,
+        var_addr_map,
+        files,
+        None,
+        &[],
+        false,
+        &mut raw_transitions,
+    );
+
+    if raw_transitions.is_empty() {
+        return None;
+    }
+
+    let mut dedup_trans: Vec<AstFsmTransition> = Vec::new();
+    let mut seen: HashSet<(String, String, String)> = HashSet::new();
+    for tr in raw_transitions {
+        if seen.insert((tr.from_state.clone(), tr.to_state.clone(), tr.condition.clone())) {
+            dedup_trans.push(tr);
+        }
+    }
+
+    Some(AstFsmGraph {
+        state_var: enum_var.name.clone(),
+        states: enum_var.enum_items.clone(),
+        transitions: dedup_trans,
+    })
 }
 
 fn extend_scope_prefix(scope_prefix: &str, blk_name: &str) -> String {
@@ -1111,6 +1556,7 @@ pub fn parse_verilator_json(
                                     scope_prefix: scope_prefix.to_string(),
                                     dtype_name: type_info.dtype_name,
                                     struct_members: type_info.struct_members,
+                                    enum_items: type_info.enum_items,
                                     dir,
                                     is_primary_io,
                                     is_port,
@@ -1274,6 +1720,17 @@ pub fn parse_verilator_json(
                                     &mut reset_active_low,
                                 );
                             }
+                            if let Some(sentree) = stmt.get("sentreep") {
+                                collect_sensitivity(
+                                    sentree,
+                                    var_addr_map,
+                                    vars,
+                                    scope_prefix,
+                                    &mut clks,
+                                    &mut rsts,
+                                    &mut reset_active_low,
+                                );
+                            }
                             if let Some(body) = stmt.get("stmtsp") {
                                 collect_var_accesses(
                                     body,
@@ -1337,6 +1794,19 @@ pub fn parse_verilator_json(
                                 .collect();
                             let is_simple_alias = kind == "cont_assign"
                                 && check_simple_alias(stmt.get("stmtsp"), &reads, &writes);
+                            let fsm_graph = if st != "INITIAL" && kind != "cont_assign" {
+                                extract_fsm_graph(
+                                    stmt.get("stmtsp"),
+                                    &writes,
+                                    vars,
+                                    &rsts,
+                                    var_addr_map,
+                                    files,
+                                )
+                            } else {
+                                None
+                            };
+                            let expr_summary = summarize_always_expr(stmt.get("stmtsp"));
 
                             always_blocks.push(AstAlways {
                                 id: always_blocks.len(),
@@ -1350,6 +1820,8 @@ pub fn parse_verilator_json(
                                 reset_vars: rsts.into_iter().collect(),
                                 reset_active_low,
                                 is_simple_alias,
+                                fsm_graph,
+                                expr_summary,
                             });
                         }
                         _ => {}
@@ -1418,5 +1890,6 @@ pub fn parse_verilator_json(
         top_module,
         modules_by_addr,
         modules_by_name,
+        files,
     })
 }

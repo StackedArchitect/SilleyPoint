@@ -2,7 +2,7 @@
   "name": "silleypoint",
   "displayName": "SilleyPoint — RTL-to-GDS Verification Studio",
   "description": "Zero-CLI SystemVerilog/Verilog verification studio inside VS Code: Verilator + cocotb/pyuvm execution, native Rust AST/waveform analyzer, interactive ELK block schematic, grouped VaporView wave sync, and live cursor back-annotation.",
-  "version": "0.2.2",
+  "version": "0.3.0",
   "publisher": "StackedArchitect",
   "license": "MIT",
   "icon": "media/icon.png",
@@ -120,6 +120,11 @@
         "command": "silleypoint.installToolchain",
         "title": "SilleyPoint: Install / Bootstrap RTL Toolchain",
         "icon": "$(tools)"
+      },
+      {
+        "command": "silleypoint.toggleCoverageGutter",
+        "title": "SilleyPoint: Toggle Editor Coverage Gutters",
+        "icon": "$(pass)"
       }
     ],
     "menus": {
@@ -230,6 +235,26 @@
           "minimum": 0,
           "maximum": 4096,
           "description": "Maximum unpacked array entries traced into waveforms (0 = unlimited)."
+        },
+        "silleypoint.defaultSimMode": {
+          "type": "string",
+          "enum": [
+            "auto",
+            "python",
+            "sv_binary"
+          ],
+          "default": "auto",
+          "description": "Default simulation runner mode: auto (infer from active testbench), python (cocotb/pyuvm), or sv_binary (pure SystemVerilog verilator --binary)."
+        },
+        "silleypoint.enableCoverage": {
+          "type": "boolean",
+          "default": false,
+          "description": "Compile with Verilator --coverage to collect line, toggle & branch coverage overlays."
+        },
+        "silleypoint.coverageGutter": {
+          "type": "boolean",
+          "default": true,
+          "description": "Show Verilator line coverage gutter indicators directly in RTL source editors when coverage data is loaded."
         }
       }
     }

@@ -21,7 +21,7 @@ function detectResetPort(ports: PortInfo[]): { port?: PortInfo; activeLow: boole
 
 export function generateStarterTestbench(
   mod: ModuleInfo,
-  framework: "pyuvm" | "cocotb"
+  framework: "pyuvm" | "cocotb" | "sv"
 ): string {
   const clkPort = detectClockPort(mod.ports);
   const { port: rstPort, activeLow } = detectResetPort(mod.ports);
@@ -39,6 +39,9 @@ export function generateStarterTestbench(
   const ifacePorts = ports.filter((p) => p.isInterface);
   const scalarOutputs = outputs.filter((p) => !p.isInterface);
 
+  if (framework === "sv") {
+    return buildSvTemplate(mod, clkPort, rstPort, activeLow, scalarDataInputs, scalarOutputs, ifacePorts);
+  }
   if (framework === "cocotb") {
     return buildCocotbTemplate(mod, clkPort, rstPort, activeLow, scalarDataInputs, scalarOutputs, ifacePorts);
   }
@@ -329,4 +332,105 @@ ${resetBody.join("\n")}
         await Timer(20, unit="ns")
         self.drop_objection()
 `;
+}
+
+function formatSvWidthDecl(p: PortInfo): string {
+  if (p.widthExpr) return `${p.widthExpr} `;
+  if (p.bitWidth > 1) return `[${p.bitWidth - 1}:0] `;
+  return "";
+}
+
+function buildSvTemplate(
+  mod: ModuleInfo,
+  clkPort: PortInfo | undefined,
+  rstPort: PortInfo | undefined,
+  activeLow: boolean,
+  dataInputs: PortInfo[],
+  outputs: PortInfo[],
+  ifacePorts: PortInfo[]
+): string {
+  const decls: string[] = [];
+  if (clkPort) decls.push(`  logic ${clkPort.name} = 1'b0;`);
+  if (rstPort) decls.push(`  logic ${rstPort.name} = ${activeLow ? "1'b0" : "1'b1"};`);
+  for (const p of dataInputs) {
+    decls.push(`  logic ${formatSvWidthDecl(p)}${p.name} = '0;`);
+  }
+  for (const p of outputs) {
+    decls.push(`  logic ${formatSvWidthDecl(p)}${p.name};`);
+  }
+  for (const ip of ifacePorts) {
+    const ifType = ip.widthExpr.split(".")[0] || "interface";
+    decls.push(`  ${ifType} ${ip.name}(${clkPort ? `.${clkPort.name}(${clkPort.name})` : ""});`);
+  }
+
+  const portConns = mod.ports.map((p) => `    .${p.name}(${p.name})`).join(",\n");
+  const stimulusLines = dataInputs
+    .map((p) => `      ${p.name} <= ${p.bitWidth}'($urandom());`)
+    .join("\n");
+  const outSample = outputs.length > 0 ? outputs[0].name : "";
+
+  const lines: string[] = [
+    "`timescale 1ns/1ps",
+    "",
+    `module tb_${mod.name};`,
+    ...decls,
+    "",
+    ...(clkPort ? [`  always #5 ${clkPort.name} = ~${clkPort.name};`, ""] : []),
+    `  ${mod.name} u_dut (`,
+    portConns,
+    "  );",
+    "",
+    "  int err_count = 0;",
+    "",
+    "  initial begin",
+    `    $dumpfile("dump.fst");`,
+    `    $dumpvars(0, tb_${mod.name});`,
+    "",
+  ];
+
+  if (rstPort) {
+    const deassert = activeLow ? "1'b1" : "1'b0";
+    if (clkPort) {
+      lines.push(`    repeat (3) @(posedge ${clkPort.name});`);
+      lines.push(`    @(negedge ${clkPort.name});`);
+    } else {
+      lines.push("    #20;");
+    }
+    lines.push(`    ${rstPort.name} = ${deassert};`);
+  }
+
+  lines.push("");
+  lines.push("    for (int cyc = 0; cyc < 24; cyc++) begin");
+  if (clkPort) {
+    lines.push(`      @(negedge ${clkPort.name});`);
+  } else {
+    lines.push("      #5;");
+  }
+  if (stimulusLines) {
+    lines.push(stimulusLines);
+  }
+  if (clkPort) {
+    lines.push(`      @(posedge ${clkPort.name});`);
+  } else {
+    lines.push("      #5;");
+  }
+  if (outSample) {
+    lines.push("      #1;");
+    lines.push(`      if (^${outSample} === 1'bx) begin`);
+    lines.push(`        $error("Unknown X observed on ${outSample} at cycle %0d", cyc);`);
+    lines.push("        err_count++;");
+    lines.push("      end");
+  }
+  lines.push("    end");
+  lines.push("");
+  lines.push('    if (err_count == 0) begin');
+  lines.push(`      $display("[PASS] test_${mod.name}_smoke completed without errors");`);
+  lines.push("    end else begin");
+  lines.push(`      $fatal(1, "[FAIL] test_%s_smoke failed with %0d error(s)", "${mod.name}", err_count);`);
+  lines.push("    end");
+  lines.push("    $finish;");
+  lines.push("  end");
+  lines.push("endmodule");
+  lines.push("");
+  return lines.join("\n");
 }

@@ -23,6 +23,8 @@
     schemMode: "detailed",
     clkRstStubs: Boolean(savedUi.clkRstStubs),
     collapseBundles: savedUi.collapseBundles !== undefined ? Boolean(savedUi.collapseBundles) : true,
+    collapseArrays: savedUi.collapseArrays !== undefined ? Boolean(savedUi.collapseArrays) : true,
+    coverageOverlay: Boolean(savedUi.coverageOverlay),
     heatmap: false,
     showLiveValues: true,
     liveValues: {},
@@ -48,6 +50,8 @@
       vscode.setState({
         clkRstStubs: state.clkRstStubs,
         collapseBundles: state.collapseBundles,
+        collapseArrays: state.collapseArrays,
+        coverageOverlay: state.coverageOverlay,
         wbLeftW: state.wbLeftW,
         treeW: state.treeW,
       });
@@ -88,6 +92,12 @@
       },
       onOpenLocation: (filePath, line) => {
         vscode.postMessage({ type: "openLocation", filePath, line });
+      },
+      onOpenFsm: (node) => {
+        openSchemDetailModal("fsm", node);
+      },
+      onInspectCluster: (node) => {
+        openSchemDetailModal("cluster", node);
       },
     });
   }
@@ -280,7 +290,7 @@
   }
 
   wireFileDropzone($("dropzone"), new Set([".v", ".sv", ".svh", ".vh", ".vlt", ".f", ".py"]), "uploadFiles");
-  wireFileDropzone($("tbDropzone"), new Set([".py"]), "uploadTestbenches");
+  wireFileDropzone($("tbDropzone"), new Set([".py", ".sv", ".v", ".svh", ".vh"]), "uploadTestbenches");
 
   function splitCsv(val) {
     return String(val || "")
@@ -310,6 +320,12 @@
     }
     vscode.postMessage({ type: "setTopModule", topModule: val, auto: false });
   });
+  $("simModeSelect")?.addEventListener("change", (ev) => {
+    vscode.postMessage({ type: "setSimMode", simMode: ev.target.value });
+  });
+  $("svTbTopSelect")?.addEventListener("change", (ev) => {
+    vscode.postMessage({ type: "setSvTbTop", svTbTopModule: ev.target.value });
+  });
   $("testFileSelect")?.addEventListener("change", (ev) => {
     pushConfigUpdate({ testFilePath: ev.target.value, testcase: "" });
     renderDesignAndTbCard();
@@ -332,6 +348,15 @@
   $("chkTraceStructs")?.addEventListener("change", (ev) => {
     pushConfigUpdate({ traceStructs: ev.target.checked });
   });
+  $("chkEnableCoverage")?.addEventListener("change", (ev) => {
+    pushConfigUpdate({ enableCoverage: ev.target.checked });
+  });
+  $("btnToggleCovGutter")?.addEventListener("click", () => {
+    vscode.postMessage({ type: "toggleCoverageGutter" });
+  });
+  $("btnCardToggleCovGutter")?.addEventListener("click", () => {
+    vscode.postMessage({ type: "toggleCoverageGutter" });
+  });
   let activeCtxMenu = null;
   function closeContextMenu() {
     if (activeCtxMenu) {
@@ -341,7 +366,11 @@
   }
   document.addEventListener("click", closeContextMenu);
   document.addEventListener("keydown", (ev) => {
-    if (ev.key === "Escape") closeContextMenu();
+    if (ev.key === "Escape") {
+      closeContextMenu();
+      const dm = $("schemDetailModal");
+      if (dm) dm.style.display = "none";
+    }
   });
 
   function showContextMenu(clientX, clientY, items) {
@@ -481,6 +510,20 @@
     renderActiveSchematic(true);
   });
 
+  $("btnArrayFold")?.addEventListener("click", () => {
+    state.collapseArrays = !state.collapseArrays;
+    $("btnArrayFold")?.classList.toggle("active-toggle", state.collapseArrays);
+    persistUiState();
+    renderActiveSchematic(true);
+  });
+
+  $("btnCoverage")?.addEventListener("click", () => {
+    state.coverageOverlay = !state.coverageOverlay;
+    $("btnCoverage")?.classList.toggle("active-toggle", state.coverageOverlay);
+    persistUiState();
+    renderActiveSchematic(true);
+  });
+
   $("btnHeatmap")?.addEventListener("click", () => {
     state.heatmap = !state.heatmap;
     $("btnHeatmap")?.classList.toggle("active-toggle", state.heatmap);
@@ -574,6 +617,18 @@
       schematicCtrl.isolateCone(sel.nodeId, sel.label, "fanout", 2);
     }
   });
+  $("btnSchemExpand")?.addEventListener("click", () => {
+    const sel = state.currentSelection;
+    if (!sel?.nodeRef) return;
+    if (sel.hasCluster) openSchemDetailModal("cluster", sel.nodeRef);
+    else if (sel.hasArrayMembers) openSchemDetailModal("array", sel.nodeRef);
+  });
+  $("btnSchemFsm")?.addEventListener("click", () => {
+    const sel = state.currentSelection;
+    if (sel?.nodeRef && sel.hasFsm) {
+      openSchemDetailModal("fsm", sel.nodeRef);
+    }
+  });
   $("btnSchemOpenLoc")?.addEventListener("click", () => {
     const sel = state.currentSelection;
     if (sel?.filePath) {
@@ -651,15 +706,32 @@
 
   function buildQuickFindEntries() {
     const entries = [];
+    const seen = new Set();
     const a = state.analysis;
     if (!a) return entries;
     const manifest = a.scope_manifest || {};
     const scopeKeys = Object.keys(manifest).length > 0 ? Object.keys(manifest) : Object.keys(a.schematics || {});
+    for (const q of a.quick_index || []) {
+      const k = `${q.kind}:${q.scope_id}:${q.label}`;
+      if (seen.has(k)) continue;
+      seen.add(k);
+      entries.push({
+        kind: q.kind,
+        label: q.label,
+        detail: q.detail || q.scope_id,
+        scopeId: q.scope_id,
+        focusQuery: q.focus_query || "",
+      });
+    }
     for (const sid of scopeKeys) {
       const m = manifest[sid] || (a.schematics && a.schematics[sid]);
       if (!m) continue;
+      const kind = m.is_interface ? "IF" : "MOD";
+      const k = `${kind}:${sid}:${sid}`;
+      if (seen.has(k)) continue;
+      seen.add(k);
       entries.push({
-        kind: m.is_interface ? "IF" : "MOD",
+        kind,
         label: sid,
         detail: `${m.orig_name || m.module_name} (${(m.node_count ?? (m.nodes ? m.nodes.length : 0))} blocks)`,
         scopeId: sid,
@@ -669,8 +741,12 @@
     const curScope = a.schematics && state.activeScopeId && a.schematics[state.activeScopeId];
     if (curScope) {
       for (const n of curScope.nodes || []) {
+        const kind = n.node_type === "fsm" ? "FSM" : "BLK";
+        const k = `${kind}:${curScope.scope_id}:${n.label}`;
+        if (seen.has(k)) continue;
+        seen.add(k);
         entries.push({
-          kind: "BLK",
+          kind,
           label: n.label,
           detail: `${n.node_type} in ${curScope.scope_id}`,
           scopeId: curScope.scope_id,
@@ -767,6 +843,262 @@
   function closeQuickFind() {
     const ov = $("quickFindOverlay");
     if (ov) ov.style.display = "none";
+  }
+
+  $("btnCloseSchemDetail")?.addEventListener("click", () => {
+    const dm = $("schemDetailModal");
+    if (dm) dm.style.display = "none";
+  });
+  $("schemDetailModal")?.addEventListener("click", (ev) => {
+    if (ev.target === $("schemDetailModal")) {
+      $("schemDetailModal").style.display = "none";
+    }
+  });
+
+  function resolveLiveFsmState(fsmGraph) {
+    if (!fsmGraph || !state.liveValues) return "";
+    const targetVar = String(fsmGraph.state_var || "").toLowerCase();
+    const vals = state.liveValues || {};
+    let rawVal = "";
+    for (const [k, v] of Object.entries(vals)) {
+      const leaf = (k.split(".").pop() || "").toLowerCase();
+      if (leaf === targetVar) {
+        rawVal = String(v || "").trim();
+        break;
+      }
+    }
+    if (!rawVal) return "";
+    const parsedNum = Number(rawVal.startsWith("0x") ? rawVal : rawVal.startsWith("0b") ? rawVal : /^\d+$/.test(rawVal) ? rawVal : NaN);
+    for (const st of fsmGraph.states || []) {
+      if (st.name.toLowerCase() === rawVal.toLowerCase()) return st.name;
+      const numMatch = String(st.value || "").match(/^(?:\d+'[hbd])?([0-9a-fA-FxXzZ_]+)$/);
+      if (numMatch && !Number.isNaN(parsedNum)) {
+        const cleanHex = st.value.toLowerCase();
+        let stNum = NaN;
+        if (cleanHex.includes("'h")) stNum = parseInt(cleanHex.split("'h")[1].replace(/_/g, ""), 16);
+        else if (cleanHex.includes("'b")) stNum = parseInt(cleanHex.split("'b")[1].replace(/_/g, ""), 2);
+        else if (cleanHex.includes("'d")) stNum = parseInt(cleanHex.split("'d")[1].replace(/_/g, ""), 10);
+        else if (/^\d+$/.test(cleanHex)) stNum = parseInt(cleanHex, 10);
+        if (!Number.isNaN(stNum) && stNum === parsedNum) return st.name;
+      }
+    }
+    return rawVal;
+  }
+
+  function renderFsmSvgMarkup(fsmGraph, activeStateName) {
+    const states = (fsmGraph && fsmGraph.states) || [];
+    const transitions = (fsmGraph && fsmGraph.transitions) || [];
+    if (states.length === 0) return "";
+    const W = 540;
+    const H = 300;
+    const cx = W * 0.5;
+    const cy = H * 0.52;
+    const radius = Math.min(108, 42 + states.length * 14);
+    const pos = new Map();
+    states.forEach((st, idx) => {
+      const ang = -Math.PI * 0.5 + (2 * Math.PI * idx) / states.length;
+      pos.set(st.name, {
+        x: cx + Math.cos(ang) * radius,
+        y: cy + Math.sin(ang) * radius,
+      });
+    });
+
+    const parts = [
+      `<svg viewBox="0 0 ${W} ${H}" class="fsm-svg" xmlns="http://www.w3.org/2000/svg">`,
+      `<defs>`,
+      `<marker id="fsmArr" viewBox="0 0 10 10" refX="8" refY="5" markerWidth="6" markerHeight="6" orient="auto-start-reverse"><path d="M 0 1.5 L 8 5 L 0 8.5 z" fill="currentColor" opacity="0.75"/></marker>`,
+      `<marker id="fsmArrRst" viewBox="0 0 10 10" refX="8" refY="5" markerWidth="6" markerHeight="6" orient="auto-start-reverse"><path d="M 0 1.5 L 8 5 L 0 8.5 z" fill="#f59e0b"/></marker>`,
+      `</defs>`,
+    ];
+
+    const pairSeen = new Map();
+    for (const tr of transitions) {
+      if (tr.is_reset || tr.from_state === "RESET") {
+        const tp = pos.get(tr.to_state);
+        if (tp) {
+          parts.push(
+            `<path d="M ${(tp.x - 42).toFixed(1)} ${(tp.y - 38).toFixed(1)} L ${(tp.x - 18).toFixed(1)} ${(tp.y - 18).toFixed(1)}" stroke="#f59e0b" stroke-width="1.5" stroke-dasharray="3 2" fill="none" marker-end="url(#fsmArrRst)"/>`,
+            `<text x="${(tp.x - 46).toFixed(1)}" y="${(tp.y - 42).toFixed(1)}" font-size="9" fill="#f59e0b" text-anchor="end">RST</text>`
+          );
+        }
+        continue;
+      }
+      const fp = pos.get(tr.from_state);
+      const tp = pos.get(tr.to_state);
+      if (!fp || !tp) continue;
+      if (tr.from_state === tr.to_state) {
+        const dx = fp.x - cx;
+        const dy = fp.y - cy;
+        const dlen = Math.hypot(dx, dy) || 1;
+        const ux = (dx / dlen) * 34;
+        const uy = (dy / dlen) * 34;
+        parts.push(
+          `<path d="M ${(fp.x + ux * 0.35 - uy * 0.25).toFixed(1)} ${(fp.y + uy * 0.35 + ux * 0.25).toFixed(1)} C ${(fp.x + ux * 1.4 - uy * 0.6).toFixed(1)} ${(fp.y + uy * 1.4 + ux * 0.6).toFixed(1)}, ${(fp.x + ux * 1.4 + uy * 0.6).toFixed(1)} ${(fp.y + uy * 1.4 - ux * 0.6).toFixed(1)}, ${(fp.x + ux * 0.35 + uy * 0.25).toFixed(1)} ${(fp.y + uy * 0.35 - ux * 0.25).toFixed(1)}" class="fsm-edge-path" marker-end="url(#fsmArr)"/>`
+        );
+        continue;
+      }
+      const pairKey = `${tr.from_state}->${tr.to_state}`;
+      const revKey = `${tr.to_state}->${tr.from_state}`;
+      const cnt = pairSeen.get(pairKey) || 0;
+      pairSeen.set(pairKey, cnt + 1);
+      const hasRev = transitions.some((o) => o.from_state === tr.to_state && o.to_state === tr.from_state);
+
+      const dx = tp.x - fp.x;
+      const dy = tp.y - fp.y;
+      const dist = Math.hypot(dx, dy) || 1;
+      const nx = -dy / dist;
+      const ny = dx / dist;
+      const nodeR = 24;
+      const sx = fp.x + (dx / dist) * nodeR;
+      const sy = fp.y + (dy / dist) * nodeR;
+      const ex = tp.x - (dx / dist) * (nodeR + 2);
+      const ey = tp.y - (dy / dist) * (nodeR + 2);
+      const bend = (hasRev ? 20 : 10) + cnt * 14;
+      const mx = (sx + ex) * 0.5 + nx * bend;
+      const my = (sy + ey) * 0.5 + ny * bend;
+      parts.push(
+        `<path d="M ${sx.toFixed(1)} ${sy.toFixed(1)} Q ${mx.toFixed(1)} ${my.toFixed(1)} ${ex.toFixed(1)} ${ey.toFixed(1)}" class="fsm-edge-path" marker-end="url(#fsmArr)"/>`
+      );
+      if (tr.condition) {
+        const lx = (sx + ex) * 0.5 + nx * (bend * 0.62);
+        const ly = (sy + ey) * 0.5 + ny * (bend * 0.62) - 3;
+        const shortCond = tr.condition.length > 18 ? `${tr.condition.slice(0, 16)}..` : tr.condition;
+        parts.push(
+          `<text x="${lx.toFixed(1)}" y="${ly.toFixed(1)}" class="fsm-edge-label" text-anchor="middle">${escapeHtml(shortCond)}</text>`
+        );
+      }
+    }
+
+    for (const st of states) {
+      const p = pos.get(st.name);
+      if (!p) continue;
+      const isLive = activeStateName && st.name === activeStateName;
+      parts.push(
+        `<g class="fsm-state-node${isLive ? " is-live" : ""}">`,
+        `<circle cx="${p.x.toFixed(1)}" cy="${p.y.toFixed(1)}" r="23" />`,
+        `<text x="${p.x.toFixed(1)}" y="${(p.y + 3).toFixed(1)}" text-anchor="middle" class="fsm-state-name">${escapeHtml(st.name.length > 10 ? st.name.slice(0, 9) + "…" : st.name)}</text>`,
+        `</g>`
+      );
+    }
+
+    parts.push(`</svg>`);
+    return parts.join("");
+  }
+
+  function openSchemDetailModal(kind, node) {
+    const dm = $("schemDetailModal");
+    const titleEl = $("schemDetailTitle");
+    const bodyEl = $("schemDetailBody");
+    if (!dm || !titleEl || !bodyEl || !node) return;
+    bodyEl.innerHTML = "";
+
+    if (Array.isArray(node.hazards) && node.hazards.length > 0) {
+      const hzBox = document.createElement("div");
+      hzBox.className = "detail-hazard-box";
+      hzBox.innerHTML = node.hazards
+        .map((hz) => `<div><strong>${escapeHtml(hz.kind.toUpperCase())}:</strong> ${escapeHtml(hz.message)}</div>`)
+        .join("");
+      bodyEl.appendChild(hzBox);
+    }
+
+    if (kind === "fsm" && node.fsm_graph) {
+      const fg = node.fsm_graph;
+      const activeSt = resolveLiveFsmState(fg);
+      titleEl.textContent = `FSM State Diagram — ${fg.state_var} (${fg.states.length} states)`;
+      const svgWrap = document.createElement("div");
+      svgWrap.className = "fsm-svg-wrap";
+      svgWrap.innerHTML =
+        renderFsmSvgMarkup(fg, activeSt) +
+        (activeSt
+          ? `<div class="val-detail" style="margin-top:4px;">@cursor active state: <strong>${escapeHtml(activeSt)}</strong></div>`
+          : "");
+      bodyEl.appendChild(svgWrap);
+
+      const tbl = document.createElement("div");
+      tbl.className = "detail-list";
+      for (const tr of fg.transitions || []) {
+        const row = document.createElement("div");
+        row.className = "detail-row";
+        row.innerHTML = `
+          <div><strong>${escapeHtml(tr.from_state)}</strong> → <strong>${escapeHtml(tr.to_state)}</strong>${tr.condition ? ` <span class="val-detail">[${escapeHtml(tr.condition)}]</span>` : ""}${tr.is_reset ? ` <span class="test-badge skip">RST</span>` : ""}</div>
+          ${node.file_path && tr.line ? `<button class="btn-ghost">L${tr.line}</button>` : ""}`;
+        row.querySelector("button")?.addEventListener("click", () => {
+          vscode.postMessage({ type: "openLocation", filePath: node.file_path, line: tr.line });
+        });
+        tbl.appendChild(row);
+      }
+      bodyEl.appendChild(tbl);
+    } else if (kind === "cluster" && Array.isArray(node.cluster_members)) {
+      titleEl.textContent = `Logic Cluster — ${node.label} (${node.cluster_members.length} blocks)`;
+      if (node.expr_summary) {
+        const exprEl = document.createElement("div");
+        exprEl.className = "val-detail";
+        exprEl.style.marginBottom = "6px";
+        exprEl.textContent = `Summary: ${node.expr_summary}`;
+        bodyEl.appendChild(exprEl);
+      }
+      const list = document.createElement("div");
+      list.className = "detail-list";
+      for (const m of node.cluster_members) {
+        const row = document.createElement("div");
+        row.className = "detail-row";
+        row.innerHTML = `
+          <div>
+            <strong>${escapeHtml(m.label)}</strong> <span class="qf-kind-tag">${escapeHtml(m.kind)}</span>
+            ${m.clock ? `<span class="val-detail"> • clk:${escapeHtml(m.clock)}</span>` : ""}
+            ${m.expr_summary ? `<div class="val-detail">${escapeHtml(m.expr_summary)}</div>` : ""}
+          </div>
+          ${node.file_path && m.line ? `<button class="btn-ghost">L${m.line}</button>` : ""}`;
+        row.querySelector("button")?.addEventListener("click", () => {
+          vscode.postMessage({ type: "openLocation", filePath: node.file_path, line: m.line });
+        });
+        list.appendChild(row);
+      }
+      bodyEl.appendChild(list);
+    } else if (kind === "array" && Array.isArray(node.array_members)) {
+      titleEl.textContent = `Generated Array Stack — ${node.label} (${node.array_members.length} instances)`;
+      const ctrlRow = document.createElement("div");
+      ctrlRow.className = "toolbar-inline";
+      ctrlRow.style.marginBottom = "8px";
+      const toggleBtn = document.createElement("button");
+      toggleBtn.className = "btn-secondary";
+      toggleBtn.textContent = node.collapsed_count ? "Expand Stack on Canvas" : "Fold Stack on Canvas";
+      toggleBtn.addEventListener("click", () => {
+        if (node.array_group && schematicCtrl) {
+          schematicCtrl.toggleArrayGroup(node.array_group);
+          dm.style.display = "none";
+        }
+      });
+      ctrlRow.appendChild(toggleBtn);
+      bodyEl.appendChild(ctrlRow);
+
+      const list = document.createElement("div");
+      list.className = "detail-list";
+      for (const mem of node.array_members) {
+        const row = document.createElement("div");
+        row.className = "detail-row";
+        row.innerHTML = `
+          <div><strong>${escapeHtml(mem.instance_name)}</strong> <span class="val-detail">(${escapeHtml(mem.scope_id)})</span></div>
+          <div class="toolbar-inline">
+            ${node.file_path && mem.line ? `<button class="btn-ghost btn-mem-loc">L${mem.line}</button>` : ""}
+            <button class="btn-secondary btn-mem-open">Open Scope</button>
+          </div>`;
+        row.querySelector(".btn-mem-loc")?.addEventListener("click", () => {
+          vscode.postMessage({ type: "openLocation", filePath: node.file_path, line: mem.line });
+        });
+        row.querySelector(".btn-mem-open")?.addEventListener("click", () => {
+          dm.style.display = "none";
+          setScope(mem.scope_id, true);
+        });
+        list.appendChild(row);
+      }
+      bodyEl.appendChild(list);
+    } else {
+      titleEl.textContent = node.label || "Block Details";
+      bodyEl.innerHTML = `<div class="val-detail">${escapeHtml(node.subtitle || "")}</div>`;
+    }
+
+    dm.style.display = "flex";
   }
 
   $("btnQuickFind")?.addEventListener("click", openQuickFind);
@@ -1150,14 +1482,21 @@
     );
 
     listEl.innerHTML = "";
+    const effectiveMode = meta.effectiveRunnerMode || "python";
     const addRow = (fp, idx, isChecked) => {
       const mods = rolesByFile.get(fp.toLowerCase()) || [];
       const isUnused = isChecked && unusedSet.has(fp.toLowerCase());
       let role = "RTL";
       let roleCls = "rtl";
-      if (mods.some((m) => m.name === cfg.topModule)) {
+      if (cfg.svTbTopModule && effectiveMode === "sv_binary" && mods.some((m) => m.name === cfg.svTbTopModule)) {
+        role = "SV-TB";
+        roleCls = "tb";
+      } else if (mods.some((m) => m.name === cfg.topModule)) {
         role = "TOP";
         roleCls = "top";
+      } else if (mods.some((m) => m.isTestbench)) {
+        role = "SV-TB";
+        roleCls = "tb";
       } else if (isUnused) {
         role = "UNUSED";
         roleCls = "unused";
@@ -1453,6 +1792,47 @@
 
     renderRtlHierarchyTree();
 
+    const simModeSel = $("simModeSelect");
+    if (simModeSel && document.activeElement !== simModeSel) {
+      simModeSel.value = cfg.simMode || "auto";
+    }
+
+    const effMode = meta.effectiveRunnerMode || "python";
+    const svTbCands = Array.from(
+      new Set([
+        ...(rtlHier.svTestbenchModules || []),
+        ...(scan.modules || []).filter((m) => m.isTestbench).map((m) => m.name),
+      ])
+    );
+    const svSec = $("svTbSection");
+    const pySec = $("pyTbSection");
+    if (svSec) {
+      const showSv = effMode === "sv_binary" || cfg.simMode === "sv_binary" || svTbCands.length > 0;
+      svSec.style.display = showSv ? "block" : "none";
+    }
+    if (pySec) {
+      pySec.style.opacity = effMode === "sv_binary" ? "0.52" : "1";
+    }
+
+    const svTopSel = $("svTbTopSelect");
+    if (svTopSel) {
+      const allNonPkg = Array.from(
+        new Set([...svTbCands, ...(scan.modules || []).filter((m) => m.kind !== "package").map((m) => m.name)])
+      );
+      svTopSel.innerHTML = "";
+      const emp = document.createElement("option");
+      emp.value = "";
+      emp.textContent = svTbCands.length > 0 ? "-- Auto SV Testbench --" : "(no SV testbench module detected)";
+      svTopSel.appendChild(emp);
+      for (const n of allNonPkg) {
+        const opt = document.createElement("option");
+        opt.value = n;
+        opt.textContent = `${n}${svTbCands.includes(n) ? " [SV TB]" : ""}`;
+        svTopSel.appendChild(opt);
+      }
+      svTopSel.value = cfg.svTbTopModule || svTbCands[0] || "";
+    }
+
     const tbSel = $("testFileSelect");
     const testFiles = scan.testFiles || [];
     if (tbSel) {
@@ -1548,6 +1928,7 @@
     setChk("chkAutoPopulate", cfg.autoPopulateNets !== false);
     setChk("chkPreserveNets", cfg.preserveCustomNets !== false);
     setChk("chkTraceStructs", cfg.traceStructs !== false);
+    setChk("chkEnableCoverage", cfg.enableCoverage);
     setChk("chkPruneUninstantiated", cfg.pruneUninstantiated !== false);
     setChk("chkTiming", cfg.timing);
     setChk("chkNoFatal", cfg.noFatal);
@@ -1564,6 +1945,21 @@
 
     $("btnClkStubs")?.classList.toggle("active-toggle", state.clkRstStubs);
     $("btnBundles")?.classList.toggle("active-toggle", state.collapseBundles);
+    $("btnArrayFold")?.classList.toggle("active-toggle", state.collapseArrays);
+    const covPct = state.analysis && state.analysis.coverage ? state.analysis.coverage.line_pct : null;
+    const covBtn = $("btnCoverage");
+    if (covBtn) {
+      covBtn.classList.toggle("active-toggle", state.coverageOverlay);
+      covBtn.textContent = typeof covPct === "number" ? `Cov ${Math.round(covPct)}%` : "Coverage";
+    }
+    const gutOn = meta.coverageGutterEnabled !== false;
+    ["btnToggleCovGutter", "btnCardToggleCovGutter"].forEach((id) => {
+      const b = $(id);
+      if (b) {
+        b.textContent = `Gutters: ${gutOn ? "ON" : "OFF"}`;
+        b.classList.toggle("active-toggle", gutOn);
+      }
+    });
     if (Array.isArray(meta.pinnedWatchlist)) {
       state.pinnedWatchlist = meta.pinnedWatchlist;
     }
@@ -1634,11 +2030,18 @@
       right.style.alignItems = "center";
       right.style.gap = "4px";
       right.style.flexShrink = "0";
-      if (node.is_interface) {
-        right.innerHTML = `<span class="tree-if-pill">IF</span>`;
-      } else if (typeof node.signal_count === "number") {
-        right.innerHTML = `<span class="tree-sig-count">${node.signal_count}s</span>`;
+      let rightHtml = "";
+      if (typeof node.line_cov_pct === "number") {
+        const p = Math.round(node.line_cov_pct);
+        const cls = p >= 90 ? "cov-hi" : p >= 60 ? "cov-mid" : "cov-low";
+        rightHtml += `<span class="tree-cov-pill ${cls}" title="Line coverage: ${node.line_cov_pct.toFixed(1)}%">${p}%</span>`;
       }
+      if (node.is_interface) {
+        rightHtml += `<span class="tree-if-pill">IF</span>`;
+      } else if (typeof node.signal_count === "number") {
+        rightHtml += `<span class="tree-sig-count">${node.signal_count}s</span>`;
+      }
+      right.innerHTML = rightHtml;
 
       row.appendChild(leftWrap);
       row.appendChild(right);
@@ -1766,6 +2169,8 @@
         hideClkRst,
         clkRstStubs: state.clkRstStubs,
         collapseBundles: state.collapseBundles,
+        collapseArrays: state.collapseArrays,
+        coverageOverlay: state.coverageOverlay,
         searchQuery,
         heatmap: state.heatmap,
         showLiveValues: state.showLiveValues,
@@ -1785,6 +2190,8 @@
     const btnIn = $("btnSchemFanIn");
     const btnOut = $("btnSchemFanOut");
     const btnLoc = $("btnSchemOpenLoc");
+    const btnExp = $("btnSchemExpand");
+    const btnFsm = $("btnSchemFsm");
     if (!textEl || !btnEl) return;
     if (!sel) {
       textEl.textContent =
@@ -1793,6 +2200,8 @@
       if (btnIn) btnIn.style.display = "none";
       if (btnOut) btnOut.style.display = "none";
       if (btnLoc) btnLoc.style.display = "none";
+      if (btnExp) btnExp.style.display = "none";
+      if (btnFsm) btnFsm.style.display = "none";
       return;
     }
     const valStr = sel.liveValue ? ` | @cursor = ${sel.liveValue}` : "";
@@ -1804,6 +2213,20 @@
     if (btnIn) btnIn.style.display = showTrace ? "inline-block" : "none";
     if (btnOut) btnOut.style.display = showTrace ? "inline-block" : "none";
     if (btnLoc) btnLoc.style.display = sel.filePath ? "inline-block" : "none";
+    if (btnExp) {
+      if (sel.hasCluster) {
+        btnExp.textContent = "Cluster";
+        btnExp.style.display = "inline-block";
+      } else if (sel.hasArrayMembers) {
+        btnExp.textContent = "Array Stack";
+        btnExp.style.display = "inline-block";
+      } else {
+        btnExp.style.display = "none";
+      }
+    }
+    if (btnFsm) {
+      btnFsm.style.display = sel.hasFsm ? "inline-block" : "none";
+    }
 
     if (sel.kind === "node" && sel.targetScopeId) {
       btnEl.textContent = "Drill Down";
@@ -2032,6 +2455,69 @@
       }
     }
 
+    // 3b. Code & Toggle Coverage
+    const covCard = $("coverageCard");
+    const covCont = $("coverageContent");
+    const cov = state.analysis && state.analysis.coverage;
+    if (covCard && covCont) {
+      if (!cov || (cov.line_total === 0 && cov.toggle_total === 0 && cov.branch_total === 0)) {
+        covCard.style.display = "none";
+      } else {
+        covCard.style.display = "block";
+        const bar = (label, pct, hit, tot) => {
+          const p = Math.round(pct || 0);
+          const tier = p >= 90 ? "cov-hi" : p >= 60 ? "cov-mid" : "cov-low";
+          return `
+            <div class="cov-metric-row">
+              <div class="cov-metric-top"><span>${label}</span><span>${p}% (${hit}/${tot})</span></div>
+              <div class="cov-bar-track"><div class="cov-bar-fill ${tier}" style="width:${Math.min(100, Math.max(0, p))}%"></div></div>
+            </div>`;
+        };
+        let html = bar("Line Coverage", cov.line_pct, cov.line_covered, cov.line_total);
+        if (cov.toggle_total > 0) html += bar("Toggle Coverage", cov.toggle_pct, cov.toggle_covered, cov.toggle_total);
+        if (cov.branch_total > 0) html += bar("Branch Coverage", cov.branch_pct, cov.branch_covered, cov.branch_total);
+        html += `<div class="toolbar-inline" style="margin:6px 0;"><button id="btnCovApplySchem" class="btn-secondary">${state.coverageOverlay ? "Hide Schematic Overlay" : "Overlay on Schematic"}</button></div>`;
+        covCont.innerHTML = html;
+        covCont.querySelector("#btnCovApplySchem")?.addEventListener("click", () => {
+          state.coverageOverlay = !state.coverageOverlay;
+          $("btnCoverage")?.classList.toggle("active-toggle", state.coverageOverlay);
+          persistUiState();
+          renderActiveSchematic(true);
+          renderConsoleExtras();
+        });
+
+        for (const fc of (cov.files || []).slice(0, 12)) {
+          const fRow = document.createElement("div");
+          fRow.className = "cov-file-row";
+          const pct = Math.round(fc.line_pct || 0);
+          const tier = pct >= 90 ? "cov-hi" : pct >= 60 ? "cov-mid" : "cov-low";
+          const missed = (fc.uncovered_lines || []).slice(0, 8);
+          fRow.innerHTML = `
+            <div class="cov-file-head">
+              <span class="file-name" title="${escapeHtml(fc.file_path)}">${escapeHtml(basename(fc.file_path))}</span>
+              <span class="tree-cov-pill ${tier}">${pct}%</span>
+            </div>
+            ${
+              missed.length > 0
+                ? `<div class="cov-missed-lines"><span class="val-detail">Uncovered: </span>${missed
+                    .map((ln) => `<button class="cov-line-pill" data-ln="${ln}">L${ln}</button>`)
+                    .join("")}</div>`
+                : `<div class="val-detail">100% lines covered</div>`
+            }`;
+          fRow.querySelectorAll(".cov-line-pill").forEach((btn) => {
+            btn.addEventListener("click", () => {
+              vscode.postMessage({
+                type: "openLocation",
+                filePath: fc.file_path,
+                line: Number(btn.getAttribute("data-ln") || 1),
+              });
+            });
+          });
+          covCont.appendChild(fRow);
+        }
+      }
+    }
+
     // 4. Recent Runs History
     const histEl = $("historyList");
     const hist = meta.history || [];
@@ -2172,6 +2658,44 @@
         }
         if (schematicCtrl) {
           schematicCtrl.setLiveValues(state.liveValues, state.showLiveValues);
+        }
+        break;
+      }
+      case "coverageGutterState": {
+        if (state.meta) {
+          state.meta.coverageGutterEnabled = Boolean(msg.enabled);
+          syncSettingsInputs();
+        }
+        break;
+      }
+      case "focusSignal": {
+        if (!state.analysis) break;
+        const manifest = state.analysis.scope_manifest || {};
+        const schematics = state.analysis.schematics || {};
+        const scopeKeys = Object.keys(manifest).length > 0 ? Object.keys(manifest) : Object.keys(schematics);
+        let targetScope = "";
+        if (typeof msg.scopeHint === "string" && msg.scopeHint) {
+          if (scopeKeys.includes(msg.scopeHint)) {
+            targetScope = msg.scopeHint;
+          } else {
+            const parts = msg.scopeHint.split(".");
+            for (let i = 0; i < parts.length; i++) {
+              const cand = parts.slice(i).join(".");
+              if (scopeKeys.includes(cand)) {
+                targetScope = cand;
+                break;
+              }
+            }
+          }
+        }
+        const focusQuery = msg.instancePath || msg.signalName || "";
+        if (targetScope && targetScope !== state.activeScopeId) {
+          setActiveTab("schematic");
+          state.pendingFocusQuery = focusQuery;
+          setScope(targetScope, true);
+        } else if (focusQuery && schematicCtrl) {
+          setActiveTab("schematic");
+          schematicCtrl.focusElement(focusQuery);
         }
         break;
       }

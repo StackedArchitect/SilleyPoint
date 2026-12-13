@@ -12,6 +12,7 @@ import signal
 import subprocess
 import sys
 import threading
+import time
 import xml.etree.ElementTree as ET
 
 
@@ -19,20 +20,41 @@ def emit_stage(stage: str, detail: str = "") -> None:
     print(f"[VR_STAGE:{stage}] {detail}", flush=True)
 
 
+_COMMENT_RE = re.compile(r"//[^\n]*|/\*[\s\S]*?\*/")
+
+
+def _sv_files_have_dumpfile(rtl_files: list[str]) -> bool:
+    for fp in rtl_files:
+        try:
+            raw = pathlib.Path(fp).read_text(encoding="utf-8", errors="ignore")
+            stripped = _COMMENT_RE.sub("", raw)
+            if re.search(r"\$dumpfile\s*\(", stripped):
+                return True
+        except OSError:
+            pass
+    return False
+
+
 def compute_build_signature(cfg: dict) -> str:
     h = hashlib.sha256()
+    sim_runner = str(cfg.get("sim_runner", "python") or "python")
+    rtl_files: list[str] = cfg.get("rtl_files", [])
+    has_user_dump = _sv_files_have_dumpfile(rtl_files) if sim_runner == "sv_binary" else False
     sig_payload = {
-        "rtl_files": cfg.get("rtl_files", []),
+        "sim_runner": sim_runner,
+        "rtl_files": rtl_files,
         "include_dirs": cfg.get("include_dirs", []),
         "lib_dirs": cfg.get("lib_dirs", []),
         "lib_exts": cfg.get("lib_exts", []),
         "defines": cfg.get("defines", []),
         "parameters": cfg.get("parameters", []),
-        "top_module": cfg.get("top_module", ""),
+        "top_module": cfg.get("compile_top_module") or cfg.get("top_module", ""),
         "trace_format": cfg.get("trace_format", "fst"),
         "trace_structs": bool(cfg.get("trace_structs", True)),
         "trace_depth": int(cfg.get("trace_depth", 0) or 0),
         "trace_max_array": int(cfg.get("trace_max_array", 0) or 0),
+        "enable_coverage": bool(cfg.get("enable_coverage", False)),
+        "has_user_dumpfile": has_user_dump,
         "timing": bool(cfg.get("timing", False)),
         "no_fatal": bool(cfg.get("no_fatal", False)),
         "timescale": cfg.get("timescale", "1ns/1ps"),
@@ -41,19 +63,26 @@ def compute_build_signature(cfg: dict) -> str:
     }
     h.update(json.dumps(sig_payload, sort_keys=True).encode("utf-8"))
 
-    for fpath in cfg.get("rtl_files", []):
+    for fpath in rtl_files:
         p = pathlib.Path(fpath)
         if p.exists():
             st = p.stat()
             h.update(f"{fpath}:{st.st_mtime_ns}:{st.st_size}".encode("utf-8"))
 
+    seen_inc: set[pathlib.Path] = set()
     for inc in list(cfg.get("include_dirs", [])) + list(cfg.get("lib_dirs", [])):
         ip = pathlib.Path(inc)
         if ip.is_dir():
             for ext in ("*.svh", "*.vh", "*.v", "*.sv"):
-                for hp in sorted(ip.glob(ext)):
-                    st = hp.stat()
-                    h.update(f"{hp}:{st.st_mtime_ns}:{st.st_size}".encode("utf-8"))
+                for hp in sorted(ip.rglob(ext)):
+                    if hp in seen_inc:
+                        continue
+                    seen_inc.add(hp)
+                    try:
+                        st = hp.stat()
+                        h.update(f"{hp}:{st.st_mtime_ns}:{st.st_size}".encode("utf-8"))
+                    except OSError:
+                        pass
 
     return h.hexdigest()
 
@@ -63,6 +92,7 @@ def run_streaming(
     cwd: pathlib.Path,
     env: dict[str, str],
     timeout_sec: int = 0,
+    capture_lines: list[str] | None = None,
 ) -> tuple[int, bool]:
     print(f"[CMD] {' '.join(shlex.quote(str(c)) for c in cmd)}", flush=True)
     proc = subprocess.Popen(
@@ -95,6 +125,10 @@ def run_streaming(
         assert proc.stdout is not None
         for line in proc.stdout:
             print(line, end="", flush=True)
+            if capture_lines is not None:
+                capture_lines.append(line.rstrip("\r\n"))
+                if len(capture_lines) > 4000:
+                    capture_lines.pop(0)
         rc = proc.wait()
     finally:
         if timer is not None:
@@ -219,6 +253,8 @@ def run_doctor(cfg: dict) -> int:
     report: dict = {
         "verilator_ok": False,
         "verilator_version": "",
+        "verilator_binary_ok": False,
+        "coverage_ok": bool(shutil.which("verilator_coverage")),
         "python_ok": True,
         "python_version": sys.version.split()[0],
         "cocotb_ok": False,
@@ -240,6 +276,9 @@ def run_doctor(cfg: dict) -> int:
             res = subprocess.run([ver_exe, "--version"], capture_output=True, text=True, timeout=5)
             report["verilator_ok"] = res.returncode == 0
             report["verilator_version"] = (res.stdout or res.stderr).strip().splitlines()[0] if (res.stdout or res.stderr) else ""
+            if report["verilator_ok"]:
+                hres = subprocess.run([ver_exe, "--help"], capture_output=True, text=True, timeout=5)
+                report["verilator_binary_ok"] = "--binary" in ((hres.stdout or "") + (hres.stderr or ""))
         except Exception as exc:
             report["issues"].append(f"Verilator check error: {exc}")
     else:
@@ -300,6 +339,7 @@ def run_verif_analyzer(
     meta_json: pathlib.Path,
     wave_file: pathlib.Path | None,
     base_env: dict[str, str],
+    cov_file: pathlib.Path | None = None,
 ) -> None:
     analyzer_bin = resolve_analyzer_bin(cfg)
     if not analyzer_bin:
@@ -318,10 +358,11 @@ def run_verif_analyzer(
         except OSError:
             pass
 
+    top_for_analysis = (cfg.get("compile_top_module") or cfg.get("top_module") or "").strip()
     cmd = [
         analyzer_bin,
         "--top",
-        cfg.get("top_module", "").strip(),
+        top_for_analysis,
         "--max-signals",
         str(int(cfg.get("max_signals", 40) or 40)),
         "--out",
@@ -335,6 +376,8 @@ def run_verif_analyzer(
             cmd.extend(["--wave-host", str(cfg["wave_host_path"])])
         if cfg.get("vaporview_session_path"):
             cmd.extend(["--vaporview-session", str(cfg["vaporview_session_path"])])
+    if cov_file and cov_file.exists() and cov_file.stat().st_size > 0:
+        cmd.extend(["--cov", str(cov_file)])
     if prev_analysis.exists() and wave_file and wave_file.exists() and wave_file.stat().st_size > 16:
         cmd.extend(["--prev", str(prev_analysis)])
 
@@ -385,6 +428,8 @@ def run_elaborate(cfg: dict) -> int:
         str(tree_json),
         "--json-only-meta-output",
         str(meta_json),
+        "--bbox-sys",
+        "--bbox-unsup",
         "--top-module",
         top_module,
     ]
@@ -399,6 +444,135 @@ def run_elaborate(cfg: dict) -> int:
         return rc
     emit_stage("done", "Elaboration complete")
     return 0
+
+
+def _write_sv_trace_main(sim_build: pathlib.Path, compile_top: str) -> pathlib.Path:
+    main_cpp = sim_build / "sp_sv_main.cpp"
+    header = f"Vtop.h"
+    content = f"""#include <cstdlib>
+#include <memory>
+#include "verilated.h"
+#include "{header}"
+#if VM_TRACE
+# if VM_TRACE_FST
+#  include "verilated_fst_c.h"
+   using SpTraceC = VerilatedFstC;
+# else
+#  include "verilated_vcd_c.h"
+   using SpTraceC = VerilatedVcdC;
+# endif
+#endif
+
+int main(int argc, char** argv, char**) {{
+    Verilated::debug(0);
+    const std::unique_ptr<VerilatedContext> contextp{{new VerilatedContext}};
+    contextp->traceEverOn(true);
+    contextp->threads(1);
+    contextp->commandArgs(argc, argv);
+
+    const std::unique_ptr<Vtop> topp{{new Vtop{{contextp.get(), ""}}}};
+#if VM_TRACE
+    const char* traceFile = std::getenv("SP_TRACE_FILE");
+    std::unique_ptr<SpTraceC> tfp;
+    if (traceFile && *traceFile) {{
+        tfp = std::make_unique<SpTraceC>();
+        topp->trace(tfp.get(), 99);
+        tfp->open(traceFile);
+    }}
+#endif
+
+    while (VL_LIKELY(!contextp->gotFinish())) {{
+        topp->eval();
+#if VM_TRACE
+        if (tfp) tfp->dump(contextp->time());
+#endif
+        if (!topp->eventsPending()) break;
+        contextp->time(topp->nextTimeSlot());
+    }}
+
+#if VM_TRACE
+    if (tfp) {{
+        topp->eval();
+        tfp->dump(contextp->time());
+        tfp->close();
+    }}
+#endif
+
+    topp->final();
+#if VM_COVERAGE
+    contextp->coveragep()->write();
+#endif
+    contextp->statsPrintSummary();
+    return 0;
+}}
+"""
+    main_cpp.write_text(content, encoding="utf-8")
+    return main_cpp
+
+
+def _parse_time_to_ns(raw_val: float, unit: str) -> float:
+    u = unit.lower()
+    scale = {"fs": 1e-6, "ps": 1e-3, "ns": 1.0, "us": 1e3, "ms": 1e6, "s": 1e9}.get(u, 1.0)
+    return round(raw_val * scale, 6)
+
+
+def _synthesize_sv_results_xml(
+    results_file: pathlib.Path,
+    sv_top: str,
+    sim_lines: list[str],
+    sim_rc: int,
+    timed_out: bool,
+    wall_sec: float,
+) -> tuple[bool, int, int, int, int]:
+    pass_cases: list[tuple[str, float | None]] = []
+    fail_cases: list[tuple[str, str, float | None]] = []
+    last_time_ns: float | None = None
+
+    finish_re = re.compile(r"\$finish\s+at\s+(\d+(?:\.\d+)?)\s*(fs|ps|ns|us|ms|s)\b", re.I)
+    time_tag_re = re.compile(r"@\s*(\d+(?:\.\d+)?)\s*(fs|ps|ns|us|ms|s)\b", re.I)
+    pass_re = re.compile(r"\[(?:PASS|OK)\]\s*([A-Za-z0-9_.:/-]+)")
+    fail_re = re.compile(r"(?:\[(?:FAIL|ERR)\]|%(?:Error|Fatal)|(?:^|\s)UVM_(?:ERROR|FATAL))\b\s*(.*)")
+
+    for line in sim_lines:
+        tm = finish_re.search(line) or time_tag_re.search(line)
+        if tm:
+            last_time_ns = _parse_time_to_ns(float(tm.group(1)), tm.group(2))
+        pm = pass_re.search(line)
+        if pm:
+            pass_cases.append((pm.group(1), last_time_ns))
+        elif fail_re.search(line) and "Command line argument" not in line:
+            msg = line.strip()
+            fail_cases.append((f"{sv_top}_err_{len(fail_cases) + 1}", msg, last_time_ns))
+
+    total_errors = len(fail_cases)
+    overall_ok = (sim_rc == 0) and (not timed_out) and (total_errors == 0)
+
+    suite = ET.Element("testsuites")
+    ts = ET.SubElement(suite, "testsuite", name=sv_top, tests=str(max(1, len(pass_cases) + len(fail_cases))))
+
+    if fail_cases:
+        for name, msg, t_ns in fail_cases:
+            tc = ET.SubElement(ts, "testcase", name=name, classname=sv_top, time=f"{wall_sec:.3f}")
+            if t_ns is not None:
+                ET.SubElement(tc, "property", name="sim_time_stop", value=str(t_ns))
+            ET.SubElement(tc, "failure", message=msg[:300])
+    if pass_cases:
+        for name, t_ns in pass_cases:
+            tc = ET.SubElement(ts, "testcase", name=name, classname=sv_top, time=f"{wall_sec:.3f}")
+            if t_ns is not None:
+                ET.SubElement(tc, "property", name="sim_time_stop", value=str(t_ns))
+
+    if not fail_cases and not pass_cases:
+        tc_name = f"{sv_top}_main"
+        tc = ET.SubElement(ts, "testcase", name=tc_name, classname=sv_top, time=f"{wall_sec:.3f}")
+        if last_time_ns is not None:
+            ET.SubElement(tc, "property", name="sim_time_stop", value=str(last_time_ns))
+        if not overall_ok:
+            reason = "Simulation timed out" if timed_out else f"Verilator binary exited with code {sim_rc}"
+            ET.SubElement(tc, "failure", message=reason)
+
+    ET.ElementTree(suite).write(results_file, encoding="utf-8", xml_declaration=True)
+    return check_results_xml(results_file)
 
 
 def main() -> int:
@@ -433,9 +607,8 @@ def main() -> int:
         if mode == "elaborate":
             return run_elaborate(cfg)
 
-        import cocotb_tools.config as cocotb_cfg
-        import find_libpython
-
+        sim_runner = str(cfg.get("sim_runner", "python") or "python").lower()
+        enable_coverage = bool(cfg.get("enable_coverage", False))
         rtl_files: list[str] = cfg.get("rtl_files", [])
         if not rtl_files:
             print("[ERROR] No RTL files specified.", flush=True)
@@ -446,21 +619,30 @@ def main() -> int:
                 return 2
 
         top_module: str = cfg.get("top_module", "").strip()
-        test_modules: str = cfg.get("test_modules", "").strip()
-        test_file_fallback = cfg.get("test_file", "").strip()
-        if not test_modules and test_file_fallback:
-            tf = pathlib.Path(test_file_fallback)
-            test_modules = tf.stem
-            py_p = cfg.setdefault("python_paths", [])
-            if str(tf.parent) not in py_p:
-                py_p.insert(0, str(tf.parent))
-
-        if not top_module:
+        compile_top: str = (cfg.get("compile_top_module") or top_module).strip()
+        if not compile_top:
             print("[ERROR] Top module is required.", flush=True)
             return 2
-        if not test_modules:
-            print("[ERROR] Testbench module is required.", flush=True)
-            return 2
+
+        test_modules = ""
+        cocotb_cfg = None
+        find_libpython = None
+        if sim_runner == "python":
+            import cocotb_tools.config as cocotb_cfg
+            import find_libpython
+
+            test_modules = cfg.get("test_modules", "").strip()
+            test_file_fallback = cfg.get("test_file", "").strip()
+            if not test_modules and test_file_fallback:
+                tf = pathlib.Path(test_file_fallback)
+                test_modules = tf.stem
+                py_p = cfg.setdefault("python_paths", [])
+                if str(tf.parent) not in py_p:
+                    py_p.insert(0, str(tf.parent))
+
+            if not test_modules:
+                print("[ERROR] Testbench module is required.", flush=True)
+                return 2
 
         sim_build, out_dir = resolve_run_dirs(cfg)
 
@@ -474,6 +656,9 @@ def main() -> int:
         results_file = out_dir / "results.xml"
         if results_file.exists():
             results_file.unlink()
+        cov_file = out_dir / "coverage.dat"
+        if cov_file.exists():
+            cov_file.unlink()
 
         tree_json = sim_build / "design.tree.json"
         meta_json = sim_build / "design.tree.meta.json"
@@ -482,6 +667,8 @@ def main() -> int:
         trace_structs = bool(cfg.get("trace_structs", True))
         verilator_bin = cfg.get("verilator_bin", "verilator") or "verilator"
         common_flags = build_common_verilator_flags(cfg)
+
+        has_user_dumpfile = _sv_files_have_dumpfile(rtl_files) if sim_runner == "sv_binary" else False
 
         sig_file = sim_build / ".verif_build_sig"
         vtop_bin = sim_build / "Vtop"
@@ -498,26 +685,48 @@ def main() -> int:
 
         if need_build:
             emit_stage("verilating", "Verilating RTL design")
-            verilator_cpp = str(cocotb_cfg.share_dir / "lib" / "verilator" / "verilator.cpp")
-            lib_dir = str(cocotb_cfg.libs_dir)
+            if sim_runner == "sv_binary":
+                verilator_cmd = [
+                    verilator_bin,
+                    "-Mdir",
+                    str(sim_build),
+                    "--top-module",
+                    compile_top,
+                    "--assert",
+                    "--prefix",
+                    "Vtop",
+                    "-o",
+                    "Vtop",
+                ]
+                use_auto_trace_main = trace_format in ("fst", "vcd") and not has_user_dumpfile
+                if use_auto_trace_main:
+                    verilator_cmd.extend(["--cc", "--exe", "--timing"])
+                else:
+                    verilator_cmd.append("--binary")
+            else:
+                assert cocotb_cfg is not None
+                lib_dir = str(cocotb_cfg.libs_dir)
+                verilator_cmd = [
+                    verilator_bin,
+                    "-cc",
+                    "--exe",
+                    "-Mdir",
+                    str(sim_build),
+                    "--top-module",
+                    compile_top,
+                    "--vpi",
+                    "--public-flat-rw",
+                    "--prefix",
+                    "Vtop",
+                    "-o",
+                    "Vtop",
+                    "-LDFLAGS",
+                    f"-Wl,-rpath,{lib_dir} -L{lib_dir} -lcocotbvpi_verilator",
+                ]
+                use_auto_trace_main = False
 
-            verilator_cmd = [
-                verilator_bin,
-                "-cc",
-                "--exe",
-                "-Mdir",
-                str(sim_build),
-                "--top-module",
-                top_module,
-                "--vpi",
-                "--public-flat-rw",
-                "--prefix",
-                "Vtop",
-                "-o",
-                "Vtop",
-                "-LDFLAGS",
-                f"-Wl,-rpath,{lib_dir} -L{lib_dir} -lcocotbvpi_verilator",
-            ]
+            if enable_coverage:
+                verilator_cmd.append("--coverage")
 
             if trace_format == "fst":
                 verilator_cmd.append("--trace-fst")
@@ -537,8 +746,18 @@ def main() -> int:
                     verilator_cmd.extend(["--trace-max-array", str(trace_max_array)])
 
             verilator_cmd.extend(common_flags)
+            if sim_runner == "sv_binary" and "--timing" not in verilator_cmd:
+                verilator_cmd.append("--timing")
             verilator_cmd.extend(rtl_files)
-            verilator_cmd.append(verilator_cpp)
+
+            if sim_runner == "sv_binary":
+                if use_auto_trace_main:
+                    sv_main_cpp = _write_sv_trace_main(sim_build, compile_top)
+                    verilator_cmd.append(str(sv_main_cpp))
+            else:
+                assert cocotb_cfg is not None
+                verilator_cpp = str(cocotb_cfg.share_dir / "lib" / "verilator" / "verilator.cpp")
+                verilator_cmd.append(verilator_cpp)
 
             rc, _ = run_streaming(verilator_cmd, out_dir, base_env)
             if rc != 0:
@@ -556,7 +775,7 @@ def main() -> int:
                 "--bbox-sys",
                 "--bbox-unsup",
                 "--top-module",
-                top_module,
+                compile_top,
             ]
             json_cmd.extend(common_flags)
             json_cmd.extend(rtl_files)
@@ -587,50 +806,86 @@ def main() -> int:
             emit_stage("elaborating", "Using cached AST JSON")
             emit_stage("compiling", "Reusing cached Vtop binary")
 
-        emit_stage("simulating", "Running cocotb / pyuvm simulation")
-        libpython = find_libpython.find_libpython()
-        if not libpython:
-            print("[ERROR] Unable to locate libpython for cocotb GPI.", flush=True)
-            return 2
-
         sim_env = base_env.copy()
-        sim_env["COCOTB_TOPLEVEL"] = top_module
-        sim_env["COCOTB_TEST_MODULES"] = test_modules
-        sim_env["TOPLEVEL_LANG"] = "verilog"
-        sim_env["COCOTB_RESULTS_FILE"] = str(results_file)
-        sim_env["COCOTB_TRUST_INERTIAL_WRITES"] = "1"
-        sim_env["PYGPI_PYTHON_BIN"] = sys.executable
-        sim_env["GPI_USERS"] = f"{libpython};{cocotb_cfg.pygpi_entry_point()}"
-
-        testcase = cfg.get("testcase", "").strip()
-        if testcase:
-            sim_env["COCOTB_TEST_FILTER"] = f"{re.escape(testcase)}$"
-
-        seed = str(cfg.get("seed", "")).strip()
-        if seed:
-            sim_env["COCOTB_RANDOM_SEED"] = seed
-
-        py_paths = [str(p) for p in cfg.get("python_paths", []) if str(p).strip()]
-        if sim_env.get("PYTHONPATH"):
-            py_paths.append(sim_env["PYTHONPATH"])
-        sim_env["PYTHONPATH"] = os.pathsep.join(py_paths)
-
         sim_cmd = [str(vtop_bin)]
         wave_file: pathlib.Path | None = None
         if trace_format == "fst":
             wave_file = out_dir / "dump.fst"
-            sim_cmd.extend(["--trace", "--trace-file", str(wave_file)])
         elif trace_format == "vcd":
             wave_file = out_dir / "dump.vcd"
-            sim_cmd.extend(["--trace", "--trace-file", str(wave_file)])
 
-        for plusarg in cfg.get("plusargs", []):
-            pa = str(plusarg).strip()
-            if pa:
-                sim_cmd.append(pa)
+        if enable_coverage:
+            sim_cmd.append(f"+verilator+coverage+file+{cov_file}")
 
+        sim_lines: list[str] = []
+        sim_start_ts = time.time()
         timeout_sec = int(cfg.get("timeout_sec", 120) or 0)
-        sim_rc, timed_out = run_streaming(sim_cmd, out_dir, sim_env, timeout_sec=timeout_sec)
+
+        if sim_runner == "sv_binary":
+            emit_stage("simulating", f"Running SystemVerilog simulation ({compile_top})")
+            if wave_file is not None and not has_user_dumpfile:
+                sim_env["SP_TRACE_FILE"] = str(wave_file)
+            seed = str(cfg.get("seed", "")).strip()
+            if seed:
+                sim_cmd.append(f"+ntb_random_seed={seed}")
+            for plusarg in cfg.get("plusargs", []):
+                pa = str(plusarg).strip()
+                if pa:
+                    sim_cmd.append(pa)
+
+            sim_rc, timed_out = run_streaming(
+                sim_cmd, out_dir, sim_env, timeout_sec=timeout_sec, capture_lines=sim_lines
+            )
+            # If user's SV $dumpfile wrote under another name inside out_dir, find newest wave file
+            if wave_file and (not wave_file.exists() or wave_file.stat().st_size <= 16):
+                cands = [
+                    p
+                    for p in list(out_dir.glob("*.fst")) + list(out_dir.glob("*.vcd"))
+                    if p.stat().st_size > 16 and p.stat().st_mtime >= sim_start_ts - 2.0
+                ]
+                if cands:
+                    newest = max(cands, key=lambda p: p.stat().st_mtime)
+                    if newest != wave_file:
+                        shutil.copy2(newest, wave_file)
+        else:
+            assert cocotb_cfg is not None and find_libpython is not None
+            emit_stage("simulating", "Running cocotb / pyuvm simulation")
+            libpython = find_libpython.find_libpython()
+            if not libpython:
+                print("[ERROR] Unable to locate libpython for cocotb GPI.", flush=True)
+                return 2
+
+            sim_env["COCOTB_TOPLEVEL"] = compile_top
+            sim_env["COCOTB_TEST_MODULES"] = test_modules
+            sim_env["TOPLEVEL_LANG"] = "verilog"
+            sim_env["COCOTB_RESULTS_FILE"] = str(results_file)
+            sim_env["COCOTB_TRUST_INERTIAL_WRITES"] = "1"
+            sim_env["PYGPI_PYTHON_BIN"] = sys.executable
+            sim_env["GPI_USERS"] = f"{libpython};{cocotb_cfg.pygpi_entry_point()}"
+
+            testcase = cfg.get("testcase", "").strip()
+            if testcase:
+                sim_env["COCOTB_TEST_FILTER"] = f"{re.escape(testcase)}$"
+
+            seed = str(cfg.get("seed", "")).strip()
+            if seed:
+                sim_env["COCOTB_RANDOM_SEED"] = seed
+
+            py_paths = [str(p) for p in cfg.get("python_paths", []) if str(p).strip()]
+            if sim_env.get("PYTHONPATH"):
+                py_paths.append(sim_env["PYTHONPATH"])
+            sim_env["PYTHONPATH"] = os.pathsep.join(py_paths)
+
+            if wave_file is not None:
+                sim_cmd.extend(["--trace", "--trace-file", str(wave_file)])
+            for plusarg in cfg.get("plusargs", []):
+                pa = str(plusarg).strip()
+                if pa:
+                    sim_cmd.append(pa)
+
+            sim_rc, timed_out = run_streaming(sim_cmd, out_dir, sim_env, timeout_sec=timeout_sec)
+
+        sim_wall = max(0.001, time.time() - sim_start_ts)
 
         valid_wave: pathlib.Path | None = None
         if wave_file and wave_file.exists():
@@ -643,9 +898,25 @@ def main() -> int:
                     flush=True,
                 )
 
-        run_verif_analyzer(cfg, out_dir, tree_json, meta_json, valid_wave, base_env)
+        if enable_coverage and cov_file.exists():
+            print(f"[COVERAGE] {cov_file}", flush=True)
 
-        passed, total, failures, errors, skipped = check_results_xml(results_file)
+        run_verif_analyzer(
+            cfg,
+            out_dir,
+            tree_json,
+            meta_json,
+            valid_wave,
+            base_env,
+            cov_file if enable_coverage and cov_file.exists() else None,
+        )
+
+        if sim_runner == "sv_binary":
+            passed, total, failures, errors, skipped = _synthesize_sv_results_xml(
+                results_file, compile_top, sim_lines, sim_rc, timed_out, sim_wall
+            )
+        else:
+            passed, total, failures, errors, skipped = check_results_xml(results_file)
         print(
             f"[SUMMARY] passed={int(passed)} total={total} failures={failures} errors={errors} skipped={skipped}",
             flush=True,

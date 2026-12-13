@@ -4,9 +4,9 @@
   <p><strong>Zero-CLI RTL Simulation, Block Schematics, and Smart VaporView Waveforms inside VS Code</strong></p>
   <p>
     <a href="https://github.com/StackedArchitect/SilleyPoint/actions/workflows/ci.yml"><img src="https://img.shields.io/badge/CI-Rust%20%2B%20TypeScript-blue?style=flat-square" alt="CI Status" /></a>
-    <img src="https://img.shields.io/badge/version-0.2.2-teal?style=flat-square" alt="Version 0.2.2" />
+    <img src="https://img.shields.io/badge/version-0.3.0-teal?style=flat-square" alt="Version 0.3.0" />
     <img src="https://img.shields.io/badge/Verilator-%3E%3D5.036%20(5.054%20tested)-orange?style=flat-square" alt="Verilator" />
-    <img src="https://img.shields.io/badge/cocotb%20%2B%20pyuvm-2.x%20%2F%205.x-purple?style=flat-square" alt="cocotb and pyuvm" />
+    <img src="https://img.shields.io/badge/cocotb%20%2B%20pyuvm%20%2B%20SV%20--binary-purple?style=flat-square" alt="cocotb pyuvm and SystemVerilog" />
     <img src="https://img.shields.io/badge/license-MIT-green?style=flat-square" alt="MIT License" />
   </p>
 </div>
@@ -27,9 +27,9 @@ Most RTL verification setups split your attention across three disconnected worl
 
 SilleyPoint closes that loop in one place:
 
-- **No CLI Required**: Manage RTL sources, `+incdir+`, `-D`/`-G` overrides, `.f` filelists, uploaded RTL & `.py` testbenches, live auto-detected Top Module & submodule tree, and builds purely from the UI.
-- **No Empty Waveforms**: A compiled Rust binary (`verif-analyzer`, powered by `wellen` + `rayon`) scores your design's signals and loads them into **VaporView** grouped by *Clocks & Resets*, *Top Module*, *FSM & Control*, and *Submodules & Interfaces*—while keeping your hand-picked debug signals safe in a **Pinned / Manual** group across re-runs.
-- **No Blind Log Hunting**: View interactive ELK block schematics directly in VS Code, overlay live cursor values from VaporView onto pins and wires, export schematics to SVG/PNG, and jump from failing `pyuvm` assertions straight to the failure timestamp and failing Python/SystemVerilog line.
+- **No CLI Required**: Manage RTL sources, `+incdir+`, `-D`/`-G` overrides, `.f` filelists, uploaded RTL & `.py`/`.sv` testbenches (cocotb, pyuvm, or Pure SystemVerilog `verilator --binary`), live auto-detected Top Module & submodule tree, and builds purely from the UI.
+- **No Empty Waveforms**: A compiled Rust binary (`verif-analyzer`, powered by `wellen` + `rayon`) scores your design's signals, parses Verilator `coverage.dat`, and loads VaporView grouped by *Clocks & Resets*, *Top Module*, *FSM & Control*, and *Submodules & Interfaces*—while keeping your hand-picked debug signals safe in a **Pinned / Manual** group across re-runs.
+- **No Blind Log Hunting**: View interactive ELK block schematics, interactive **FSM State Diagrams**, **Array Fold** stacks, AST hazard (`!`) badges, green/red editor **Coverage Gutters**, bidirectional **VaporView -> Schematic** selection (`onDidSelectSignal`), SVG/PNG export, and clickable `pyuvm`/SystemVerilog assertion Time-Jump links.
 
 ---
 
@@ -124,11 +124,11 @@ flowchart LR
 ### Try the Included Examples in 30 Seconds
 
 1. Install **SilleyPoint** (from VSIX or Marketplace) alongside **VaporView**.
-2. Open the `examples/` folder in VS Code (`File -> Open Folder... -> SilleyPoint/examples`)—featuring **`sample_axi_router`**, **`sample_fifo_uvm`**, and **`complex_soc_switch`**—**or** open any empty folder and upload your own `.v` / `.sv` RTL sources and `.py` testbenches.
-3. Select a project profile (`complex_soc_switch` stresses nested generates, packed structs, legacy non-ANSI `.v`, `interface.modport`, and dense logic clustering).
-4. Click **Elaborate & Lint** (`☑`) to inspect the schematic immediately—or click **Run Simulation** (`▶`) to run the `pyuvm` / `cocotb` regression, generate `dump.fst`, render the interactive schematic, and populate VaporView.
+2. Open the `examples/` folder in VS Code (`File -> Open Folder... -> SilleyPoint/examples`)—featuring **`sample_axi_router`**, **`sample_fifo_uvm`**, **`complex_soc_switch`**, and **`sample_sv_tb`** (Pure SystemVerilog `--binary` + `--coverage`)—**or** open any empty folder and upload your own `.v` / `.sv` RTL sources and `.py` or `.sv` testbenches.
+3. Select a project profile (`sample_sv_tb` demonstrates self-checking SV simulation, `--coverage` gutters, 4-state FSM diagram extraction, and 4-lane `Array Fold`; `complex_soc_switch` stresses 19 lazy scopes, structs, and dense logic clustering).
+4. Click **Elaborate & Lint** (`☑`) to inspect the schematic immediately—or click **Run Simulation** (`▶`) to run `pyuvm`, `cocotb`, or Pure SV (`--binary`), overlay coverage/heatmaps, and open VaporView.
 
-See [examples/README.md](examples/README.md) for architecture details on all three sample designs.
+See [examples/README.md](examples/README.md) for architecture details on all four sample designs.
 
 ---
 
@@ -151,6 +151,9 @@ Open VS Code Settings (`Ctrl+,`) and search for **`silleypoint`**:
 | `silleypoint.traceDepth` | `0` | Limit Verilator waveform trace hierarchy depth (`0` = unlimited). |
 | `silleypoint.traceMaxArray` | `0` | Limit maximum unpacked array elements traced (`0` = default). |
 | `silleypoint.enableTiming` | `false` | Pass `--timing` for delay-containing SystemVerilog (`#`, `wait`, `fork`). |
+| `silleypoint.defaultSimMode` | `"auto"` | Default testbench runner mode (`"auto"`, `"python"`, or `"sv_binary"`). |
+| `silleypoint.enableCoverage` | `false` | Collect Verilator line/toggle/branch coverage (`--coverage`) and overlay results. |
+| `silleypoint.coverageGutter` | `true` | Highlight covered/uncovered RTL lines directly in VS Code editor gutters. |
 
 ---
 
@@ -164,7 +167,8 @@ SilleyPoint/
 │   ├── README.md                      # Walkthrough of sample designs & testbenches
 │   ├── sample_fifo_uvm/               # Parameterized Sync FIFO + pyuvm scoreboard verification
 │   ├── sample_axi_router/             # Dual-lane AXI-Stream Router + package + SV interface + FSM arbiter
-│   └── complex_soc_switch/            # Multi-lane SoC stress benchmark (generates, structs, non-ANSI .v, dense LUT)
+│   ├── complex_soc_switch/            # Multi-lane SoC stress benchmark (generates, structs, non-ANSI .v, dense LUT)
+│   └── sample_sv_tb/                  # Pure SystemVerilog --binary + --coverage arbiter, FSM & Array Fold example
 ├── extension/
 │   ├── media/                         # Webview UI (HTML/JS/CSS), codicons, ELK bundle & PNG/SVG icons
 │   ├── resources/
@@ -182,9 +186,8 @@ SilleyPoint/
 
 ## Roadmap (Toward RTL-to-GDS)
 
-SilleyPoint `v0.2` focuses on full-scale RTL netlist extraction, scalable worker-backed schematics, interactive cone debugging, and VaporView fidelity. Planned milestones include:
+SilleyPoint `v0.3` delivers Pure SystemVerilog (`verilator --binary`) simulation, Verilator `--coverage` overlays & editor gutters, interactive FSM state diagrams, generate-array folding, AST hazard badges, and bidirectional VaporView integration. Planned milestones include:
 
-- **v0.3**: Pure SystemVerilog self-checking testbench execution (`verilator --binary`) without requiring Python, plus Verilator toggle/line coverage badges right in the Schematic tree.
 - **v0.4**: Yosys synthesis & pre-PnR gate-level schematic preview inside the Workbench tab.
 - **v0.5**: OpenLane / OpenROAD RTL-to-GDSII run profiles, PPA metrics tracking, and timing critical-path visualization.
 

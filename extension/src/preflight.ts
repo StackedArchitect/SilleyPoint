@@ -14,6 +14,80 @@ import { wslToHostPath } from "./wslBridge";
 const PROFILE_FILENAME = ".silleypoint.json";
 const LEGACY_PROFILE_FILENAME = ".verif_runner.json";
 
+export function resolveEffectiveSimTarget(
+  config: SimulationConfig,
+  modules: ModuleInfo[],
+  svTbCandidates: string[] = []
+): {
+  runnerMode: "python" | "sv_binary";
+  compileTopModule: string;
+  svTbTopModule: string;
+} {
+  const nonPkg = modules.filter((m) => m.kind !== "package");
+  const modNames = new Set(nonPkg.map((m) => m.name));
+  const detectedSvTbs =
+    svTbCandidates.length > 0
+      ? svTbCandidates
+      : nonPkg.filter((m) => m.isTestbench).map((m) => m.name);
+
+  const activeIsSvTb = Boolean(
+    config.topModule && nonPkg.some((m) => m.name === config.topModule && m.isTestbench)
+  );
+
+  const pickSvTb = (): string => {
+    if (config.svTbTopModule && modNames.has(config.svTbTopModule)) {
+      return config.svTbTopModule;
+    }
+    if (detectedSvTbs.length > 0) {
+      const topLinked = config.topModule
+        ? detectedSvTbs.find((tbName) => {
+            const m = nonPkg.find((x) => x.name === tbName);
+            return m?.instantiatedModules?.includes(config.topModule);
+          })
+        : undefined;
+      return topLinked || detectedSvTbs[0];
+    }
+    if (activeIsSvTb) {
+      return config.topModule || "";
+    }
+    return "";
+  };
+
+  if (config.simMode === "python") {
+    return {
+      runnerMode: "python",
+      compileTopModule: config.topModule || "",
+      svTbTopModule: config.svTbTopModule || "",
+    };
+  }
+
+  if (config.simMode === "sv_binary") {
+    const svTb = pickSvTb();
+    return {
+      runnerMode: "sv_binary",
+      compileTopModule: svTb,
+      svTbTopModule: svTb,
+    };
+  }
+
+  // Automatic detection: prefer Python (.py) when configured; switch to SV (--binary) when no .py is selected and an SV TB exists
+  const hasPyTb = Boolean(config.testFilePath && config.testFilePath.toLowerCase().endsWith(".py") && fs.existsSync(config.testFilePath));
+  if (!hasPyTb && (config.svTbTopModule || detectedSvTbs.length > 0 || activeIsSvTb)) {
+    const svTb = pickSvTb();
+    return {
+      runnerMode: "sv_binary",
+      compileTopModule: svTb,
+      svTbTopModule: svTb,
+    };
+  }
+
+  return {
+    runnerMode: "python",
+    compileTopModule: config.topModule || "",
+    svTbTopModule: detectedSvTbs[0] || "",
+  };
+}
+
 export function validateProjectConfig(
   config: SimulationConfig,
   scan: WorkspaceScanResult,
@@ -65,9 +139,14 @@ export function validateProjectConfig(
       )
     );
   }
+  const effTarget = resolveEffectiveSimTarget(config, allCheckedModules);
+  const effectiveCompileTop =
+    mode === "sim" && effTarget.runnerMode === "sv_binary"
+      ? effTarget.compileTopModule
+      : config.topModule;
   const activeCompileFiles =
-    config.pruneUninstantiated !== false && config.topModule
-      ? computeReachableCompileFiles(config.topModule, config.rtlFiles, allCheckedModules).reachableFiles
+    config.pruneUninstantiated !== false && effectiveCompileTop
+      ? computeReachableCompileFiles(effectiveCompileTop, config.rtlFiles, allCheckedModules).reachableFiles
       : config.rtlFiles;
   const compileSet = new Set(activeCompileFiles.map((f) => path.normalize(f).toLowerCase()));
   const selectedModules = allCheckedModules.filter((m) =>
@@ -91,8 +170,9 @@ export function validateProjectConfig(
   }
 
   // Check top module presence
+  const checkTop = effectiveCompileTop || config.topModule;
   const topCandidates = selectedModules.filter((m) => m.kind === "module");
-  if (!config.topModule) {
+  if (!checkTop) {
     issues.push({
       id: "no-top",
       severity: "error",
@@ -100,11 +180,11 @@ export function validateProjectConfig(
       quickFixId: topCandidates.length > 0 ? "autoSelectTop" : undefined,
       quickFixLabel: topCandidates.length > 0 ? `Use ${topCandidates[0].name}` : undefined,
     });
-  } else if (selectedModules.length > 0 && !selectedModules.some((m) => m.name === config.topModule && m.kind !== "package")) {
+  } else if (selectedModules.length > 0 && !selectedModules.some((m) => m.name === checkTop && m.kind !== "package")) {
     issues.push({
       id: "top-missing",
       severity: "error",
-      message: `Top Module '${config.topModule}' was not found in the currently checked RTL files.`,
+      message: `Top Module '${checkTop}' was not found in the currently checked RTL files.`,
       detail:
         topCandidates.length > 0
           ? `Available modules: ${topCandidates.map((m) => m.name).join(", ")}`
@@ -162,8 +242,8 @@ export function validateProjectConfig(
     }
   }
 
-  // Check missing --timing when RTL uses #delays / wait / fork
-  if (!config.timing && selectedModules.some((m) => m.hasTimingConstructs)) {
+  // Check missing --timing when RTL uses #delays / wait / fork (auto-handled in sv_binary via --timing)
+  if (!config.timing && effTarget.runnerMode !== "sv_binary" && selectedModules.some((m) => m.hasTimingConstructs)) {
     issues.push({
       id: "needs-timing",
       severity: "warning",
@@ -212,14 +292,25 @@ export function validateProjectConfig(
 
   // Testbench checks for simulation mode
   if (mode === "sim") {
-    if (!config.testFilePath) {
+    if (effTarget.runnerMode === "sv_binary") {
+      if (!effTarget.compileTopModule) {
+        issues.push({
+          id: "no-sv-tb",
+          severity: "error",
+          message: "No SystemVerilog testbench top module selected for verilator --binary.",
+          detail: "Select an SV testbench module or click Generate SV TB to create one from your DUT ports.",
+          quickFixId: config.topModule ? "generateSvTb" : "uploadFiles",
+          quickFixLabel: config.topModule ? "Generate SV TB" : "Upload SV TB",
+        });
+      }
+    } else if (!config.testFilePath) {
       issues.push({
         id: "no-tb",
         severity: "error",
-        message: "No Python testbench (.py) is selected.",
-        detail: "Upload a .py testbench, select one in Testbenches, or generate a starter pyuvm/cocotb testbench.",
+        message: "No Python (.py) or SystemVerilog testbench is selected.",
+        detail: "Upload a .py / .sv testbench, switch Runner to SystemVerilog (--binary), or generate a starter TB.",
         quickFixId: scan.testFiles.length === 0 ? "uploadTb" : "generateTb",
-        quickFixLabel: scan.testFiles.length === 0 ? "Upload TB (.py)" : "Generate TB",
+        quickFixLabel: scan.testFiles.length === 0 ? "Upload TB (.py/.sv)" : "Generate TB",
       });
     } else if (!fs.existsSync(config.testFilePath)) {
       issues.push({
@@ -259,7 +350,7 @@ export function parseVerilatorDiagnostics(
 ): DiagnosticEntry[] {
   const diags: DiagnosticEntry[] = [];
   const seen = new Set<string>();
-  const verilatorRe = /^%(Error|Warning)(?:-([A-Z0-9_]+))?:\s+(.+?):(\d+):(?:(\d+):)?\s*(.+)$/;
+  const verilatorRe = /^(?:\[\d+\]\s+)?%(Error|Warning)(?:-([A-Z0-9_]+))?:\s+(.+?):(\d+):(?:(\d+):)?\s*(.+)$/;
   const pyTraceRe = /^\s*File\s+"([^"]+\.py)",\s+line\s+(\d+)(?:,\s+in\s+(.+))?$/;
   const pyErrLineRe = /^(?:[A-Za-z_][\w.]*(?:Error|Exception)|AssertionError|Failed)\b.*$/;
 
@@ -400,6 +491,11 @@ export function saveProfileFile(profileDir: string, config: SimulationConfig): s
   };
   const portable = {
     topModule: config.topModule,
+    topModuleAuto: config.topModuleAuto,
+    pruneUninstantiated: config.pruneUninstantiated,
+    simMode: config.simMode,
+    svTbTopModule: config.svTbTopModule,
+    enableCoverage: config.enableCoverage,
     rtlFiles: config.rtlFiles.map(toRel),
     includeDirs: config.includeDirs.map(toRel),
     libDirs: (config.libDirs || []).map(toRel),

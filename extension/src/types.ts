@@ -1,4 +1,5 @@
 export type TraceFormat = "fst" | "vcd" | "none";
+export type SimRunnerMode = "auto" | "python" | "sv_binary";
 
 export type PipelineStage =
   | "idle"
@@ -38,6 +39,8 @@ export interface ModuleInfo {
   importedPackages?: string[];
   includes?: string[];
   hasTimingConstructs?: boolean;
+  isTestbench?: boolean;
+  hasDumpfile?: boolean;
 }
 
 export interface RtlTreeNode {
@@ -49,6 +52,7 @@ export interface RtlTreeNode {
   line: number;
   missing?: boolean;
   recursive?: boolean;
+  isTestbench?: boolean;
   children: RtlTreeNode[];
 }
 
@@ -56,6 +60,7 @@ export interface RtlHierarchyAnalysis {
   detectedTopModule: string;
   activeTopModule: string;
   candidateRoots: string[];
+  svTestbenchModules?: string[];
   roots: RtlTreeNode[];
   unresolvedModules: string[];
   reachableFiles?: string[];
@@ -102,7 +107,15 @@ export interface ValidationIssue {
   severity: "error" | "warning";
   message: string;
   detail?: string;
-  quickFixId?: "enableTiming" | "generateTb" | "rescan" | "uploadFiles" | "uploadTb" | "addIncludeDir" | "autoSelectTop";
+  quickFixId?:
+    | "enableTiming"
+    | "generateTb"
+    | "generateSvTb"
+    | "rescan"
+    | "uploadFiles"
+    | "uploadTb"
+    | "addIncludeDir"
+    | "autoSelectTop";
   quickFixLabel?: string;
 }
 
@@ -119,6 +132,8 @@ export interface DoctorReport {
   checkedAt: string;
   verilator_ok: boolean;
   verilator_version: string;
+  verilator_binary_ok?: boolean;
+  coverage_ok?: boolean;
   python_ok: boolean;
   python_version: string;
   cocotb_ok: boolean;
@@ -144,6 +159,9 @@ export interface SimulationConfig {
   topModule: string;
   topModuleAuto?: boolean;
   pruneUninstantiated?: boolean;
+  simMode?: SimRunnerMode;
+  svTbTopModule?: string;
+  enableCoverage?: boolean;
   testFilePath: string;
   pythonDirs?: string[];
   testcase: string;
@@ -185,7 +203,45 @@ export interface HierarchyNode {
   line: number;
   signal_count?: number;
   active_signals?: number;
+  line_cov_pct?: number;
+  toggle_cov_pct?: number;
   children: HierarchyNode[];
+}
+
+export interface FsmStateInfo {
+  name: string;
+  encoding: string;
+  line?: number;
+}
+
+export interface FsmTransition {
+  from_state: string;
+  to_state: string;
+  condition?: string;
+  line: number;
+  is_reset?: boolean;
+}
+
+export interface FsmGraph {
+  state_var: string;
+  instance_path: string;
+  states: FsmStateInfo[];
+  transitions: FsmTransition[];
+}
+
+export interface SchematicHazard {
+  kind: "latch" | "multi_driver" | "undriven" | "lint" | "dead_logic";
+  message: string;
+  file_path?: string;
+  line?: number;
+}
+
+export interface ClusterMemberInfo {
+  label: string;
+  kind: string;
+  line: number;
+  writes: string[];
+  reads: string[];
 }
 
 export interface SchematicPin {
@@ -226,6 +282,16 @@ export interface SchematicNode {
   clock_domain?: string;
   reset_domain?: string;
   collapsed_count?: number;
+  array_group?: string;
+  array_count?: number;
+  array_members?: Array<{ instance_name: string; scope_id: string; line: number }>;
+  cluster_members?: ClusterMemberInfo[];
+  fsm_graph?: FsmGraph;
+  hazards?: SchematicHazard[];
+  cov_pct?: number;
+  cov_hits?: number;
+  cov_total?: number;
+  expr_summary?: string;
   pins: SchematicPin[];
 }
 
@@ -305,6 +371,50 @@ export interface RunDiffSummary {
   }>;
 }
 
+export interface FileCoverageInfo {
+  file_path: string;
+  line_hits: number[];
+  line_misses: number[];
+  line_pct: number;
+  toggle_covered: number;
+  toggle_total: number;
+  toggle_pct: number;
+  branch_covered: number;
+  branch_total: number;
+}
+
+export interface ModuleCoverageInfo {
+  module_name: string;
+  line_covered: number;
+  line_total: number;
+  line_pct: number;
+  toggle_covered: number;
+  toggle_total: number;
+  toggle_pct: number;
+}
+
+export interface CoverageReport {
+  line_pct: number;
+  line_covered: number;
+  line_total: number;
+  toggle_pct: number;
+  toggle_covered: number;
+  toggle_total: number;
+  branch_pct: number;
+  branch_covered: number;
+  branch_total: number;
+  files: FileCoverageInfo[];
+  modules: ModuleCoverageInfo[];
+}
+
+export interface QuickSearchEntry {
+  kind: "MOD" | "IF" | "BLK" | "NET";
+  label: string;
+  detail: string;
+  scope_id: string;
+  focus_query: string;
+}
+
 export interface DesignAnalysis {
   top_module: string;
   mode?: "simulation" | "elaborate" | "waveform";
@@ -319,6 +429,8 @@ export interface DesignAnalysis {
   scope_manifest?: Record<string, ScopeManifestEntry>;
   schematics: Record<string, SchematicScope>;
   relevant_nets: RelevantNet[];
+  quick_index?: QuickSearchEntry[];
+  coverage?: CoverageReport | null;
   run_diff?: RunDiffSummary | null;
   analysisDirHost?: string;
 }
@@ -346,12 +458,14 @@ export interface VaporViewSyncInfo {
 
 export interface SimulationResult {
   mode?: "sim" | "elaborate";
+  simRunner?: "python" | "sv_binary";
   passed: boolean;
   exitCode: number;
   durationSec: number;
   waveformPath?: string;
   vaporviewSessionPath?: string;
   resultsXmlPath?: string;
+  coverageDatPath?: string;
   analysis?: DesignAnalysis | null;
   testResults: TestCaseResult[];
   diagnostics?: DiagnosticEntry[];

@@ -1,4 +1,5 @@
 use crate::ast::{normalize_verilator_ident, AstModule, ParsedDesignAst, VarAccess, VarDir};
+use crate::coverage::ParsedCoverage;
 use crate::waveform::WaveSignalInfo;
 use serde::Serialize;
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet, VecDeque};
@@ -14,7 +15,62 @@ pub struct HierarchyNode {
     pub line: u32,
     pub signal_count: usize,
     pub active_signals: usize,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub line_cov_pct: Option<f64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub toggle_cov_pct: Option<f64>,
     pub children: Vec<HierarchyNode>,
+}
+
+#[derive(Debug, Clone, Serialize)]
+pub struct FsmStateInfo {
+    pub name: String,
+    pub encoding: String,
+    pub line: u32,
+}
+
+#[derive(Debug, Clone, Serialize)]
+pub struct FsmTransition {
+    pub from_state: String,
+    pub to_state: String,
+    #[serde(skip_serializing_if = "String::is_empty")]
+    pub condition: String,
+    pub line: u32,
+    pub is_reset: bool,
+}
+
+#[derive(Debug, Clone, Serialize)]
+pub struct FsmGraph {
+    pub state_var: String,
+    pub instance_path: String,
+    pub states: Vec<FsmStateInfo>,
+    pub transitions: Vec<FsmTransition>,
+}
+
+#[derive(Debug, Clone, Serialize)]
+pub struct SchematicHazard {
+    pub kind: String,
+    pub message: String,
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub file_path: String,
+    #[serde(default, skip_serializing_if = "is_zero_u32")]
+    pub line: u32,
+}
+
+#[derive(Debug, Clone, Serialize)]
+pub struct ClusterMemberInfo {
+    pub label: String,
+    pub kind: String,
+    pub line: u32,
+    pub writes: Vec<String>,
+    pub reads: Vec<String>,
+}
+
+#[derive(Debug, Clone, Serialize)]
+pub struct ArrayMemberInfo {
+    pub instance_name: String,
+    pub scope_id: String,
+    pub line: u32,
 }
 
 fn is_zero_u32(v: &u32) -> bool {
@@ -58,6 +114,26 @@ pub struct SchematicNode {
     pub reset_domain: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub collapsed_count: Option<usize>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub array_group: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub array_count: Option<usize>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub array_members: Option<Vec<ArrayMemberInfo>>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub cluster_members: Option<Vec<ClusterMemberInfo>>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub fsm_graph: Option<FsmGraph>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub hazards: Vec<SchematicHazard>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub cov_pct: Option<f64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub cov_hits: Option<usize>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub cov_total: Option<usize>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub expr_summary: Option<String>,
     pub pins: Vec<SchematicPin>,
 }
 
@@ -645,6 +721,16 @@ fn build_interface_scope_schematic(
             clock_domain: clk_domains.iter().next().cloned(),
             reset_domain: None,
             collapsed_count: None,
+            array_group: None,
+            array_count: None,
+            array_members: None,
+            cluster_members: None,
+            fsm_graph: None,
+            hazards: Vec::new(),
+            cov_pct: None,
+            cov_hits: None,
+            cov_total: None,
+            expr_summary: None,
             pins: mod_in_pins,
         });
     }
@@ -660,6 +746,16 @@ fn build_interface_scope_schematic(
             clock_domain: clk_domains.iter().next().cloned(),
             reset_domain: None,
             collapsed_count: None,
+            array_group: None,
+            array_count: None,
+            array_members: None,
+            cluster_members: None,
+            fsm_graph: None,
+            hazards: Vec::new(),
+            cov_pct: None,
+            cov_hits: None,
+            cov_total: None,
+            expr_summary: None,
             pins: sig_pins,
         });
     }
@@ -848,10 +944,53 @@ fn build_logic_block_node(
         }
     });
 
+    let fsm_graph = blk.fsm_graph.as_ref().map(|fg| {
+        let (state_ip, _) =
+            resolve_wave_match(scope_id, &fg.state_var, wave_lookup, wave_by_short);
+        FsmGraph {
+            state_var: fg.state_var.clone(),
+            instance_path: state_ip,
+            states: fg
+                .states
+                .iter()
+                .map(|(nm, enc)| FsmStateInfo {
+                    name: nm.clone(),
+                    encoding: enc.clone(),
+                    line: blk.line,
+                })
+                .collect(),
+            transitions: fg
+                .transitions
+                .iter()
+                .map(|t| FsmTransition {
+                    from_state: t.from_state.clone(),
+                    to_state: t.to_state.clone(),
+                    condition: t.condition.clone(),
+                    line: if t.line > 0 { t.line } else { blk.line },
+                    is_reset: t.is_reset,
+                })
+                .collect(),
+        }
+    });
+
+    let mut hazards = Vec::new();
+    if node_type == "always_latch" {
+        hazards.push(SchematicHazard {
+            kind: "latch".to_string(),
+            message: "Inferred latch (incomplete conditional assignment)".to_string(),
+            file_path: blk.file_path.clone(),
+            line: blk.line,
+        });
+    }
+
     let mut node = SchematicNode {
         id: nid,
         label,
-        subtitle: format!("line {}", blk.line),
+        subtitle: if let Some(ref ex) = blk.expr_summary {
+            format!("L{} · {}", blk.line, ex)
+        } else {
+            format!("line {}", blk.line)
+        },
         node_type: node_type.to_string(),
         target_scope_id: None,
         file_path: if blk.file_path.is_empty() {
@@ -863,6 +1002,16 @@ fn build_logic_block_node(
         clock_domain,
         reset_domain,
         collapsed_count: None,
+        array_group: None,
+        array_count: None,
+        array_members: None,
+        cluster_members: None,
+        fsm_graph,
+        hazards,
+        cov_pct: None,
+        cov_hits: None,
+        cov_total: None,
+        expr_summary: blk.expr_summary.clone(),
         pins,
     };
     annotate_pin_bundles(&mut node, ast_mod);
@@ -1021,6 +1170,26 @@ fn build_clustered_logic_nodes(
                 String::new()
             };
 
+            let mut members_info = Vec::with_capacity(chunk.len());
+            for (bi, blk) in chunk.iter().enumerate() {
+                let w_names: Vec<String> = blk.writes.iter().map(|w| w.scoped_net_name()).collect();
+                let r_names: Vec<String> = blk.reads.iter().map(|r| r.scoped_net_name()).collect();
+                let m_lbl = if let Some(ref ex) = blk.expr_summary {
+                    ex.clone()
+                } else if !w_names.is_empty() {
+                    format!("{}: {}", blk.kind, w_names.iter().take(2).cloned().collect::<Vec<_>>().join(", "))
+                } else {
+                    format!("{} #{}", blk.kind, bi + 1)
+                };
+                members_info.push(ClusterMemberInfo {
+                    label: m_lbl,
+                    kind: blk.kind.clone(),
+                    line: blk.line,
+                    writes: w_names,
+                    reads: r_names,
+                });
+            }
+
             let mut node = SchematicNode {
                 id: nid,
                 label: if preview.is_empty() {
@@ -1036,6 +1205,16 @@ fn build_clustered_logic_nodes(
                 clock_domain: cl_clks.iter().next().cloned(),
                 reset_domain: cl_rsts.iter().next().cloned(),
                 collapsed_count: Some(chunk.len()),
+                array_group: None,
+                array_count: None,
+                array_members: None,
+                cluster_members: Some(members_info),
+                fsm_graph: None,
+                hazards: Vec::new(),
+                cov_pct: None,
+                cov_hits: None,
+                cov_total: None,
+                expr_summary: None,
                 pins,
             };
             annotate_pin_bundles(&mut node, ast_mod);
@@ -1045,12 +1224,49 @@ fn build_clustered_logic_nodes(
     result
 }
 
+fn normalize_array_pattern(inst_name: &str, mod_label: &str) -> Option<String> {
+    if !inst_name.contains('[') {
+        return None;
+    }
+    let mut norm = String::with_capacity(inst_name.len());
+    let mut chars = inst_name.chars().peekable();
+    let mut had_index = false;
+    while let Some(c) = chars.next() {
+        if c == '[' {
+            let mut inner = String::new();
+            while let Some(&nc) = chars.peek() {
+                chars.next();
+                if nc == ']' {
+                    break;
+                }
+                inner.push(nc);
+            }
+            if !inner.is_empty() && inner.chars().all(|d| d.is_ascii_digit()) {
+                norm.push_str("[*]");
+                had_index = true;
+            } else {
+                norm.push('[');
+                norm.push_str(&inner);
+                norm.push(']');
+            }
+        } else {
+            norm.push(c);
+        }
+    }
+    if had_index {
+        Some(format!("{norm}|{mod_label}"))
+    } else {
+        None
+    }
+}
+
 pub fn build_scope_schematic(
     scope_id: &str,
     ast_mod: &AstModule,
     ast: &ParsedDesignAst,
     wave_lookup: &HashMap<String, &WaveSignalInfo>,
     wave_by_short: &HashMap<String, &WaveSignalInfo>,
+    coverage: Option<&ParsedCoverage>,
 ) -> SchematicScope {
     if ast_mod.is_interface {
         return build_interface_scope_schematic(scope_id, ast_mod, wave_lookup, wave_by_short);
@@ -1175,13 +1391,42 @@ pub fn build_scope_schematic(
             clock_domain: scope_clock_domains.iter().next().cloned(),
             reset_domain: None,
             collapsed_count: None,
+            array_group: None,
+            array_count: None,
+            array_members: None,
+            cluster_members: None,
+            fsm_graph: None,
+            hazards: Vec::new(),
+            cov_pct: None,
+            cov_hits: None,
+            cov_total: None,
+            expr_summary: None,
             pins: input_pins,
         };
         annotate_pin_bundles(&mut n, ast_mod);
         nodes.push(n);
     }
 
-    // 2. Submodule & Interface instances
+    // 2. Submodule & Interface instances (with normalized generate-array grouping metadata)
+    let mut array_buckets: HashMap<String, Vec<ArrayMemberInfo>> = HashMap::new();
+    for cell in &ast_mod.cells {
+        let child_mod = ast.modules_by_addr.get(&cell.mod_addr).or_else(|| {
+            ast.modules_by_name
+                .get(&cell.mod_name)
+                .and_then(|a| ast.modules_by_addr.get(a))
+        });
+        let target_label = child_mod
+            .map(|m| m.orig_name.clone())
+            .unwrap_or_else(|| cell.mod_name.clone());
+        if let Some(pat) = normalize_array_pattern(&cell.inst_name, &target_label) {
+            array_buckets.entry(pat).or_default().push(ArrayMemberInfo {
+                instance_name: cell.inst_name.clone(),
+                scope_id: format!("{scope_id}.{}", cell.inst_name),
+                line: cell.line,
+            });
+        }
+    }
+    let mut attached_array_members: HashSet<String> = HashSet::new();
     for cell in &ast_mod.cells {
         let cell_node_id = format!("cell_{}", cell.inst_name);
         let child_scope_id = format!("{scope_id}.{}", cell.inst_name);
@@ -1346,6 +1591,27 @@ pub fn build_scope_schematic(
         let target_label = child_mod
             .map(|m| m.orig_name.clone())
             .unwrap_or_else(|| cell.mod_name.clone());
+        let arr_pat = normalize_array_pattern(&cell.inst_name, &target_label);
+        let (array_group, array_count, array_members) = match arr_pat {
+            Some(ref pat) => {
+                if let Some(members) = array_buckets.get(pat) {
+                    if members.len() >= 3 {
+                        let first_time = attached_array_members.insert(pat.clone());
+                        (
+                            Some(pat.clone()),
+                            Some(members.len()),
+                            if first_time { Some(members.clone()) } else { None },
+                        )
+                    } else {
+                        (None, None, None)
+                    }
+                } else {
+                    (None, None, None)
+                }
+            }
+            None => (None, None, None),
+        };
+        let child_cov = coverage.and_then(|cov| cov.scope_metrics(&child_scope_id, &target_label).0);
 
         let mut cell_node = SchematicNode {
             id: cell_node_id,
@@ -1370,6 +1636,16 @@ pub fn build_scope_schematic(
             clock_domain: cell_clk,
             reset_domain: cell_rst,
             collapsed_count: None,
+            array_group,
+            array_count,
+            array_members,
+            cluster_members: None,
+            fsm_graph: None,
+            hazards: Vec::new(),
+            cov_pct: child_cov,
+            cov_hits: None,
+            cov_total: None,
+            expr_summary: None,
             pins: cell_pins,
         };
         annotate_pin_bundles(&mut cell_node, ast_mod);
@@ -1586,6 +1862,26 @@ pub fn build_scope_schematic(
             String::new()
         };
 
+        let mut comb_members = Vec::with_capacity(cluster.len());
+        for (bi, blk) in cluster.iter().enumerate() {
+            let w_names: Vec<String> = blk.writes.iter().map(|w| w.scoped_net_name()).collect();
+            let r_names: Vec<String> = blk.reads.iter().map(|r| r.scoped_net_name()).collect();
+            let m_lbl = blk.expr_summary.clone().unwrap_or_else(|| {
+                if !w_names.is_empty() {
+                    format!("assign {}", w_names.iter().take(2).cloned().collect::<Vec<_>>().join(", "))
+                } else {
+                    format!("assign #{}", bi + 1)
+                }
+            });
+            comb_members.push(ClusterMemberInfo {
+                label: m_lbl,
+                kind: blk.kind.clone(),
+                line: blk.line,
+                writes: w_names,
+                reads: r_names,
+            });
+        }
+
         let mut node = SchematicNode {
             id: nid,
             label: format!("Comb: {}{}", preview.join(", "), suffix),
@@ -1597,6 +1893,16 @@ pub fn build_scope_schematic(
             clock_domain: None,
             reset_domain: None,
             collapsed_count: None,
+            array_group: None,
+            array_count: None,
+            array_members: None,
+            cluster_members: if comb_members.len() > 1 { Some(comb_members) } else { None },
+            fsm_graph: None,
+            hazards: Vec::new(),
+            cov_pct: None,
+            cov_hits: None,
+            cov_total: None,
+            expr_summary: cluster.first().and_then(|b| b.expr_summary.clone()),
             pins,
         };
         annotate_pin_bundles(&mut node, ast_mod);
@@ -1615,6 +1921,16 @@ pub fn build_scope_schematic(
             clock_domain: scope_clock_domains.iter().next().cloned(),
             reset_domain: None,
             collapsed_count: None,
+            array_group: None,
+            array_count: None,
+            array_members: None,
+            cluster_members: None,
+            fsm_graph: None,
+            hazards: Vec::new(),
+            cov_pct: None,
+            cov_hits: None,
+            cov_total: None,
+            expr_summary: None,
             pins: output_pins,
         };
         annotate_pin_bundles(&mut n, ast_mod);
@@ -1819,9 +2135,102 @@ pub fn build_scope_schematic(
         }
     }
 
-    for node in &nodes {
+    for node in &mut nodes {
         for p in &node.pins {
             max_toggle = max_toggle.max(p.toggle_count);
+        }
+        // Propagate block-level line coverage onto non-container RTL blocks
+        if let Some(cov) = coverage {
+            if node.cov_pct.is_none()
+                && !matches!(node.node_type.as_str(), "port_in" | "port_out" | "submodule" | "interface")
+            {
+                let span = if node.node_type == "fsm" { 20 } else { 8 };
+                if let Some((hits, tot, pct)) = cov.block_line_coverage(&node.file_path, node.line, span) {
+                    node.cov_hits = Some(hits);
+                    node.cov_total = Some(tot);
+                    node.cov_pct = Some(pct);
+                }
+            }
+        }
+    }
+
+    // Annotate multi-driver & undriven AST hazards directly onto schematic blocks
+    let mut inbound_ports_by_node: HashMap<String, HashSet<String>> = HashMap::new();
+    for e in &edges {
+        inbound_ports_by_node
+            .entry(e.target_node.clone())
+            .or_default()
+            .insert(e.target_port.clone());
+    }
+    let mut multi_driver_nodes: HashMap<String, Vec<String>> = HashMap::new();
+    for (net_key, eps) in &drivers {
+        if split_base_and_slice(net_key).1.is_some() {
+            continue;
+        }
+        let distinct_nodes: BTreeSet<&str> = eps.iter().map(|ep| ep.node_id.as_str()).collect();
+        if distinct_nodes.len() > 1 {
+            for nid in distinct_nodes {
+                multi_driver_nodes
+                    .entry(nid.to_string())
+                    .or_default()
+                    .push(net_key.clone());
+            }
+        }
+    }
+
+    let has_wave = !wave_lookup.is_empty();
+    for node in &mut nodes {
+        if node.node_type == "port_in" || node.node_type == "interface" {
+            continue;
+        }
+        if let Some(md_nets) = multi_driver_nodes.get(&node.id) {
+            for net in md_nets.iter().take(2) {
+                node.hazards.push(SchematicHazard {
+                    kind: "multi_driver".to_string(),
+                    message: format!("Multiple drivers on net '{net}'"),
+                    file_path: node.file_path.clone(),
+                    line: node.line,
+                });
+            }
+        }
+        if !ast_mod.always_blocks.is_empty() {
+            let driven_ports = inbound_ports_by_node.get(&node.id);
+            let mut undriven_cnt = 0usize;
+            for p in &node.pins {
+                if p.direction == "in"
+                    && p.tie_off.is_none()
+                    && p.kind != "clock"
+                    && p.kind != "reset"
+                    && !driven_ports.map(|s| s.contains(&p.port_id)).unwrap_or(false)
+                {
+                    undriven_cnt += 1;
+                    if undriven_cnt <= 2 {
+                        node.hazards.push(SchematicHazard {
+                            kind: "undriven".to_string(),
+                            message: format!("Undriven input '{}'", p.name),
+                            file_path: p.file_path.clone(),
+                            line: p.line,
+                        });
+                    }
+                }
+            }
+        }
+        if has_wave
+            && !matches!(node.node_type.as_str(), "port_in" | "port_out" | "initial")
+        {
+            let non_clk_outs: Vec<&SchematicPin> = node
+                .pins
+                .iter()
+                .filter(|p| p.direction == "out" && p.kind != "clock" && p.kind != "reset")
+                .collect();
+            if !non_clk_outs.is_empty() && non_clk_outs.iter().all(|p| p.toggle_count == 0) {
+                node.hazards.push(SchematicHazard {
+                    kind: "dead_logic".to_string(),
+                    message: "Zero-toggle output block (unexercised logic)".to_string(),
+                    file_path: node.file_path.clone(),
+                    line: node.line,
+                });
+            }
         }
     }
 
@@ -1847,6 +2256,7 @@ pub fn build_scope_schematic(
 pub fn build_schematic_bundle(
     ast: &ParsedDesignAst,
     wave_signals: &[WaveSignalInfo],
+    coverage: Option<&ParsedCoverage>,
 ) -> (Option<HierarchyNode>, BTreeMap<String, SchematicScope>) {
     let mut wave_lookup: HashMap<String, &WaveSignalInfo> = HashMap::new();
     let mut wave_by_short: HashMap<String, &WaveSignalInfo> = HashMap::new();
@@ -1887,11 +2297,12 @@ pub fn build_schematic_bundle(
         wave_lookup: &HashMap<String, &WaveSignalInfo>,
         wave_by_short: &HashMap<String, &WaveSignalInfo>,
         sig_counts_by_scope: &HashMap<String, (usize, usize)>,
+        coverage: Option<&ParsedCoverage>,
         scopes: &mut BTreeMap<String, SchematicScope>,
         active_mod_stack: &mut HashSet<String>,
         depth: u32,
     ) -> HierarchyNode {
-        let sc = build_scope_schematic(scope_id, ast_mod, ast, wave_lookup, wave_by_short);
+        let sc = build_scope_schematic(scope_id, ast_mod, ast, wave_lookup, wave_by_short, coverage);
         scopes.insert(scope_id.to_string(), sc);
 
         let mut children = Vec::new();
@@ -1912,6 +2323,7 @@ pub fn build_schematic_bundle(
                         wave_lookup,
                         wave_by_short,
                         sig_counts_by_scope,
+                        coverage,
                         scopes,
                         active_mod_stack,
                         depth + 1,
@@ -1928,6 +2340,9 @@ pub fn build_schematic_bundle(
             .count();
         let (wf_sig_count, active_signals) =
             sig_counts_by_scope.get(scope_id).copied().unwrap_or((0, 0));
+        let (line_cov_pct, toggle_cov_pct) = coverage
+            .map(|c| c.scope_metrics(scope_id, &ast_mod.orig_name))
+            .unwrap_or((None, None));
 
         HierarchyNode {
             instance_name: inst_name.to_string(),
@@ -1939,6 +2354,8 @@ pub fn build_schematic_bundle(
             line: ast_mod.line,
             signal_count: wf_sig_count.max(ast_sig_count),
             active_signals,
+            line_cov_pct,
+            toggle_cov_pct,
             children,
         }
     }
@@ -1951,6 +2368,7 @@ pub fn build_schematic_bundle(
         &wave_lookup,
         &wave_by_short,
         &sig_counts_by_scope,
+        coverage,
         &mut scopes,
         &mut active_mod_stack,
         0,

@@ -108,3 +108,46 @@ jobs:
           EOF
           /tmp/verif_venv/bin/python extension/resources/run_sim.py /tmp/ci_doctor.json
           ./extension/rust/verif-analyzer/target/release/verif-analyzer --version
+      - name: Verify Pure-SV (--binary + --coverage) E2E Smoke Check
+        run: |
+          if verilator --help | grep -q -- '--binary'; then
+            WORK="$(pwd)/examples/sample_sv_tb"
+            OUT="/tmp/sp_ci_sv_out"
+            mkdir -p "$OUT"
+            cat > /tmp/ci_sv_e2e.json <<EOF
+          {
+            "mode": "sim",
+            "sim_runner": "sv_binary",
+            "enable_coverage": true,
+            "top_module": "packet_arb_dut",
+            "compile_top_module": "tb_packet_arb",
+            "sv_tb_top_module": "tb_packet_arb",
+            "rtl_files": [
+              "$WORK/rtl/lane_counter.sv",
+              "$WORK/rtl/packet_arb_dut.sv",
+              "$WORK/tb/tb_packet_arb.sv"
+            ],
+            "include_dirs": [],
+            "lib_dirs": [],
+            "lib_exts": [".v", ".sv"],
+            "defines": [],
+            "parameters": [],
+            "trace_format": "fst",
+            "trace_structs": true,
+            "timing": true,
+            "timescale": "1ns/1ps",
+            "sim_build_dir": "$OUT/sim_build",
+            "out_dir": "$OUT",
+            "analyzer_bin": "$(pwd)/extension/rust/verif-analyzer/target/release/verif-analyzer",
+            "clean_build": true
+          }
+          EOF
+            /tmp/verif_venv/bin/python extension/resources/run_sim.py /tmp/ci_sv_e2e.json
+            test -s "$OUT/dump.fst"
+            test -s "$OUT/coverage.dat"
+            test -s "$OUT/results.xml"
+            test -s "$OUT/analysis.json"
+            python3 -c "import json; d=json.load(open('$OUT/analysis.json')); assert d['coverage']['line_total'] > 0; print('CI SV E2E coverage:', d['coverage']['line_pct'])"
+          else
+            echo "Skipping --binary check on older apt Verilator"
+          fi

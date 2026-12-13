@@ -16,6 +16,42 @@ export interface SchematicPin {
   bundle_label?: string;
 }
 
+export interface FsmStateInfo {
+  name: string;
+  encoding: string;
+  line?: number;
+}
+
+export interface FsmTransition {
+  from_state: string;
+  to_state: string;
+  condition?: string;
+  line: number;
+  is_reset?: boolean;
+}
+
+export interface FsmGraph {
+  state_var: string;
+  instance_path: string;
+  states: FsmStateInfo[];
+  transitions: FsmTransition[];
+}
+
+export interface SchematicHazard {
+  kind: "latch" | "multi_driver" | "undriven" | "lint" | "dead_logic";
+  message: string;
+  file_path?: string;
+  line?: number;
+}
+
+export interface ClusterMemberInfo {
+  label: string;
+  kind: string;
+  line: number;
+  writes: string[];
+  reads: string[];
+}
+
 export interface SchematicNode {
   id: string;
   label: string;
@@ -39,6 +75,16 @@ export interface SchematicNode {
   clock_domain?: string;
   reset_domain?: string;
   collapsed_count?: number;
+  array_group?: string;
+  array_count?: number;
+  array_members?: Array<{ instance_name: string; scope_id: string; line: number }>;
+  cluster_members?: ClusterMemberInfo[];
+  fsm_graph?: FsmGraph;
+  hazards?: SchematicHazard[];
+  cov_pct?: number;
+  cov_hits?: number;
+  cov_total?: number;
+  expr_summary?: string;
   pins: SchematicPin[];
 }
 
@@ -87,6 +133,12 @@ export interface SchematicSelection {
   toggleCount?: number;
   width?: number;
   liveValue?: string;
+  covPct?: number;
+  hazardsCount?: number;
+  hasFsm?: boolean;
+  hasCluster?: boolean;
+  hasArrayMembers?: boolean;
+  nodeRef?: SchematicNode;
 }
 
 export interface ConeFilter {
@@ -103,6 +155,8 @@ export interface RenderOptions {
   hideClkRst: boolean;
   clkRstStubs?: boolean;
   collapseBundles?: boolean;
+  collapseArrays?: boolean;
+  coverageOverlay?: boolean;
   searchQuery: string;
   heatmap: boolean;
   showLiveValues: boolean;
@@ -116,6 +170,8 @@ export interface ControllerCallbacks {
   onAddNet: (instancePath: string, kind: string) => void;
   onOpenLocation?: (filePath: string, line: number) => void;
   onConeChange?: (cone: ConeFilter | null) => void;
+  onOpenFsm?: (node: SchematicNode) => void;
+  onInspectCluster?: (node: SchematicNode) => void;
 }
 
 interface Point {
@@ -482,6 +538,8 @@ export class SchematicController {
     hideClkRst: false,
     clkRstStubs: false,
     collapseBundles: true,
+    collapseArrays: true,
+    coverageOverlay: false,
     searchQuery: "",
     heatmap: false,
     showLiveValues: true,
@@ -491,7 +549,13 @@ export class SchematicController {
   private activeCone: ConeFilter | null = null;
   private pendingPathSource: { nodeId: string; label: string } | null = null;
   private expandedBundles = new Set<string>();
+  private expandedArrays = new Set<string>();
   private collapsedPortMembers = new Map<string, string[]>();
+  private foldedArrayMembers = new Map<string, Array<{ instance_name: string; scope_id: string; line: number }>>();
+  private mmDragging = false;
+  private mmPanHandler: ((ev: MouseEvent) => void) | null = null;
+  private winMouseMoveHandler: ((ev: MouseEvent) => void) | null = null;
+  private winMouseUpHandler: (() => void) | null = null;
 
   private graphWidth = 600;
   private graphHeight = 400;
@@ -526,6 +590,15 @@ export class SchematicController {
     this.resizeObserver = null;
     this.themeObserver?.disconnect();
     this.themeObserver = null;
+    if (this.winMouseMoveHandler && typeof window !== "undefined") {
+      window.removeEventListener("mousemove", this.winMouseMoveHandler);
+      this.winMouseMoveHandler = null;
+    }
+    if (this.winMouseUpHandler && typeof window !== "undefined") {
+      window.removeEventListener("mouseup", this.winMouseUpHandler);
+      this.winMouseUpHandler = null;
+    }
+    this.mmPanHandler = null;
     this.hideContextMenu();
     if (this.elkWorker) {
       try {
@@ -788,7 +861,8 @@ export class SchematicController {
     if (this.activeCone) {
       working = computeConeSubgraph(working.nodes, working.edges, this.activeCone);
     }
-    const bundled = this.applyBundleFolding(working.nodes, working.edges, options);
+    const arrayed = this.applyArrayFolding(working.nodes, working.edges, options);
+    const bundled = this.applyBundleFolding(arrayed.nodes, arrayed.edges, options);
 
     if (bundled.nodes.length === 0) {
       this.clear("No schematic nodes match the active filter in this module.");
@@ -817,6 +891,109 @@ export class SchematicController {
     } else {
       this.fitView();
     }
+  }
+
+  private applyArrayFolding(
+    rawNodes: SchematicNode[],
+    rawEdges: SchematicEdge[],
+    options: RenderOptions
+  ): { nodes: SchematicNode[]; edges: SchematicEdge[] } {
+    this.foldedArrayMembers.clear();
+    if (options.collapseArrays === false) {
+      return { nodes: rawNodes, edges: rawEdges };
+    }
+
+    const buckets = new Map<string, SchematicNode[]>();
+    for (const n of rawNodes) {
+      if (n.array_group && !this.expandedArrays.has(n.array_group)) {
+        const arr = buckets.get(n.array_group) || [];
+        arr.push(n);
+        buckets.set(n.array_group, arr);
+      }
+    }
+
+    const activeFoldGroups = new Set<string>();
+    for (const [gk, arr] of buckets.entries()) {
+      if (arr.length >= 3) {
+        activeFoldGroups.add(gk);
+      }
+    }
+    if (activeFoldGroups.size === 0) {
+      return { nodes: rawNodes, edges: rawEdges };
+    }
+
+    const nodeRemap = new Map<string, string>();
+    const portRemap = new Map<string, string>();
+    const emittedGroups = new Set<string>();
+    const nodes: SchematicNode[] = [];
+
+    for (const n of rawNodes) {
+      if (!n.array_group || !activeFoldGroups.has(n.array_group)) {
+        nodes.push(n);
+        continue;
+      }
+      const groupNodes = buckets.get(n.array_group)!;
+      const rep = groupNodes[0];
+      nodeRemap.set(n.id, rep.id);
+      if (n.id !== rep.id) {
+        for (const p of n.pins) {
+          portRemap.set(`${n.id}|${p.port_id}`, p.port_id);
+        }
+        continue;
+      }
+      if (!emittedGroups.add(n.array_group)) continue;
+
+      const allMembers =
+        rep.array_members ||
+        groupNodes.map((gn) => ({
+          instance_name: gn.label,
+          scope_id: gn.target_scope_id || gn.id,
+          line: gn.line,
+        }));
+      this.foldedArrayMembers.set(rep.id, allMembers);
+
+      const patDisplay = n.array_group.split("|")[0].replace("[*]", `[0..${groupNodes.length - 1}]`);
+      const modTag = n.array_group.split("|")[1] || rep.subtitle;
+      const maxTog = groupNodes.reduce(
+        (m, gn) => Math.max(m, ...gn.pins.map((p) => p.toggle_count || 0)),
+        0
+      );
+      const foldedPins = rep.pins.map((p) => ({
+        ...p,
+        toggle_count: Math.max(p.toggle_count, maxTog > 0 ? p.toggle_count : 0),
+      }));
+
+      nodes.push({
+        ...rep,
+        label: `${patDisplay} ×${groupNodes.length}`,
+        subtitle: `${modTag} · folded gen array`,
+        collapsed_count: groupNodes.length,
+        array_members: allMembers,
+        pins: foldedPins,
+      });
+    }
+
+    const edges: SchematicEdge[] = [];
+    const seenEdge = new Set<string>();
+    for (const e of rawEdges) {
+      const srcNode = nodeRemap.get(e.source_node) || e.source_node;
+      const dstNode = nodeRemap.get(e.target_node) || e.target_node;
+      if (srcNode === dstNode) continue;
+      const srcPort = portRemap.get(`${e.source_node}|${e.source_port}`) || e.source_port;
+      const dstPort = portRemap.get(`${e.target_node}|${e.target_port}`) || e.target_port;
+      const dk = `${srcNode}|${srcPort}|${dstNode}|${dstPort}`;
+      if (seenEdge.has(dk)) continue;
+      seenEdge.add(dk);
+      edges.push({
+        ...e,
+        source_node: srcNode,
+        source_port: srcPort,
+        target_node: dstNode,
+        target_port: dstPort,
+      });
+    }
+
+    return { nodes, edges };
   }
 
   private applyBundleFolding(
@@ -1423,14 +1600,23 @@ export class SchematicController {
     const badgeSpec = NODE_BADGE_MAP[node.node_type] || NODE_BADGE_MAP.cont_assign;
     const badgeAccent = palette.isLight ? badgeSpec.lightAccent : badgeSpec.accent;
     const badgeTag =
-      node.node_type === "logic_cluster" && node.collapsed_count
+      node.array_group && node.collapsed_count
+        ? `ARR×${node.collapsed_count}`
+        : node.node_type === "logic_cluster" && node.collapsed_count
         ? `${badgeSpec.tag}×${node.collapsed_count}`
         : badgeSpec.tag;
     const maxPinToggle = node.pins.reduce((m, p) => Math.max(m, p.toggle_count || 0), 0);
     const heatTier = options.heatmap ? computeHeatTier(maxPinToggle, maxToggle) : 0;
+    const hasCov = Boolean(options.coverageOverlay && typeof node.cov_pct === "number");
+    const covClass = hasCov
+      ? (node.cov_pct! >= 90 ? " node-cov-hi" : node.cov_pct! >= 60 ? " node-cov-mid" : " node-cov-low")
+      : "";
+    const hazList = Array.isArray(node.hazards) ? node.hazards : [];
+    const hasSeriousHaz = hazList.some((hz) => hz.kind === "latch" || hz.kind === "multi_driver");
+    const hasFsm = Boolean(node.node_type === "fsm" && node.fsm_graph);
 
     const g = svgEl("g", {
-      class: `schem-node node-type-${node.node_type}${options.heatmap ? ` node-heat-${heatTier}` : ""}`,
+      class: `schem-node node-type-${node.node_type}${options.heatmap ? ` node-heat-${heatTier}` : ""}${covClass}${hasSeriousHaz ? " node-has-hazard" : ""}`,
       transform: `translate(${x.toFixed(1)}, ${y.toFixed(1)})`,
       "data-node-id": node.id,
     });
@@ -1480,18 +1666,118 @@ export class SchematicController {
     g.appendChild(badgeRect);
     g.appendChild(badgeText);
 
-    // Optional right-aligned Clock/Reset Domain Pill when clkRstStubs enabled
+    // Optional right-aligned pills: Coverage %, Hazard (!), FSM Graph, or Clk/Rst Domain
     let titleAvailPx = w - badgeW - 22;
+    let rightOffset = 6;
+    if (hazList.length > 0 && node.node_type !== "port_in" && node.node_type !== "port_out") {
+      const hzTxt = `!${hazList.length}`;
+      const hzW = hzTxt.length * 5.6 + 8;
+      const hzColor = hasSeriousHaz ? "#ef4444" : "#f59e0b";
+      if (w - rightOffset - hzW > badgeW + 52) {
+        const hzRect = svgEl("rect", {
+          x: w - rightOffset - hzW,
+          y: 6,
+          width: hzW,
+          height: 13,
+          rx: 3,
+          fill: hzColor,
+          "fill-opacity": "0.22",
+          stroke: hzColor,
+          "stroke-width": "0.8",
+        });
+        const hzText = svgEl("text", {
+          x: w - rightOffset - hzW * 0.5,
+          y: 15,
+          "text-anchor": "middle",
+          fill: hzColor,
+          class: "schem-node-badge-text",
+        });
+        hzText.textContent = hzTxt;
+        const tip = svgEl("title");
+        tip.textContent = hazList.map((hz) => `${hz.kind.toUpperCase()}: ${hz.message}`).join("\n");
+        hzRect.appendChild(tip);
+        g.appendChild(hzRect);
+        g.appendChild(hzText);
+        rightOffset += hzW + 4;
+        titleAvailPx -= hzW + 4;
+      }
+    }
+    if (hasCov && node.node_type !== "port_in" && node.node_type !== "port_out") {
+      const covPct = Math.round(node.cov_pct!);
+      const covTxt = `${covPct}%`;
+      const covW = covTxt.length * 5.4 + 8;
+      const covCol = covPct >= 90 ? "#22c55e" : covPct >= 60 ? "#f59e0b" : "#ef4444";
+      if (w - rightOffset - covW > badgeW + 52) {
+        const cRect = svgEl("rect", {
+          x: w - rightOffset - covW,
+          y: 6,
+          width: covW,
+          height: 13,
+          rx: 3,
+          fill: covCol,
+          "fill-opacity": "0.2",
+          stroke: covCol,
+          "stroke-width": "0.8",
+        });
+        const cText = svgEl("text", {
+          x: w - rightOffset - covW * 0.5,
+          y: 15,
+          "text-anchor": "middle",
+          fill: covCol,
+          class: "schem-node-badge-text",
+        });
+        cText.textContent = covTxt;
+        g.appendChild(cRect);
+        g.appendChild(cText);
+        rightOffset += covW + 4;
+        titleAvailPx -= covW + 4;
+      }
+    }
+    if (hasFsm && node.fsm_graph && w - rightOffset - 36 > badgeW + 52) {
+      const fTxt = `${node.fsm_graph.states.length}ST`;
+      const fW = fTxt.length * 5.4 + 8;
+      const fRect = svgEl("rect", {
+        x: w - rightOffset - fW,
+        y: 6,
+        width: fW,
+        height: 13,
+        rx: 3,
+        fill: "#c084fc",
+        "fill-opacity": "0.18",
+        stroke: "#c084fc",
+        "stroke-width": "0.75",
+      });
+      const fText = svgEl("text", {
+        x: w - rightOffset - fW * 0.5,
+        y: 15,
+        "text-anchor": "middle",
+        fill: "#c084fc",
+        class: "schem-node-badge-text",
+      });
+      fText.textContent = fTxt;
+      fRect.style.cursor = "pointer";
+      fText.style.cursor = "pointer";
+      const openFsm = (ev: Event) => {
+        ev.stopPropagation();
+        this.callbacks.onOpenFsm?.(node);
+      };
+      fRect.addEventListener("click", openFsm);
+      fText.addEventListener("click", openFsm);
+      g.appendChild(fRect);
+      g.appendChild(fText);
+      rightOffset += fW + 4;
+      titleAvailPx -= fW + 4;
+    }
     if (options.clkRstStubs && (node.clock_domain || node.reset_domain) && node.node_type !== "port_in" && node.node_type !== "port_out") {
       const domLabel = [node.clock_domain ? `CLK:${node.clock_domain}` : "", node.reset_domain ? `RST:${node.reset_domain}` : ""]
         .filter(Boolean)
         .join(" ");
       const shortDom = truncateText(domLabel, 14);
       const domW = shortDom.length * 5.2 + 8;
-      if (w - domW > badgeW + 60) {
+      if (w - rightOffset - domW > badgeW + 52) {
         titleAvailPx -= domW + 6;
         const domRect = svgEl("rect", {
-          x: w - domW - 6,
+          x: w - rightOffset - domW,
           y: 6,
           width: domW,
           height: 13,
@@ -1502,7 +1788,7 @@ export class SchematicController {
           "stroke-width": "0.7",
         });
         const domText = svgEl("text", {
-          x: w - domW * 0.5 - 6,
+          x: w - rightOffset - domW * 0.5,
           y: 15,
           "text-anchor": "middle",
           fill: palette.edgeColors.clock,
@@ -1552,6 +1838,13 @@ export class SchematicController {
           class: "schem-pin-dot",
         });
         g.appendChild(sq);
+      } else if (!isOut && pin.kind === "clock" && (node.node_type === "always_ff" || node.node_type === "fsm" || node.node_type === "submodule")) {
+        const tri = svgEl("polygon", {
+          points: `${px - 1},${py - 4} ${px + 6},${py} ${px - 1},${py + 4}`,
+          fill: pinColor,
+          class: "schem-pin-dot",
+        });
+        g.appendChild(tri);
       } else {
         const dot = svgEl("circle", {
           cx: px,
@@ -1766,6 +2059,26 @@ export class SchematicController {
         },
       });
     }
+    if (node.array_group) {
+      const ag = node.array_group;
+      const isExpanded = this.expandedArrays.has(ag);
+      items.push({
+        label: isExpanded ? "Fold Gen Array Stack" : `Expand Gen Array (×${node.array_count || "all"})`,
+        action: () => this.toggleArrayGroup(ag),
+      });
+    }
+    if (Array.isArray(node.cluster_members) && node.cluster_members.length > 0 && this.callbacks.onInspectCluster) {
+      items.push({
+        label: `Inspect Cluster Blocks (${node.cluster_members.length})`,
+        action: () => this.callbacks.onInspectCluster?.(node),
+      });
+    }
+    if (node.fsm_graph && this.callbacks.onOpenFsm) {
+      items.push({
+        label: `View FSM State Diagram (${node.fsm_graph.states.length} states)`,
+        action: () => this.callbacks.onOpenFsm?.(node),
+      });
+    }
     if (pin?.file_path && pin.line && this.callbacks.onOpenLocation) {
       const f = pin.file_path;
       const l = pin.line;
@@ -1970,18 +2283,12 @@ export class SchematicController {
       this.ty = ch * 0.5 - gy * this.scale;
       this.applyTransform();
     };
+    this.mmPanHandler = panFromEvent;
 
-    let mmDrag = false;
     wrap.addEventListener("mousedown", (ev) => {
       ev.stopPropagation();
-      mmDrag = true;
+      this.mmDragging = true;
       panFromEvent(ev);
-    });
-    window.addEventListener("mousemove", (ev) => {
-      if (mmDrag) panFromEvent(ev);
-    });
-    window.addEventListener("mouseup", () => {
-      mmDrag = false;
     });
 
     this.container.appendChild(wrap);
@@ -2074,6 +2381,18 @@ export class SchematicController {
     }
   }
 
+  public toggleArrayGroup(arrayGroup: string): void {
+    if (!arrayGroup) return;
+    if (this.expandedArrays.has(arrayGroup)) {
+      this.expandedArrays.delete(arrayGroup);
+    } else {
+      this.expandedArrays.add(arrayGroup);
+    }
+    if (this.currentScope) {
+      void this.renderScope(this.currentScope, { ...this.currentOptions, preserveTransform: true });
+    }
+  }
+
   private selectNode(node: SchematicNode): void {
     this.clearSelection();
     this.selectedKey = { kind: "node", id: node.id };
@@ -2081,15 +2400,26 @@ export class SchematicController {
     meta?.el.classList.add("is-selected");
 
     const scopeId = this.currentScope?.scope_id || "";
+    const hazSuffix =
+      node.hazards && node.hazards.length > 0
+        ? ` | ! ${node.hazards.map((h) => h.message).join("; ")}`
+        : "";
+    const covSuffix = typeof node.cov_pct === "number" ? ` | Cov ${node.cov_pct.toFixed(0)}%` : "";
     this.callbacks.onSelect({
       kind: "node",
       scopeId,
       nodeId: node.id,
       label: node.label,
-      subtitle: node.subtitle || node.node_type,
+      subtitle: `${node.subtitle || node.node_type}${covSuffix}${hazSuffix}`,
       targetScopeId: node.target_scope_id,
       filePath: node.file_path,
       line: node.line,
+      covPct: node.cov_pct,
+      hazardsCount: node.hazards?.length || 0,
+      hasFsm: Boolean(node.fsm_graph),
+      hasCluster: Boolean(node.cluster_members && node.cluster_members.length > 0),
+      hasArrayMembers: Boolean(node.array_group),
+      nodeRef: node,
     });
   }
 
@@ -2163,18 +2493,23 @@ export class SchematicController {
       this.container.classList.add("is-panning");
     });
 
-    window.addEventListener("mousemove", (ev) => {
+    this.winMouseMoveHandler = (ev: MouseEvent) => {
+      if (this.mmDragging && this.mmPanHandler) {
+        this.mmPanHandler(ev);
+      }
       if (!this.isPanning) return;
       this.tx = this.panOrigX + (ev.clientX - this.panStartX);
       this.ty = this.panOrigY + (ev.clientY - this.panStartY);
       this.applyTransform();
-    });
-
-    window.addEventListener("mouseup", () => {
+    };
+    this.winMouseUpHandler = () => {
+      this.mmDragging = false;
       if (!this.isPanning) return;
       this.isPanning = false;
       this.container.classList.remove("is-panning");
-    });
+    };
+    window.addEventListener("mousemove", this.winMouseMoveHandler);
+    window.addEventListener("mouseup", this.winMouseUpHandler);
 
     this.container.addEventListener(
       "wheel",
@@ -2275,6 +2610,10 @@ export class SchematicController {
       .node-type-always_latch .schem-node-rect { fill: #fef2f2; stroke: #dc2626; }
       .node-type-logic_cluster .schem-node-rect { fill: #f5f3ff; stroke: #6d28d9; }
       .node-type-cont_assign .schem-node-rect { fill: #f8fafc; stroke: #64748b; }
+      .schem-node.node-cov-hi .schem-node-rect { stroke: #16a34a; stroke-width: 1.9; fill: #f0fdf4; }
+      .schem-node.node-cov-mid .schem-node-rect { stroke: #d97706; stroke-width: 1.9; fill: #fffbeb; }
+      .schem-node.node-cov-low .schem-node-rect { stroke: #dc2626; stroke-width: 1.9; fill: #fef2f2; }
+      .schem-node.node-has-hazard .schem-node-rect { stroke-dasharray: 4 2; }
       .schem-node-header { fill: rgba(15,23,42,0.045); }
       .schem-node-badge-text { font-family: monospace; font-size: 8.5px; font-weight: 700; }
       .schem-node-title { fill: #0f172a; font-family: sans-serif; font-size: 11px; font-weight: 600; }
@@ -2299,6 +2638,10 @@ export class SchematicController {
       .node-type-always_latch .schem-node-rect { fill: #33191d; stroke: #f87171; }
       .node-type-logic_cluster .schem-node-rect { fill: #221d36; stroke: #a78bfa; }
       .node-type-cont_assign .schem-node-rect { fill: #1c222b; stroke: #64748b; }
+      .schem-node.node-cov-hi .schem-node-rect { stroke: #22c55e; stroke-width: 1.9; fill: #12291c; }
+      .schem-node.node-cov-mid .schem-node-rect { stroke: #f59e0b; stroke-width: 1.9; fill: #292211; }
+      .schem-node.node-cov-low .schem-node-rect { stroke: #ef4444; stroke-width: 1.9; fill: #2b1416; }
+      .schem-node.node-has-hazard .schem-node-rect { stroke-dasharray: 4 2; }
       .schem-node-header { fill: rgba(255,255,255,0.04); }
       .schem-node-badge-text { font-family: monospace; font-size: 8.5px; font-weight: 700; }
       .schem-node-title { fill: #e2e8f0; font-family: sans-serif; font-size: 11px; font-weight: 600; }

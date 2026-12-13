@@ -1,6 +1,6 @@
 # SilleyPoint Example Projects
 
-All three designs under `examples/` are self-contained and ready to elaborate or simulate directly inside **SilleyPoint** with zero manual terminal setup.
+All four designs under `examples/` are self-contained and ready to elaborate or simulate directly inside **SilleyPoint** with zero manual terminal setup.
 
 ## 1. `sample_axi_router/` — Dual-Lane AXI-Stream Router
 
@@ -36,8 +36,20 @@ Built to exercise **SilleyPoint v0.2** scaling and netlist extraction features e
   - Nested `generate for` / `generate if` lanes (19 total hierarchy scopes) and nested `.f` filelist ([`files.f`](complex_soc_switch/files.f) -> [`rtl/files_rtl.f`](complex_soc_switch/rtl/files_rtl.f))
 - **Verification**: [`tb/test_complex_soc_switch.py`](complex_soc_switch/tb/test_complex_soc_switch.py) (`cocotb` packet routing, backpressure & scoreboard stress)
 
+## 4. `sample_sv_tb/` — Pure SystemVerilog Self-Checking Arbiter (`--binary` + Coverage)
+
+Showcases **SilleyPoint v0.3** native Pure SystemVerilog (`verilator --binary`) simulation alongside FSM extraction, parameterized generate array folding (`Array Fold`), and Verilator line/toggle coverage.
+
+- **DUT Top Module**: `packet_arb_dut` ([`rtl/packet_arb_dut.sv`](sample_sv_tb/rtl/packet_arb_dut.sv))
+- **SV Testbench Top**: `tb_packet_arb` ([`tb/tb_packet_arb.sv`](sample_sv_tb/tb/tb_packet_arb.sv))
+- **Sources & Features Exercised**:
+  - `rtl/packet_arb_dut.sv` — 4-state `arb_state_t` FSM (including an intentionally unvisited `ST_ERR` recovery branch to highlight red/green editor coverage gutters) + round-robin priority arbiter
+  - `rtl/lane_counter.sv` — parameterized `gen_lane[0..3]` counter array demonstrating **Array Fold** collapsing
+  - `tb/tb_packet_arb.sv` — self-checking SystemVerilog testbench omitting `$dumpfile` to demonstrate automatic `SP_TRACE_FILE` FST waveform capture
+  - `.silleypoint.json` — preconfigured with `"simMode": "sv_binary"` and `"enableCoverage": true`
+
 ## Running the Examples
 
 1. Open `SilleyPoint/examples/` in VS Code (or click **Load Demo** right inside the SilleyPoint Setup panel).
-2. Switch between `sample_axi_router`, `sample_fifo_uvm`, and `complex_soc_switch` using the **Project Profile** selector.
-3. Click **Elaborate & Lint** to inspect the schematic immediately, or **Run Simulation** to run `cocotb` / `pyuvm`, extract toggle heatmaps, and open VaporView.
+2. Switch between `sample_axi_router`, `sample_fifo_uvm`, `complex_soc_switch`, and `sample_sv_tb` using the **Project Profile** selector.
+3. Click **Elaborate & Lint** to inspect the schematic immediately, or **Run Simulation** to run `cocotb`, `pyuvm`, or `verilator --binary`, overlay toggle/coverage metrics, and open VaporView.

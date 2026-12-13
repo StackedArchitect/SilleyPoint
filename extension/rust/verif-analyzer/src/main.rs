@@ -1,4 +1,5 @@
 mod ast;
+mod coverage;
 mod diff;
 mod relevance;
 mod schematic;
@@ -7,12 +8,13 @@ mod waveform;
 
 use clap::Parser;
 use serde::Serialize;
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, HashMap};
 use std::fs;
 use std::path::PathBuf;
 use std::time::Instant;
 
 use ast::parse_verilator_json;
+use coverage::{parse_coverage_file, CoverageReport};
 use diff::{compute_run_diff, RunDiffSummary};
 use relevance::{rank_relevant_nets, RelevantNet};
 use schematic::{build_schematic_bundle, HierarchyNode, SchematicScope, ScopeManifestEntry};
@@ -34,6 +36,8 @@ struct Args {
     #[arg(long)]
     vaporview_session: Option<PathBuf>,
     #[arg(long)]
+    cov: Option<PathBuf>,
+    #[arg(long)]
     prev: Option<PathBuf>,
     #[arg(long, default_value = "")]
     top: String,
@@ -41,6 +45,15 @@ struct Args {
     out: PathBuf,
     #[arg(long, default_value_t = 40)]
     max_signals: usize,
+}
+
+#[derive(Serialize)]
+struct QuickSearchEntry {
+    kind: String,
+    label: String,
+    detail: String,
+    scope_id: String,
+    focus_query: String,
 }
 
 #[derive(Serialize)]
@@ -58,6 +71,8 @@ struct AnalysisOutput {
     scope_manifest: BTreeMap<String, ScopeManifestEntry>,
     schematics: BTreeMap<String, SchematicScope>,
     relevant_nets: Vec<RelevantNet>,
+    quick_index: Vec<QuickSearchEntry>,
+    coverage: Option<CoverageReport>,
     run_diff: Option<RunDiffSummary>,
 }
 
@@ -193,8 +208,21 @@ fn main() -> Result<(), String> {
         .map(|s| s.signals.as_slice())
         .unwrap_or(&[]);
 
+    let empty_files: HashMap<String, String> = HashMap::new();
+    let file_aliases = parsed_ast.as_ref().map(|a| &a.files).unwrap_or(&empty_files);
+    let parsed_cov = match &args.cov {
+        Some(cov_path) if cov_path.exists() => match parse_coverage_file(cov_path, file_aliases) {
+            Ok(c) => Some(c),
+            Err(err) => {
+                eprintln!("[ANALYZER] Warning: {err}");
+                None
+            }
+        },
+        _ => None,
+    };
+
     let (hierarchy, schematics) = if let Some(ref ast) = parsed_ast {
-        build_schematic_bundle(ast, wave_signals)
+        build_schematic_bundle(ast, wave_signals, parsed_cov.as_ref())
     } else {
         (None, BTreeMap::new())
     };
@@ -257,6 +285,35 @@ fn main() -> Result<(), String> {
     .to_string();
 
     let total_scopes = schematics.len();
+    let mut quick_index = Vec::new();
+    const MAX_QUICK_INDEX: usize = 2500;
+    for (sid, sc) in &schematics {
+        if quick_index.len() >= MAX_QUICK_INDEX {
+            break;
+        }
+        quick_index.push(QuickSearchEntry {
+            kind: if sc.is_interface { "IF" } else { "MOD" }.to_string(),
+            label: sid.clone(),
+            detail: format!("{} ({} blocks)", sc.orig_name, sc.nodes.len()),
+            scope_id: sid.clone(),
+            focus_query: String::new(),
+        });
+        for n in &sc.nodes {
+            if quick_index.len() >= MAX_QUICK_INDEX {
+                break;
+            }
+            if n.node_type == "port_in" || n.node_type == "port_out" {
+                continue;
+            }
+            quick_index.push(QuickSearchEntry {
+                kind: "BLK".to_string(),
+                label: n.label.clone(),
+                detail: format!("{} in {sid}", n.node_type),
+                scope_id: sid.clone(),
+                focus_query: n.id.clone(),
+            });
+        }
+    }
     let (scope_manifest, inlined_schematics) =
         package_scopes_for_output(&args.out, &top_module, schematics)?;
 
@@ -276,6 +333,8 @@ fn main() -> Result<(), String> {
         scope_manifest,
         schematics: inlined_schematics,
         relevant_nets,
+        quick_index,
+        coverage: parsed_cov.map(|c| c.report),
         run_diff,
     };
 
@@ -526,7 +585,7 @@ mod tests {
         let tie_pin = leaf_cell.pins.iter().find(|p| p.pin_name == "tie").unwrap();
         assert_eq!(tie_pin.tie_off.as_ref().unwrap().value, "1'b0");
 
-        let (_hier, scopes) = build_schematic_bundle(&ast, &[]);
+        let (_hier, scopes) = build_schematic_bundle(&ast, &[], None);
         let top_sc = scopes.get("top").unwrap();
         assert!(top_sc.clustered_blocks > 0);
         // Whole vector -> sliced reader wire connects cleanly
@@ -551,6 +610,92 @@ mod tests {
         assert_eq!(manifest.len(), 20);
         assert_eq!(inlined.len(), 16);
         assert!(tmp_dir.join("scopes").join("s_0000.json").exists());
+
+        let _ = fs::remove_dir_all(&tmp_dir);
+    }
+
+    #[test]
+    fn test_sentreep_fsm_extraction_hazards_and_array_grouping() {
+        use std::time::{SystemTime, UNIX_EPOCH};
+        let stamp = SystemTime::now().duration_since(UNIX_EPOCH).unwrap().as_nanos();
+        let tmp_dir = std::env::temp_dir().join(format!("sp_rust_fsm_{stamp}"));
+        fs::create_dir_all(&tmp_dir).unwrap();
+
+        let tree_path = tmp_dir.join("tree.json");
+        let meta_path = tmp_dir.join("meta.json");
+        let meta_json = r#"{"files":{"f1":{"realpath":"/proj/fsm.sv"}}}"#;
+
+        let mut stmts = vec![
+            serde_json::json!({"type":"VAR","addr":"v_clk","name":"clk","dtypep":"d1","direction":"INPUT","isPrimaryIO":true,"loc":"f1,1:1"}),
+            serde_json::json!({"type":"VAR","addr":"v_rst","name":"rst_n","dtypep":"d1","direction":"INPUT","isPrimaryIO":true,"loc":"f1,1:10"}),
+            serde_json::json!({"type":"VAR","addr":"v_go","name":"go","dtypep":"d1","direction":"INPUT","isPrimaryIO":true,"loc":"f1,1:20"}),
+            serde_json::json!({"type":"VAR","addr":"v_st","name":"st_q","dtypep":"d_enum","direction":"NONE","loc":"f1,3:1"}),
+            serde_json::json!({
+                "type":"ALWAYS","keyword":"always_ff","loc":"f1,5:1",
+                "sentreep":[{"type":"SENTREE","sensesp":[
+                    {"type":"SENITEM","edgeType":"POS","sensp":[{"type":"VARREF","name":"clk","varp":"v_clk","access":"RD"}]},
+                    {"type":"SENITEM","edgeType":"NEG","sensp":[{"type":"VARREF","name":"rst_n","varp":"v_rst","access":"RD"}]}
+                ]}],
+                "stmtsp":[{
+                    "type":"IF","condp":[{"type":"NOT","lhsp":[{"type":"VARREF","name":"rst_n","varp":"v_rst","access":"RD"}]}],
+                    "thensp":[{"type":"ASSIGNDLY","loc":"f1,6:1","lhsp":[{"type":"VARREF","name":"st_q","varp":"v_st","access":"WR"}],"rhsp":[{"type":"CONST","name":"2'h0"}]}],
+                    "elsesp":[{
+                        "type":"CASE",
+                        "exprp":[{"type":"VARREF","name":"st_q","varp":"v_st","access":"RD"}],
+                        "itemsp":[
+                            {"type":"CASEITEM","condsp":[{"type":"CONST","name":"2'h0"}],
+                             "stmtsp":[{"type":"IF","condp":[{"type":"VARREF","name":"go","varp":"v_go","access":"RD"}],
+                                "thensp":[{"type":"ASSIGNDLY","loc":"f1,9:1","lhsp":[{"type":"VARREF","name":"st_q","varp":"v_st","access":"WR"}],"rhsp":[{"type":"CONST","name":"2'h1"}]}]}]},
+                            {"type":"CASEITEM","condsp":[{"type":"CONST","name":"2'h1"}],
+                             "stmtsp":[{"type":"ASSIGNDLY","loc":"f1,10:1","lhsp":[{"type":"VARREF","name":"st_q","varp":"v_st","access":"WR"}],"rhsp":[{"type":"CONST","name":"2'h0"}]}]}
+                        ]
+                    }]
+                }]
+            }),
+        ];
+        for i in 0..4 {
+            stmts.push(serde_json::json!({
+                "type":"GENBLOCK","name":format!("g_mon__BRA__{i}__KET__"),
+                "itemsp":[{"type":"CELL","name":"u_mon","modName":"leaf","modp":"m_leaf","loc":format!("f1,{}:1", 20+i),
+                    "pinsp":[{"name":"clk","exprp":[{"type":"VARREF","name":"clk","varp":"v_clk","access":"RD"}]}]}]
+            }));
+        }
+
+        let tree_json = serde_json::json!({
+            "miscsp":[{
+                "type":"TYPETABLE",
+                "typesp":[
+                    {"type":"BASICDTYPE","addr":"d1","name":"logic"},
+                    {"type":"BASICDTYPE","addr":"d2","name":"logic","range":"[1:0]"},
+                    {"type":"ENUMDTYPE","addr":"d_enum","name":"st_t","refDTypep":"d2","itemsp":[
+                        {"type":"ENUMITEM","name":"IDLE","valuep":[{"type":"CONST","name":"2'h0"}]},
+                        {"type":"ENUMITEM","name":"RUN","valuep":[{"type":"CONST","name":"2'h1"}]}
+                    ]}
+                ]
+            }],
+            "modulesp":[
+                {"type":"MODULE","addr":"m_leaf","name":"leaf","origName":"leaf","level":2,"loc":"f1,30:1","stmtsp":[{"type":"VAR","addr":"l_c","name":"clk","dtypep":"d1","direction":"INPUT","loc":"f1,30:1"}]},
+                {"type":"MODULE","addr":"m_top","name":"fsm_top","origName":"fsm_top","level":1,"loc":"f1,1:1","stmtsp":stmts}
+            ]
+        });
+
+        fs::write(&meta_path, meta_json).unwrap();
+        fs::write(&tree_path, serde_json::to_string(&tree_json).unwrap()).unwrap();
+        let ast = parse_verilator_json(&tree_path, &meta_path, "fsm_top").unwrap();
+        let top_mod = ast.modules_by_addr.get("m_top").unwrap();
+        let blk = &top_mod.always_blocks[0];
+        assert!(blk.reset_active_low, "NEG rst_n inside sentreep must set reset_active_low");
+        let fg = blk.fsm_graph.as_ref().expect("FSM graph must be extracted");
+        assert_eq!(fg.states.len(), 2);
+        assert!(fg.transitions.iter().any(|t| t.from_state == "IDLE" && t.to_state == "RUN" && t.condition == "go"));
+        assert!(fg.transitions.iter().any(|t| t.from_state == "RESET" && t.to_state == "IDLE" && t.is_reset));
+
+        let (_h, scopes) = build_schematic_bundle(&ast, &[], None);
+        let sc = scopes.get("fsm_top").unwrap();
+        let mon_nodes: Vec<_> = sc.nodes.iter().filter(|n| n.array_group.is_some()).collect();
+        assert_eq!(mon_nodes.len(), 4);
+        assert_eq!(mon_nodes[0].array_count, Some(4));
+        assert_eq!(mon_nodes[0].array_members.as_ref().unwrap().len(), 4);
 
         let _ = fs::remove_dir_all(&tmp_dir);
     }

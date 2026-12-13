@@ -2,6 +2,13 @@
 
 All notable changes to **SilleyPoint** are documented in this file.
 
+## [0.3.0] - 2026-12-10
+
+- **Pure SystemVerilog `--binary` Runner**: Auto-switches between Python (`.py` cocotb/pyuvm) and Pure SV (`verilator --binary --assert`) testbenches while keeping the DUT as Top Module, capturing `dump.fst` automatically via `SP_TRACE_FILE`, parsing `[PASS]`/`[FAIL]`/`$fatal` into Test Results, and generating starter `tb_<mod>.sv` benches.
+- **Verilator Coverage (`--coverage`)**: Full coverage pipeline in Rust (`verif-analyzer --cov`) with Schematic block overlays, Hierarchy Tree `%` badges, Console uncovered-line jump links, and toggleable green/red VS Code RTL editor gutters.
+- **FSM State Diagrams, Array Fold & Hazard Checks**: Extracts enum FSM state machines (highlighting `@cursor` live state), collapses `generate for` arrays (`Array Fold`), inspects `logic_cluster` equations, marks clock pins, and flags `latch` / `multi_driver` / `undriven` / `dead_logic` hazards.
+- **Bidirectional VaporView & Global `Ctrl+K`**: Clicking a signal in VaporView focuses it in the schematic (`onDidSelectSignal`), `Ctrl+K` indexes all lazy SoC scopes, header changes trigger rebuilds reliably, and Verilator 5.054 AST edge parsing is fixed.
+
 ## [0.2.2] - 2026-12-08
 
 - **Fast Non-Blocking Boot**: Eliminated blocking `wsl.exe` calls and synchronous directory walks during VS Code startup using async scanning, cached Health Doctor, and async WSL/Python resolution.
