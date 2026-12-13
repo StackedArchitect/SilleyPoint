@@ -4,7 +4,7 @@
   <p><strong>Zero-CLI RTL Simulation, Block Schematics, and Smart VaporView Waveforms inside VS Code</strong></p>
   <p>
     <a href="https://github.com/StackedArchitect/SilleyPoint/actions/workflows/ci.yml"><img src="https://img.shields.io/badge/CI-Rust%20%2B%20TypeScript-blue?style=flat-square" alt="CI Status" /></a>
-    <img src="https://img.shields.io/badge/version-0.3.1-teal?style=flat-square" alt="Version 0.3.1" />
+    <img src="https://img.shields.io/badge/version-0.4.0-teal?style=flat-square" alt="Version 0.4.0" />
     <img src="https://img.shields.io/badge/Verilator-%3E%3D5.020%20(5.054%20tested)-orange?style=flat-square" alt="Verilator" />
     <img src="https://img.shields.io/badge/cocotb%20%2B%20pyuvm%20%2B%20SV%20--binary-purple?style=flat-square" alt="cocotb pyuvm and SystemVerilog" />
     <img src="https://img.shields.io/badge/license-MIT-green?style=flat-square" alt="MIT License" />
@@ -27,9 +27,9 @@ Most RTL verification setups split your attention across three disconnected worl
 
 SilleyPoint closes that loop in one place:
 
-- **No CLI Required**: Manage RTL sources, `+incdir+`, `-D`/`-G` overrides, `.f` filelists, uploaded RTL & `.py`/`.sv` testbenches (cocotb, pyuvm, or Pure SystemVerilog `verilator --binary`), live auto-detected Top Module & submodule tree, and builds purely from the UI.
-- **No Empty Waveforms**: A compiled Rust binary (`verif-analyzer`, powered by `wellen` + `rayon`) scores your design's signals, parses Verilator `coverage.dat`, and loads VaporView grouped by *Clocks & Resets*, *Top Module*, *FSM & Control*, and *Submodules & Interfaces*—while keeping your hand-picked debug signals safe in a **Pinned / Manual** group across re-runs.
-- **No Blind Log Hunting**: View interactive ELK block schematics, interactive **FSM State Diagrams**, **Array Fold** stacks, AST hazard (`!`) badges, green/red editor **Coverage Gutters**, bidirectional **VaporView -> Schematic** selection (`onDidSelectSignal`), SVG/PNG export, and clickable `pyuvm`/SystemVerilog assertion Time-Jump links.
+- **No CLI Required**: Manage RTL sources, `+incdir+`, `-D`/`-G` overrides, `.f` filelists, uploaded RTL & `.py`/`.sv` testbenches (cocotb, pyuvm, or Pure SystemVerilog `verilator --binary --assert`), multi-seed / multi-parameter **Regression Matrices**, live auto-detected Top Module & submodule trees, and builds purely from the UI.
+- **No Empty Waveforms**: A compiled Rust binary (`verif-analyzer`, powered by `wellen` + `rayon`) scores your design's signals, parses & merges Verilator `coverage.dat` (including `covergroup` and SVA `cover property` metrics), and loads VaporView grouped by *Clocks & Resets*, *Top Module*, *FSM & Control*, and *Submodules & Interfaces*—while keeping your hand-picked debug signals safe in a **Pinned / Manual** group across re-runs.
+- **No Blind Log Hunting**: View interactive ELK block schematics with **Time-Scrubber** clock-edge playback, async ELK-routed **FSM State Diagrams** (with visit counts and entry timestamp jumps), **Cross-Hierarchy Traces**, **CDC** badges, **Structural Netlist Diffs** against pinned baselines, **Array Fold** stacks, AST hazard (`!`) badges, green/red/purple editor **Coverage & Coverpoint Gutters**, bidirectional **VaporView -> Schematic** selection (`onDidSelectSignal`), SVG/PNG export, and clickable `pyuvm`/SystemVerilog assertion Time-Jump links.
 
 ---
 
@@ -88,7 +88,8 @@ When verification fails, SilleyPoint surfaces everything needed to debug without
 
 - **Test Result Time-Jump**: Click **Jump @ `<time>ns`** on any failing testcase to move VaporView's marker and zoom window straight to the failing window.
 - **Unified Diagnostics**: Both Verilator `%Error` / `%Warning` messages and Python `cocotb` / `pyuvm` traceback lines (`PYTHON_TB`) appear in the Diagnostics panel and VS Code Problems tab—click any item to jump straight to that line in your editor.
-- **Run-to-Run Signal Diff**: Compare toggle activity across consecutive runs (`--prev`) to catch newly dead logic or unexpected bus activity regressions immediately.
+- **Run-to-Run Signal & Structural Netlist Diff**: Pin any netlist (`Pin Base`) to compare subsequent Elaborate or Simulation builds structurally (`+NEW`, `~MOD`, `Diff` overlay) alongside signal toggle deltas (`--prev`) to catch missing logic or unexpected activity regressions immediately.
+- **Multi-Run Regression Sweeps & Merged Coverage**: Configure cartesian **Testcases × Parameters (`-G`) × Seeds** matrices in Setup; SilleyPoint caches Verilator binaries per parameter set, executes cells cleanly, merges `coverage.dat` via `verilator_coverage --write`, and lets you click **Load** on any matrix row to inspect its schematic and waveform.
 
 ---
 
@@ -152,8 +153,10 @@ Open VS Code Settings (`Ctrl+,`) and search for **`silleypoint`**:
 | `silleypoint.traceMaxArray` | `0` | Limit maximum unpacked array elements traced (`0` = default). |
 | `silleypoint.enableTiming` | `false` | Pass `--timing` for delay-containing SystemVerilog (`#`, `wait`, `fork`). |
 | `silleypoint.defaultSimMode` | `"auto"` | Default testbench runner mode (`"auto"`, `"python"`, or `"sv_binary"`). |
-| `silleypoint.enableCoverage` | `false` | Collect Verilator line/toggle/branch coverage (`--coverage`) and overlay results. |
-| `silleypoint.coverageGutter` | `true` | Highlight covered/uncovered RTL lines directly in VS Code editor gutters. |
+| `silleypoint.enableCoverage` | `false` | Collect Verilator line/toggle/branch/SVA coverage (`--coverage`) and overlay results. |
+| `silleypoint.coverageGutter` | `true` | Highlight covered/uncovered RTL lines and coverpoints directly in VS Code editor gutters. |
+| `silleypoint.enableAssertions` | `true` | Enable SystemVerilog assertions (`--assert`) and SVA/covergroup tracking in Verilator builds. |
+| `silleypoint.playbackIntervalMs` | `350` | Clock-edge step delay (`80`–`3000` ms) when playing schematic live values across simulation time. |
 
 ---
 
@@ -186,10 +189,10 @@ SilleyPoint/
 
 ## Roadmap (Toward RTL-to-GDS)
 
-SilleyPoint `v0.3` delivers Pure SystemVerilog (`verilator --binary`) simulation, Verilator `--coverage` overlays & editor gutters, interactive FSM state diagrams, generate-array folding, AST hazard badges, and bidirectional VaporView integration. Planned milestones include:
+SilleyPoint `v0.4` adds **Multi-Run Regression Sweeps & Merged Coverage**, **Cross-Hierarchy Signal Tracing**, **CDC Crossing Highlighting**, **Structural Netlist Diffs with Pinned Baselines**, **Clock-Edge Schematic Time-Scrubbing**, **ELK-Routed FSM Diagrams**, and default-on **`--assert` SVA & Covergroup Coverage**. Planned milestones toward RTL-to-GDS include:
 
-- **v0.4**: Yosys synthesis & pre-PnR gate-level schematic preview inside the Workbench tab.
-- **v0.5**: OpenLane / OpenROAD RTL-to-GDSII run profiles, PPA metrics tracking, and timing critical-path visualization.
+- **v0.5**: Yosys synthesis & pre-PnR gate-level schematic preview inside the Workbench tab.
+- **v0.6**: OpenLane / OpenROAD RTL-to-GDSII run profiles, PPA metrics tracking, and timing critical-path visualization.
 
 ---
 

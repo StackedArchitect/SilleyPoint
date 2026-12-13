@@ -36,17 +36,17 @@ Built to exercise **SilleyPoint v0.2** scaling and netlist extraction features e
   - Nested `generate for` / `generate if` lanes (19 total hierarchy scopes) and nested `.f` filelist ([`files.f`](complex_soc_switch/files.f) -> [`rtl/files_rtl.f`](complex_soc_switch/rtl/files_rtl.f))
 - **Verification**: [`tb/test_complex_soc_switch.py`](complex_soc_switch/tb/test_complex_soc_switch.py) (`cocotb` packet routing, backpressure & scoreboard stress)
 
-## 4. `sample_sv_tb/` — Pure SystemVerilog Self-Checking Arbiter (`--binary` + Coverage)
+## 4. `sample_sv_tb/` — Pure SystemVerilog Self-Checking Arbiter (`--binary` + Coverage + SVA)
 
-Showcases **SilleyPoint v0.3** native Pure SystemVerilog (`verilator --binary`) simulation alongside FSM extraction, parameterized generate array folding (`Array Fold`), and Verilator line/toggle coverage.
+Showcases **SilleyPoint v0.3 / v0.4** native Pure SystemVerilog (`verilator --binary --assert`) simulation alongside FSM extraction, parameterized generate array folding (`Array Fold`), Verilator line/toggle + SVA `cover property` functional coverage, and a ready-to-run multi-seed regression configuration.
 
 - **DUT Top Module**: `packet_arb_dut` ([`rtl/packet_arb_dut.sv`](sample_sv_tb/rtl/packet_arb_dut.sv))
 - **SV Testbench Top**: `tb_packet_arb` ([`tb/tb_packet_arb.sv`](sample_sv_tb/tb/tb_packet_arb.sv))
 - **Sources & Features Exercised**:
-  - `rtl/packet_arb_dut.sv` — 4-state `arb_state_t` FSM (including an intentionally unvisited `ST_ERR` recovery branch to highlight red/green editor coverage gutters) + round-robin priority arbiter
+  - `rtl/packet_arb_dut.sv` — 4-state `arb_state_t` FSM (including an intentionally unvisited `ST_ERR` recovery branch and `cov_err_recovered` coverpoint to highlight red/amber editor gutters), round-robin priority arbiter, and active SVA `assert` / `cover property (p_grant_drain)` checks
   - `rtl/lane_counter.sv` — parameterized `gen_lane[0..3]` counter array demonstrating **Array Fold** collapsing
   - `tb/tb_packet_arb.sv` — self-checking SystemVerilog testbench omitting `$dumpfile` to demonstrate automatic `SP_TRACE_FILE` FST waveform capture
-  - `.silleypoint.json` — preconfigured with `"simMode": "sv_binary"` and `"enableCoverage": true`
+  - `.silleypoint.json` — preconfigured with `"simMode": "sv_binary"`, `"enableCoverage": true`, `"enableAssertions": true`, and a multi-seed `"regressionSpec"` sweep
 
 ## Running the Examples
 

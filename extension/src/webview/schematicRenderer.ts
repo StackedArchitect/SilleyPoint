@@ -30,15 +30,21 @@ export interface FsmTransition {
   is_reset?: boolean;
 }
 
+export interface FsmStateVisitInfo {
+  count: number;
+  sample_times: number[];
+}
+
 export interface FsmGraph {
   state_var: string;
   instance_path: string;
   states: FsmStateInfo[];
   transitions: FsmTransition[];
+  state_visits?: Record<string, FsmStateVisitInfo>;
 }
 
 export interface SchematicHazard {
-  kind: "latch" | "multi_driver" | "undriven" | "lint" | "dead_logic";
+  kind: "latch" | "multi_driver" | "undriven" | "lint" | "dead_logic" | "cdc";
   message: string;
   file_path?: string;
   line?: number;
@@ -99,6 +105,17 @@ export interface SchematicEdge {
   width: number;
   kind: "clock" | "reset" | "control" | "bus" | "wire";
   toggle_count: number;
+  is_cdc?: boolean;
+  src_clock?: string;
+  dst_clock?: string;
+}
+
+export interface ScopeNetlistDiff {
+  added_nodes: string[];
+  removed_nodes: string[];
+  modified_nodes: string[];
+  added_nets: string[];
+  removed_nets: string[];
 }
 
 export interface SchematicScope {
@@ -157,6 +174,8 @@ export interface RenderOptions {
   collapseBundles?: boolean;
   collapseArrays?: boolean;
   coverageOverlay?: boolean;
+  diffOverlay?: boolean;
+  scopeDiff?: ScopeNetlistDiff | null;
   searchQuery: string;
   heatmap: boolean;
   showLiveValues: boolean;
@@ -1373,15 +1392,23 @@ export class SchematicController {
       pts.push(le.sections[0].endPoint);
 
       const d = buildRoundedOrthogonalPath(pts);
+      const isCdc = Boolean(edge.is_cdc);
+      const isDiffAdded = Boolean(
+        options.diffOverlay && options.scopeDiff?.added_nets?.includes(edge.net_name)
+      );
       const heatTier = options.heatmap ? computeHeatTier(edge.toggle_count, maxToggle) : -1;
       const isDead = options.heatmap && edge.toggle_count === 0 && edge.kind !== "clock" && edge.kind !== "reset";
       const strokeColor = options.heatmap
         ? HEAT_COLORS[Math.max(0, Math.min(4, heatTier))]
+        : isCdc
+        ? "#f97316"
+        : isDiffAdded
+        ? "#10b981"
         : palette.edgeColors[edge.kind] || palette.edgeColors.wire;
-      const strokeW = edge.width > 1 ? 2.4 : 1.45;
+      const strokeW = isCdc ? Math.max(2.0, edge.width > 1 ? 2.4 : 1.7) : edge.width > 1 ? 2.4 : 1.45;
 
       const group = svgEl("g", {
-        class: `schem-edge-group${isDead ? " is-dead" : ""}`,
+        class: `schem-edge-group${isDead ? " is-dead" : ""}${isCdc ? " is-cdc" : ""}${isDiffAdded ? " is-diff-added" : ""}`,
         "data-edge-id": edge.id,
       });
 
@@ -1395,10 +1422,14 @@ export class SchematicController {
 
       const markerId = options.heatmap
         ? `arrow-heat-${Math.max(0, heatTier)}`
+        : isCdc
+        ? "arrow-cdc"
+        : isDiffAdded
+        ? "arrow-diff-added"
         : `arrow-${edge.kind in palette.edgeColors ? edge.kind : "wire"}`;
 
       const visPath = svgEl("path", {
-        class: `schem-edge edge-${edge.kind}`,
+        class: `schem-edge edge-${edge.kind}${isCdc ? " edge-cdc" : ""}${isDiffAdded ? " edge-diff-added" : ""}`,
         d,
         fill: "none",
         stroke: strokeColor,
@@ -1409,6 +1440,8 @@ export class SchematicController {
       });
       if (isDead) {
         visPath.setAttribute("stroke-dasharray", "4 3");
+      } else if (isCdc) {
+        visPath.setAttribute("stroke-dasharray", "5 3");
       }
 
       group.appendChild(hitPath);
@@ -1531,6 +1564,8 @@ export class SchematicController {
       addMarker(`arrow-${k}`, color);
     }
     HEAT_COLORS.forEach((color, idx) => addMarker(`arrow-heat-${idx}`, color));
+    addMarker("arrow-cdc", "#f97316");
+    addMarker("arrow-diff-added", "#10b981");
     addMarker("arrow-active", "#38bdf8");
     return defs;
   }
@@ -1542,16 +1577,17 @@ export class SchematicController {
     options: RenderOptions
   ): SVGGElement {
     const labelText = edge.width > 1 ? `${edge.net_name}[${edge.width}]` : edge.net_name;
-    const shortLabel = truncateText(labelText, 18);
+    const cdcPrefix = edge.is_cdc ? "CDC " : "";
+    const shortLabel = truncateText(cdcPrefix + labelText, 20);
     const liveVal =
       options.showLiveValues && edge.instance_path
         ? options.liveValues[edge.instance_path]
         : undefined;
     const fullText = liveVal ? `${shortLabel} = ${truncateText(liveVal, 10)}` : shortLabel;
-    const boxW = Math.max(36, Math.min(180, fullText.length * 5.7 + 10));
+    const boxW = Math.max(36, Math.min(185, fullText.length * 5.7 + 10));
 
     const g = svgEl("g", {
-      class: "schem-wire-label-group",
+      class: `schem-wire-label-group${edge.is_cdc ? " is-cdc" : ""}`,
       transform: `translate(${cx.toFixed(1)}, ${(cy - 8).toFixed(1)})`,
     });
 
@@ -1613,10 +1649,20 @@ export class SchematicController {
       : "";
     const hazList = Array.isArray(node.hazards) ? node.hazards : [];
     const hasSeriousHaz = hazList.some((hz) => hz.kind === "latch" || hz.kind === "multi_driver");
+    const hasCdcHaz = hazList.some((hz) => hz.kind === "cdc");
     const hasFsm = Boolean(node.node_type === "fsm" && node.fsm_graph);
+    const diffState =
+      options.diffOverlay && options.scopeDiff
+        ? options.scopeDiff.added_nodes.includes(node.label)
+          ? "added"
+          : options.scopeDiff.modified_nodes.includes(node.label)
+          ? "modified"
+          : ""
+        : "";
+    const diffClass = diffState ? ` node-diff-${diffState}` : "";
 
     const g = svgEl("g", {
-      class: `schem-node node-type-${node.node_type}${options.heatmap ? ` node-heat-${heatTier}` : ""}${covClass}${hasSeriousHaz ? " node-has-hazard" : ""}`,
+      class: `schem-node node-type-${node.node_type}${options.heatmap ? ` node-heat-${heatTier}` : ""}${covClass}${diffClass}${hasSeriousHaz ? " node-has-hazard" : ""}${hasCdcHaz ? " node-has-cdc" : ""}`,
       transform: `translate(${x.toFixed(1)}, ${y.toFixed(1)})`,
       "data-node-id": node.id,
     });
@@ -1669,10 +1715,40 @@ export class SchematicController {
     // Optional right-aligned pills: Coverage %, Hazard (!), FSM Graph, or Clk/Rst Domain
     let titleAvailPx = w - badgeW - 22;
     let rightOffset = 6;
+    if (diffState) {
+      const dTxt = diffState === "added" ? "+NEW" : "~MOD";
+      const dColor = diffState === "added" ? "#10b981" : "#f59e0b";
+      const dW = dTxt.length * 5.6 + 8;
+      if (w - rightOffset - dW > badgeW + 46) {
+        const dRect = svgEl("rect", {
+          x: w - rightOffset - dW,
+          y: 6,
+          width: dW,
+          height: 13,
+          rx: 3,
+          fill: dColor,
+          "fill-opacity": "0.24",
+          stroke: dColor,
+          "stroke-width": "0.9",
+        });
+        const dText = svgEl("text", {
+          x: w - rightOffset - dW * 0.5,
+          y: 15,
+          "text-anchor": "middle",
+          fill: dColor,
+          class: "schem-node-badge-text",
+        });
+        dText.textContent = dTxt;
+        g.appendChild(dRect);
+        g.appendChild(dText);
+        rightOffset += dW + 4;
+        titleAvailPx -= dW + 4;
+      }
+    }
     if (hazList.length > 0 && node.node_type !== "port_in" && node.node_type !== "port_out") {
-      const hzTxt = `!${hazList.length}`;
+      const hzTxt = hasCdcHaz ? `CDC!${hazList.length}` : `!${hazList.length}`;
       const hzW = hzTxt.length * 5.6 + 8;
-      const hzColor = hasSeriousHaz ? "#ef4444" : "#f59e0b";
+      const hzColor = hasSeriousHaz ? "#ef4444" : hasCdcHaz ? "#f97316" : "#f59e0b";
       if (w - rightOffset - hzW > badgeW + 52) {
         const hzRect = svgEl("rect", {
           x: w - rightOffset - hzW,
@@ -2437,12 +2513,15 @@ export class SchematicController {
     const liveVal = edge.instance_path
       ? this.currentOptions.liveValues[edge.instance_path]
       : undefined;
+    const cdcText = edge.is_cdc
+      ? ` | CDC ${edge.src_clock || "?"} -> ${edge.dst_clock || "?"}`
+      : "";
     this.callbacks.onSelect({
       kind: "edge",
       scopeId: this.currentScope?.scope_id || "",
       nodeId: edge.source_node,
       label: edge.net_name,
-      subtitle: `${edge.kind}${edge.width > 1 ? ` [${edge.width - 1}:0]` : ""} (${edge.toggle_count} toggles)`,
+      subtitle: `${edge.kind}${edge.width > 1 ? ` [${edge.width - 1}:0]` : ""} (${edge.toggle_count} toggles)${cdcText}`,
       instancePath: edge.instance_path,
       signalKind: edge.kind,
       toggleCount: edge.toggle_count,
@@ -2613,7 +2692,10 @@ export class SchematicController {
       .schem-node.node-cov-hi .schem-node-rect { stroke: #16a34a; stroke-width: 1.9; fill: #f0fdf4; }
       .schem-node.node-cov-mid .schem-node-rect { stroke: #d97706; stroke-width: 1.9; fill: #fffbeb; }
       .schem-node.node-cov-low .schem-node-rect { stroke: #dc2626; stroke-width: 1.9; fill: #fef2f2; }
+      .schem-node.node-diff-added .schem-node-rect { stroke: #10b981; stroke-width: 2.1; fill: #ecfdf5; }
+      .schem-node.node-diff-modified .schem-node-rect { stroke: #f59e0b; stroke-width: 2.1; fill: #fffbeb; }
       .schem-node.node-has-hazard .schem-node-rect { stroke-dasharray: 4 2; }
+      .schem-edge.edge-cdc { stroke: #ea580c; stroke-dasharray: 5 3; }
       .schem-node-header { fill: rgba(15,23,42,0.045); }
       .schem-node-badge-text { font-family: monospace; font-size: 8.5px; font-weight: 700; }
       .schem-node-title { fill: #0f172a; font-family: sans-serif; font-size: 11px; font-weight: 600; }
@@ -2641,7 +2723,10 @@ export class SchematicController {
       .schem-node.node-cov-hi .schem-node-rect { stroke: #22c55e; stroke-width: 1.9; fill: #12291c; }
       .schem-node.node-cov-mid .schem-node-rect { stroke: #f59e0b; stroke-width: 1.9; fill: #292211; }
       .schem-node.node-cov-low .schem-node-rect { stroke: #ef4444; stroke-width: 1.9; fill: #2b1416; }
+      .schem-node.node-diff-added .schem-node-rect { stroke: #10b981; stroke-width: 2.1; fill: #0d2b22; }
+      .schem-node.node-diff-modified .schem-node-rect { stroke: #f59e0b; stroke-width: 2.1; fill: #2b210d; }
       .schem-node.node-has-hazard .schem-node-rect { stroke-dasharray: 4 2; }
+      .schem-edge.edge-cdc { stroke: #f97316; stroke-dasharray: 5 3; }
       .schem-node-header { fill: rgba(255,255,255,0.04); }
       .schem-node-badge-text { font-family: monospace; font-size: 8.5px; font-weight: 700; }
       .schem-node-title { fill: #e2e8f0; font-family: sans-serif; font-size: 11px; font-weight: 600; }
@@ -2692,6 +2777,48 @@ export class SchematicController {
     } finally {
       URL.revokeObjectURL(blobUrl);
     }
+  }
+
+  public async layoutFsmGraph(fsmGraph: FsmGraph): Promise<ElkGraphLayout | null> {
+    const states = fsmGraph?.states || [];
+    if (states.length === 0) return null;
+    const elk = await this.ensureElk();
+    const stateSet = new Set(states.map((s) => s.name));
+    const children = states.map((st) => {
+      const visits = fsmGraph.state_visits?.[st.name]?.count ?? 0;
+      const titleLen = Math.max(st.name.length, (st.encoding || "").length + (visits > 0 ? 5 : 0));
+      const w = Math.max(94, Math.min(188, titleLen * 6.8 + 26));
+      const h = visits > 0 || st.encoding ? 46 : 34;
+      return { id: `st_${st.name}`, width: w, height: h };
+    });
+
+    const edges: Array<Record<string, unknown>> = [];
+    (fsmGraph.transitions || []).forEach((tr, idx) => {
+      if (tr.is_reset || tr.from_state === "RESET") return;
+      if (!stateSet.has(tr.from_state) || !stateSet.has(tr.to_state)) return;
+      if (tr.from_state === tr.to_state) return;
+      edges.push({
+        id: `tr_${idx}`,
+        sources: [`st_${tr.from_state}`],
+        targets: [`st_${tr.to_state}`],
+      });
+    });
+
+    const graph = {
+      id: `fsm_${fsmGraph.state_var}`,
+      layoutOptions: {
+        "elk.algorithm": "layered",
+        "elk.direction": "RIGHT",
+        "elk.edgeRouting": "ORTHOGONAL",
+        "elk.spacing.nodeNode": "34",
+        "elk.layered.spacing.nodeNodeBetweenLayers": "68",
+        "elk.spacing.edgeEdge": "14",
+        "elk.padding": "[top=22,left=22,bottom=22,right=22]",
+      },
+      children,
+      edges,
+    };
+    return elk.layout(graph);
   }
 
   private escapeHtml(str: string): string {

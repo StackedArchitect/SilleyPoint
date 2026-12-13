@@ -45,6 +45,8 @@ pub struct FsmGraph {
     pub instance_path: String,
     pub states: Vec<FsmStateInfo>,
     pub transitions: Vec<FsmTransition>,
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub state_visits: BTreeMap<String, crate::waveform::FsmStateVisitInfo>,
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -149,6 +151,12 @@ pub struct SchematicEdge {
     pub width: u32,
     pub kind: String, // "clock" | "reset" | "control" | "bus" | "wire"
     pub toggle_count: usize,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub is_cdc: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub src_clock: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub dst_clock: Option<String>,
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -647,6 +655,9 @@ fn build_structural_projection(
                                         ne.kind.clone()
                                     },
                                     toggle_count: fe.toggle_count.max(ne.toggle_count),
+                                    is_cdc: fe.is_cdc || ne.is_cdc,
+                                    src_clock: fe.src_clock.clone().or_else(|| ne.src_clock.clone()),
+                                    dst_clock: ne.dst_clock.clone().or_else(|| fe.dst_clock.clone()),
                                 });
                             }
                         } else if visited.insert(ne.target_node.as_str()) {
@@ -970,6 +981,7 @@ fn build_logic_block_node(
                     is_reset: t.is_reset,
                 })
                 .collect(),
+            state_visits: BTreeMap::new(),
         }
     });
 
@@ -2130,6 +2142,9 @@ pub fn build_scope_schematic(
                     width,
                     kind,
                     toggle_count: toggles,
+                    is_cdc: false,
+                    src_clock: None,
+                    dst_clock: None,
                 });
             }
         }
@@ -2231,6 +2246,68 @@ pub fn build_scope_schematic(
                     line: node.line,
                 });
             }
+        }
+    }
+
+    // Detect Clock-Domain Crossings (CDC) across mismatched clock domains on sequential/submodule nodes
+    let node_meta_for_cdc: HashMap<String, (Option<String>, String, String, u32)> = nodes
+        .iter()
+        .map(|n| {
+            (
+                n.id.clone(),
+                (
+                    n.clock_domain.clone(),
+                    n.node_type.clone(),
+                    n.label.clone(),
+                    n.line,
+                ),
+            )
+        })
+        .collect();
+    let mut cdc_hazards_by_target: HashMap<String, Vec<SchematicHazard>> = HashMap::new();
+    for e in &mut edges {
+        if e.kind == "clock" || e.kind == "reset" {
+            continue;
+        }
+        let Some((s_clk_opt, s_type, _, _)) = node_meta_for_cdc.get(&e.source_node) else {
+            continue;
+        };
+        let Some((d_clk_opt, d_type, d_label, _)) = node_meta_for_cdc.get(&e.target_node) else {
+            continue;
+        };
+        let seq_like = |t: &str| matches!(t, "always_ff" | "fsm" | "always_latch" | "submodule");
+        if !seq_like(s_type) || !seq_like(d_type) {
+            continue;
+        }
+        if let (Some(sc), Some(dc)) = (s_clk_opt, d_clk_opt) {
+            if sc != dc && !sc.is_empty() && !dc.is_empty() {
+                e.is_cdc = true;
+                e.src_clock = Some(sc.clone());
+                e.dst_clock = Some(dc.clone());
+                let net_lc = e.net_name.to_ascii_lowercase();
+                let dst_lc = d_label.to_ascii_lowercase();
+                let looks_sync = net_lc.contains("sync")
+                    || dst_lc.contains("sync")
+                    || net_lc.contains("cdc")
+                    || net_lc.contains("gray")
+                    || dst_lc.contains("fifo");
+                if !looks_sync {
+                    let list = cdc_hazards_by_target.entry(e.target_node.clone()).or_default();
+                    if list.len() < 2 {
+                        list.push(SchematicHazard {
+                            kind: "cdc".to_string(),
+                            message: format!("Clock-domain crossing '{}' ({sc} -> {dc})", e.net_name),
+                            file_path: ast_mod.file_path.clone(),
+                            line: ast_mod.line,
+                        });
+                    }
+                }
+            }
+        }
+    }
+    for node in &mut nodes {
+        if let Some(hzs) = cdc_hazards_by_target.remove(&node.id) {
+            node.hazards.extend(hzs);
         }
     }
 
@@ -2375,4 +2452,81 @@ pub fn build_schematic_bundle(
     );
 
     (Some(root), scopes)
+}
+
+pub fn collect_fsm_timeline_specs(ast: &ParsedDesignAst) -> Vec<crate::waveform::FsmTimelineSpec> {
+    let mut specs = Vec::new();
+    let Some(top_addr) = ast.modules_by_name.get(&ast.top_module) else {
+        return specs;
+    };
+    let Some(top_mod) = ast.modules_by_addr.get(top_addr) else {
+        return specs;
+    };
+    let mut active = HashSet::new();
+    fn walk(
+        scope_id: &str,
+        ast_mod: &AstModule,
+        ast: &ParsedDesignAst,
+        active: &mut HashSet<String>,
+        out: &mut Vec<crate::waveform::FsmTimelineSpec>,
+        depth: usize,
+    ) {
+        for blk in &ast_mod.always_blocks {
+            if let Some(ref fg) = blk.fsm_graph {
+                let mut enum_by_val = HashMap::new();
+                for (name, cval) in &fg.states {
+                    if let Some(v) = crate::ast::parse_sv_const(cval) {
+                        enum_by_val.insert(v, name.clone());
+                    }
+                }
+                if !enum_by_val.is_empty() {
+                    out.push(crate::waveform::FsmTimelineSpec {
+                        scope_id: scope_id.to_string(),
+                        state_var: fg.state_var.clone(),
+                        enum_by_val,
+                    });
+                }
+            }
+        }
+        if depth < 64 && active.insert(ast_mod.addr.clone()) {
+            for cell in &ast_mod.cells {
+                let child = ast.modules_by_addr.get(&cell.mod_addr).or_else(|| {
+                    ast.modules_by_name
+                        .get(&cell.mod_name)
+                        .and_then(|a| ast.modules_by_addr.get(a))
+                });
+                if let Some(cm) = child {
+                    let c_scope = format!("{scope_id}.{}", cell.inst_name);
+                    walk(&c_scope, cm, ast, active, out, depth + 1);
+                }
+            }
+            active.remove(&ast_mod.addr);
+        }
+    }
+    walk(&top_mod.orig_name, top_mod, ast, &mut active, &mut specs, 0);
+    specs
+}
+
+pub fn attach_waveform_timeline_to_scopes(
+    scopes: &mut BTreeMap<String, SchematicScope>,
+    extras: &crate::waveform::WaveformTimelineExtras,
+) {
+    for (sid, sc) in scopes.iter_mut() {
+        for node in &mut sc.nodes {
+            if let Some(ref mut fg) = node.fsm_graph {
+                let key = format!("{sid}::{}", fg.state_var);
+                if let Some(visits) = extras.fsm_visits.get(&key) {
+                    fg.state_visits = visits.clone();
+                }
+            }
+        }
+        for node in &mut sc.structural_nodes {
+            if let Some(ref mut fg) = node.fsm_graph {
+                let key = format!("{sid}::{}", fg.state_var);
+                if let Some(visits) = extras.fsm_visits.get(&key) {
+                    fg.state_visits = visits.clone();
+                }
+            }
+        }
+    }
 }

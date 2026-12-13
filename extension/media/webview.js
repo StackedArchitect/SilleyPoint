@@ -25,10 +25,13 @@
     collapseBundles: savedUi.collapseBundles !== undefined ? Boolean(savedUi.collapseBundles) : true,
     collapseArrays: savedUi.collapseArrays !== undefined ? Boolean(savedUi.collapseArrays) : true,
     coverageOverlay: Boolean(savedUi.coverageOverlay),
+    diffOverlay: Boolean(savedUi.diffOverlay),
     heatmap: false,
     showLiveValues: true,
     liveValues: {},
     liveCursorText: "",
+    currentTimeNs: 0,
+    playTimer: null,
     netFilterCat: "all",
     netSearch: "",
     logFilter: "all",
@@ -52,6 +55,7 @@
         collapseBundles: state.collapseBundles,
         collapseArrays: state.collapseArrays,
         coverageOverlay: state.coverageOverlay,
+        diffOverlay: state.diffOverlay,
         wbLeftW: state.wbLeftW,
         treeW: state.treeW,
       });
@@ -351,6 +355,32 @@
   $("chkEnableCoverage")?.addEventListener("change", (ev) => {
     pushConfigUpdate({ enableCoverage: ev.target.checked });
   });
+  $("chkEnableAssertions")?.addEventListener("change", (ev) => {
+    pushConfigUpdate({ enableAssertions: ev.target.checked });
+  });
+  const pushRegressionSpec = () => {
+    const rawParams = String(($("inputRegParams") && $("inputRegParams").value) || "");
+    const paramSets = rawParams
+      .split(/[\r\n;]+/)
+      .map((s) => s.trim())
+      .filter(Boolean);
+    const conc = parseInt(($("inputRegConcurrency") && $("inputRegConcurrency").value) || "2", 10);
+    pushConfigUpdate({
+      regressionSpec: {
+        testTargets: splitCsv($("inputRegTargets")?.value || ""),
+        parameterSets: paramSets,
+        seeds: splitCsv($("inputRegSeeds")?.value || ""),
+        concurrency: Number.isFinite(conc) ? Math.max(1, Math.min(4, conc)) : 2,
+      },
+    });
+  };
+  ["inputRegTargets", "inputRegParams", "inputRegSeeds", "inputRegConcurrency"].forEach((id) => {
+    $(id)?.addEventListener("change", pushRegressionSpec);
+  });
+  $("btnRunRegression")?.addEventListener("click", () => {
+    pushRegressionSpec();
+    vscode.postMessage({ type: "runRegression" });
+  });
   $("btnToggleCovGutter")?.addEventListener("click", () => {
     vscode.postMessage({ type: "toggleCoverageGutter" });
   });
@@ -522,6 +552,173 @@
     $("btnCoverage")?.classList.toggle("active-toggle", state.coverageOverlay);
     persistUiState();
     renderActiveSchematic(true);
+  });
+
+  $("btnNetlistDiff")?.addEventListener("click", () => {
+    state.diffOverlay = !state.diffOverlay;
+    $("btnNetlistDiff")?.classList.toggle("active-toggle", state.diffOverlay);
+    persistUiState();
+    renderActiveSchematic(true);
+  });
+
+  $("btnPinBaseline")?.addEventListener("click", () => {
+    vscode.postMessage({ type: "pinBaseline" });
+  });
+  $("btnClearBaseline")?.addEventListener("click", () => {
+    vscode.postMessage({ type: "clearBaseline" });
+  });
+
+  function stopPlaybackTimer() {
+    if (state.playTimer) {
+      clearInterval(state.playTimer);
+      state.playTimer = null;
+    }
+    const playBtn = $("btnScrubPlay");
+    if (playBtn) {
+      playBtn.textContent = "Play";
+      playBtn.classList.remove("active-toggle");
+    }
+  }
+
+  function parseTimescaleInfo() {
+    const raw = String(state.analysis?.timescale || "1ns");
+    const m = raw.match(/(\d+)\s*([A-Za-z]+)/);
+    const factor = m ? Math.max(1, parseInt(m[1], 10) || 1) : 1;
+    const uLow = (m ? m[2] : "ns").toLowerCase();
+    let unit = "ns";
+    let nsPerUnit = 1;
+    if (uLow.startsWith("fs") || uLow.includes("femto")) {
+      unit = "fs";
+      nsPerUnit = 1e-6;
+    } else if (uLow.startsWith("ps") || uLow.includes("pico")) {
+      unit = "ps";
+      nsPerUnit = 1e-3;
+    } else if (uLow.startsWith("us") || uLow.includes("micro")) {
+      unit = "us";
+      nsPerUnit = 1e3;
+    } else if (uLow.startsWith("ms") || uLow.includes("milli")) {
+      unit = "ms";
+      nsPerUnit = 1e6;
+    } else if (uLow === "s" || uLow.startsWith("sec")) {
+      unit = "s";
+      nsPerUnit = 1e9;
+    }
+    return { factor, unit, nsScale: factor * nsPerUnit };
+  }
+
+  function unitToNsFactor(uStr) {
+    const u = String(uStr || "ns").toLowerCase();
+    if (u.startsWith("fs") || u.includes("femto")) return 1e-6;
+    if (u.startsWith("ps") || u.includes("pico")) return 1e-3;
+    if (u.startsWith("us") || u.includes("micro")) return 1e3;
+    if (u.startsWith("ms") || u.includes("milli")) return 1e6;
+    if (u === "s" || u.startsWith("sec")) return 1e9;
+    return 1;
+  }
+
+  function formatWaveTimeLabel(ticks) {
+    const info = parseTimescaleInfo();
+    const ns = ticks * info.nsScale;
+    const rounded = Math.round(ns * 1000) / 1000;
+    return `${rounded} ns`;
+  }
+
+  function updateScrubberDisplay(timeTicks) {
+    const endTicks = Number(state.analysis?.end_time) || 0;
+    const clamped = Math.max(0, endTicks > 0 ? Math.min(endTicks, timeTicks) : timeTicks);
+    state.currentTimeNs = clamped;
+    const slider = $("schemTimeSlider");
+    if (slider) slider.value = String(clamped);
+    const lbl = $("schemTimeLabel");
+    if (lbl) lbl.textContent = formatWaveTimeLabel(clamped);
+  }
+
+  function seekScrubberTime(timeTicks) {
+    const endTicks = Number(state.analysis?.end_time) || 0;
+    const clamped = Math.max(0, endTicks > 0 ? Math.min(endTicks, timeTicks) : timeTicks);
+    updateScrubberDisplay(clamped);
+    const info = parseTimescaleInfo();
+    vscode.postMessage({
+      type: "setWaveTime",
+      rawTime: Math.round(clamped * info.factor),
+      timeNs: clamped * info.nsScale,
+      units: info.unit,
+    });
+  }
+
+  function getNextScrubEdge(dir) {
+    const endNs = Number(state.analysis?.end_time) || 0;
+    const edges = Array.isArray(state.analysis?.clock_edges) ? state.analysis.clock_edges : [];
+    const cur = Number(state.currentTimeNs) || 0;
+    if (edges.length > 0) {
+      if (dir > 0) {
+        for (const t of edges) {
+          if (t > cur + 0.0001) return t;
+        }
+        return endNs > cur ? endNs : edges[0];
+      }
+      for (let i = edges.length - 1; i >= 0; i--) {
+        if (edges[i] < cur - 0.0001) return edges[i];
+      }
+      return 0;
+    }
+    const step = Math.max(1, Math.round(endNs / 20));
+    if (dir > 0) return cur + step <= endNs ? cur + step : 0;
+    return Math.max(0, cur - step);
+  }
+
+  function syncScrubberBounds() {
+    const bar = $("schemScrubberBar");
+    const slider = $("schemTimeSlider");
+    const endNs = Number(state.analysis?.end_time) || 0;
+    if (!bar || !slider) return;
+    if (endNs > 0) {
+      bar.style.display = "flex";
+      slider.min = "0";
+      slider.max = String(endNs);
+      slider.step = String(endNs <= 50 ? 0.5 : Math.max(1, Math.round(endNs / 400)));
+      updateScrubberDisplay(Math.min(state.currentTimeNs || 0, endNs));
+    } else {
+      stopPlaybackTimer();
+      bar.style.display = "none";
+    }
+  }
+
+  $("btnScrubFirst")?.addEventListener("click", () => {
+    stopPlaybackTimer();
+    const edges = state.analysis?.clock_edges;
+    seekScrubberTime(Array.isArray(edges) && edges.length > 0 ? edges[0] : 0);
+  });
+  $("btnScrubPrev")?.addEventListener("click", () => {
+    stopPlaybackTimer();
+    seekScrubberTime(getNextScrubEdge(-1));
+  });
+  $("btnScrubNext")?.addEventListener("click", () => {
+    stopPlaybackTimer();
+    seekScrubberTime(getNextScrubEdge(1));
+  });
+  $("btnScrubLast")?.addEventListener("click", () => {
+    stopPlaybackTimer();
+    seekScrubberTime(Number(state.analysis?.end_time) || 0);
+  });
+  $("schemTimeSlider")?.addEventListener("input", (ev) => {
+    stopPlaybackTimer();
+    seekScrubberTime(Number(ev.target.value));
+  });
+  $("btnScrubPlay")?.addEventListener("click", () => {
+    if (state.playTimer) {
+      stopPlaybackTimer();
+      return;
+    }
+    const intervalMs = Math.max(80, Math.min(3000, Number(state.meta?.playbackIntervalMs) || 350));
+    const playBtn = $("btnScrubPlay");
+    if (playBtn) {
+      playBtn.textContent = "Pause";
+      playBtn.classList.add("active-toggle");
+    }
+    state.playTimer = setInterval(() => {
+      seekScrubberTime(getNextScrubEdge(1));
+    }, intervalMs);
   });
 
   $("btnHeatmap")?.addEventListener("click", () => {
@@ -985,6 +1182,106 @@
     return parts.join("");
   }
 
+  function renderFsmElkSvgMarkup(fsmGraph, elkLayout, activeStateName) {
+    const states = (fsmGraph && fsmGraph.states) || [];
+    const transitions = (fsmGraph && fsmGraph.transitions) || [];
+    const visits = (fsmGraph && fsmGraph.state_visits) || {};
+    if (!elkLayout || !Array.isArray(elkLayout.children) || elkLayout.children.length === 0) {
+      return renderFsmSvgMarkup(fsmGraph, activeStateName);
+    }
+    const W = Math.max(320, Math.ceil((elkLayout.width || 460) + 12));
+    const H = Math.max(180, Math.ceil((elkLayout.height || 240) + 12));
+    const nodePos = new Map();
+    for (const c of elkLayout.children) {
+      nodePos.set(c.id, {
+        x: c.x || 0,
+        y: c.y || 0,
+        w: c.width || 110,
+        h: c.height || 40,
+      });
+    }
+
+    const parts = [
+      `<svg viewBox="0 0 ${W} ${H}" class="fsm-svg fsm-elk-svg" xmlns="http://www.w3.org/2000/svg">`,
+      `<defs>`,
+      `<marker id="fsmElkArr" viewBox="0 0 10 10" refX="8" refY="5" markerWidth="6" markerHeight="6" orient="auto-start-reverse"><path d="M 0 1.5 L 8 5 L 0 8.5 z" fill="currentColor" opacity="0.78"/></marker>`,
+      `<marker id="fsmElkArrRst" viewBox="0 0 10 10" refX="8" refY="5" markerWidth="6" markerHeight="6" orient="auto-start-reverse"><path d="M 0 1.5 L 8 5 L 0 8.5 z" fill="#f59e0b"/></marker>`,
+      `</defs>`,
+    ];
+
+    const edgeById = new Map();
+    for (const le of elkLayout.edges || []) {
+      edgeById.set(le.id, le);
+    }
+
+    transitions.forEach((tr, idx) => {
+      if (tr.is_reset || tr.from_state === "RESET") {
+        const tp = nodePos.get(`st_${tr.to_state}`);
+        if (tp) {
+          const sx = Math.max(6, tp.x - 22);
+          const sy = Math.max(8, tp.y - 14);
+          parts.push(
+            `<path d="M ${sx.toFixed(1)} ${sy.toFixed(1)} L ${(tp.x + 4).toFixed(1)} ${(tp.y + 6).toFixed(1)}" stroke="#f59e0b" stroke-width="1.6" stroke-dasharray="3 2" fill="none" marker-end="url(#fsmElkArrRst)"/>`,
+            `<text x="${sx.toFixed(1)}" y="${Math.max(10, sy - 2).toFixed(1)}" font-size="8.5" fill="#f59e0b">RST</text>`
+          );
+        }
+        return;
+      }
+      if (tr.from_state === tr.to_state) {
+        const fp = nodePos.get(`st_${tr.from_state}`);
+        if (fp) {
+          const sx = fp.x + fp.w * 0.35;
+          const ex = fp.x + fp.w * 0.65;
+          const ty = Math.max(4, fp.y - 22);
+          parts.push(
+            `<path d="M ${sx.toFixed(1)} ${fp.y.toFixed(1)} C ${sx.toFixed(1)} ${ty.toFixed(1)}, ${ex.toFixed(1)} ${ty.toFixed(1)}, ${ex.toFixed(1)} ${fp.y.toFixed(1)}" class="fsm-edge-path" marker-end="url(#fsmElkArr)"/>`
+          );
+        }
+        return;
+      }
+      const le = edgeById.get(`tr_${idx}`);
+      if (!le || !le.sections || le.sections.length === 0) return;
+      const pts = [le.sections[0].startPoint, ...(le.sections[0].bendPoints || []), le.sections[0].endPoint];
+      const d = pts.map((p, pIdx) => `${pIdx === 0 ? "M" : "L"} ${p.x.toFixed(1)} ${p.y.toFixed(1)}`).join(" ");
+      parts.push(`<path d="${d}" class="fsm-edge-path" marker-end="url(#fsmElkArr)"/>`);
+      if (tr.condition) {
+        const mid = pts[Math.floor(pts.length / 2)];
+        const prev = pts[Math.max(0, Math.floor(pts.length / 2) - 1)];
+        const lx = (mid.x + prev.x) * 0.5;
+        const ly = (mid.y + prev.y) * 0.5 - 4;
+        const shortCond = tr.condition.length > 16 ? `${tr.condition.slice(0, 14)}..` : tr.condition;
+        parts.push(
+          `<text x="${lx.toFixed(1)}" y="${ly.toFixed(1)}" class="fsm-edge-label" text-anchor="middle">${escapeHtml(shortCond)}</text>`
+        );
+      }
+    });
+
+    for (const st of states) {
+      const box = nodePos.get(`st_${st.name}`);
+      if (!box) continue;
+      const vInfo = visits[st.name];
+      const hitCnt = vInfo ? vInfo.count : 0;
+      const isLive = activeStateName && st.name === activeStateName;
+      const shortName = st.name.length > 16 ? `${st.name.slice(0, 14)}..` : st.name;
+      const subParts = [];
+      if (st.encoding) subParts.push(st.encoding);
+      if (hitCnt > 0) subParts.push(`${hitCnt}x`);
+      const subLine = subParts.join(" • ");
+      parts.push(
+        `<g class="fsm-state-box${isLive ? " is-live" : ""}${hitCnt > 0 ? " is-visited" : ""}">`,
+        `<rect x="${box.x.toFixed(1)}" y="${box.y.toFixed(1)}" width="${box.w.toFixed(1)}" height="${box.h.toFixed(1)}" rx="7" ry="7"/>`,
+        `<text x="${(box.x + box.w * 0.5).toFixed(1)}" y="${(box.y + (subLine ? 18 : 21)).toFixed(1)}" text-anchor="middle" class="fsm-state-name">${escapeHtml(shortName)}</text>`,
+        subLine
+          ? `<text x="${(box.x + box.w * 0.5).toFixed(1)}" y="${(box.y + 33).toFixed(1)}" text-anchor="middle" class="fsm-state-sub">${escapeHtml(subLine)}</text>`
+          : "",
+        `</g>`
+      );
+    }
+
+    parts.push(`</svg>`);
+    return parts.join("");
+  }
+
   function openSchemDetailModal(kind, node) {
     const dm = $("schemDetailModal");
     const titleEl = $("schemDetailTitle");
@@ -1007,12 +1304,53 @@
       titleEl.textContent = `FSM State Diagram — ${fg.state_var} (${fg.states.length} states)`;
       const svgWrap = document.createElement("div");
       svgWrap.className = "fsm-svg-wrap";
-      svgWrap.innerHTML =
-        renderFsmSvgMarkup(fg, activeSt) +
-        (activeSt
-          ? `<div class="val-detail" style="margin-top:4px;">@cursor active state: <strong>${escapeHtml(activeSt)}</strong></div>`
-          : "");
+      const renderFsmBody = (markup) => {
+        svgWrap.innerHTML =
+          markup +
+          (activeSt
+            ? `<div class="val-detail" style="margin-top:4px;">@cursor active state: <strong>${escapeHtml(activeSt)}</strong></div>`
+            : "");
+      };
+      renderFsmBody(renderFsmSvgMarkup(fg, activeSt));
       bodyEl.appendChild(svgWrap);
+      if (schematicCtrl && typeof schematicCtrl.layoutFsmGraph === "function") {
+        void schematicCtrl
+          .layoutFsmGraph(fg)
+          .then((elkLayout) => {
+            if (elkLayout && svgWrap.isConnected) {
+              renderFsmBody(renderFsmElkSvgMarkup(fg, elkLayout, activeSt));
+            }
+          })
+          .catch(() => {});
+      }
+
+      const visits = fg.state_visits || {};
+      const visitKeys = Object.keys(visits);
+      if (visitKeys.length > 0) {
+        const visitBox = document.createElement("div");
+        visitBox.className = "detail-list";
+        visitBox.innerHTML = `<div class="val-detail" style="font-weight:600;">Recorded State Entries (click time to scrub VaporView &amp; Schematic)</div>`;
+        for (const stName of visitKeys) {
+          const info = visits[stName];
+          const vRow = document.createElement("div");
+          vRow.className = "detail-row";
+          const timesHtml = (info.sample_times || [])
+            .slice(0, 8)
+            .map((t) => `<button class="cov-line-pill fsm-time-pill" data-t="${t}">@${escapeHtml(formatWaveTimeLabel(t))}</button>`)
+            .join("");
+          vRow.innerHTML = `
+            <div><strong>${escapeHtml(stName)}</strong> <span class="tree-cov-pill cov-hi">${info.count}×</span></div>
+            <div class="toolbar-inline" style="flex-wrap:wrap;justify-content:flex-end;">${timesHtml}</div>`;
+          vRow.querySelectorAll(".fsm-time-pill").forEach((btn) => {
+            btn.addEventListener("click", () => {
+              const tNs = Number(btn.getAttribute("data-t") || 0);
+              seekScrubberTime(tNs);
+            });
+          });
+          visitBox.appendChild(vRow);
+        }
+        bodyEl.appendChild(visitBox);
+      }
 
       const tbl = document.createElement("div");
       tbl.className = "detail-list";
@@ -1929,6 +2267,7 @@
     setChk("chkPreserveNets", cfg.preserveCustomNets !== false);
     setChk("chkTraceStructs", cfg.traceStructs !== false);
     setChk("chkEnableCoverage", cfg.enableCoverage);
+    setChk("chkEnableAssertions", cfg.enableAssertions !== false);
     setChk("chkPruneUninstantiated", cfg.pruneUninstantiated !== false);
     setChk("chkTiming", cfg.timing);
     setChk("chkNoFatal", cfg.noFatal);
@@ -1943,9 +2282,36 @@
     setValIfIdle("inputParams", (cfg.parameters || []).join(", "));
     setValIfIdle("inputExtraArgs", (cfg.extraVerilatorArgs || []).join(" "));
 
+    const reg = cfg.regressionSpec || {};
+    setValIfIdle("inputRegTargets", (reg.testTargets || []).join(", "));
+    setValIfIdle("inputRegParams", (reg.parameterSets || []).join("\n"));
+    setValIfIdle("inputRegSeeds", (reg.seeds || []).join(", "));
+    setValIfIdle("inputRegConcurrency", String(reg.concurrency ?? 2));
+
     $("btnClkStubs")?.classList.toggle("active-toggle", state.clkRstStubs);
     $("btnBundles")?.classList.toggle("active-toggle", state.collapseBundles);
     $("btnArrayFold")?.classList.toggle("active-toggle", state.collapseArrays);
+
+    const hasBaseline = Boolean(meta.hasBaseline);
+    const hasDiff = Boolean(state.analysis && state.analysis.netlist_diff);
+    const diffBtn = $("btnNetlistDiff");
+    if (diffBtn) {
+      diffBtn.classList.toggle("active-toggle", state.diffOverlay);
+      const d = state.analysis && state.analysis.netlist_diff;
+      const totD = d ? (d.added_blocks_count || 0) + (d.removed_blocks_count || 0) + (d.modified_blocks_count || 0) : 0;
+      diffBtn.textContent = hasDiff && totD > 0 ? `Diff (${totD})` : "Diff";
+    }
+    const pinBtn = $("btnPinBaseline");
+    if (pinBtn) {
+      pinBtn.classList.toggle("active-toggle", hasBaseline);
+      pinBtn.title = hasBaseline
+        ? `Pinned Baseline: ${meta.pinnedBaselineLabel || "Saved"}`
+        : "Pin current elaborated netlist as diff baseline";
+    }
+    const clrBtn = $("btnClearBaseline");
+    if (clrBtn) {
+      clrBtn.style.display = hasBaseline ? "inline-block" : "none";
+    }
     const covPct = state.analysis && state.analysis.coverage ? state.analysis.coverage.line_pct : null;
     const covBtn = $("btnCoverage");
     if (covBtn) {
@@ -2040,6 +2406,18 @@
         rightHtml += `<span class="tree-if-pill">IF</span>`;
       } else if (typeof node.signal_count === "number") {
         rightHtml += `<span class="tree-sig-count">${node.signal_count}s</span>`;
+      }
+      const ndiff = analysis.netlist_diff;
+      const scopeDiff = ndiff && ndiff.per_scope && ndiff.per_scope[node.scope_id];
+      if (ndiff && Array.isArray(ndiff.added_scopes) && ndiff.added_scopes.includes(node.scope_id)) {
+        rightHtml += `<span class="tree-diff-pill diff-add">+NEW</span>`;
+      } else if (
+        scopeDiff &&
+        ((scopeDiff.added_nodes && scopeDiff.added_nodes.length) ||
+          (scopeDiff.removed_nodes && scopeDiff.removed_nodes.length) ||
+          (scopeDiff.modified_nodes && scopeDiff.modified_nodes.length))
+      ) {
+        rightHtml += `<span class="tree-diff-pill diff-mod">~Δ</span>`;
       }
       right.innerHTML = rightHtml;
 
@@ -2163,6 +2541,10 @@
     const searchQuery = ($("schemSearch") && $("schemSearch").value) || "";
     const focusAfter = state.pendingFocusQuery;
     state.pendingFocusQuery = "";
+    const scopeDiff =
+      analysis && analysis.netlist_diff && analysis.netlist_diff.per_scope
+        ? analysis.netlist_diff.per_scope[scope.scope_id] || null
+        : null;
     void schematicCtrl
       .renderScope(scope, {
         mode: state.schemMode,
@@ -2171,6 +2553,8 @@
         collapseBundles: state.collapseBundles,
         collapseArrays: state.collapseArrays,
         coverageOverlay: state.coverageOverlay,
+        diffOverlay: state.diffOverlay,
+        scopeDiff,
         searchQuery,
         heatmap: state.heatmap,
         showLiveValues: state.showLiveValues,
@@ -2192,6 +2576,7 @@
     const btnLoc = $("btnSchemOpenLoc");
     const btnExp = $("btnSchemExpand");
     const btnFsm = $("btnSchemFsm");
+    const traceBar = $("crossHierTraceBar");
     if (!textEl || !btnEl) return;
     if (!sel) {
       textEl.textContent =
@@ -2202,6 +2587,10 @@
       if (btnLoc) btnLoc.style.display = "none";
       if (btnExp) btnExp.style.display = "none";
       if (btnFsm) btnFsm.style.display = "none";
+      if (traceBar) {
+        traceBar.style.display = "none";
+        traceBar.innerHTML = "";
+      }
       return;
     }
     const valStr = sel.liveValue ? ` | @cursor = ${sel.liveValue}` : "";
@@ -2239,6 +2628,46 @@
       btnEl.style.display = "inline-block";
     } else {
       btnEl.style.display = "none";
+    }
+
+    if (traceBar) {
+      const traces = (state.analysis && state.analysis.cross_traces) || {};
+      const strippedPath = sel.instancePath ? sel.instancePath.replace(/^TOP\./, "") : "";
+      const trace = (sel.instancePath && traces[sel.instancePath]) || (strippedPath && traces[strippedPath]) || null;
+      if (trace && ((trace.upstream && trace.upstream.length > 0) || (trace.downstream && trace.downstream.length > 0))) {
+        traceBar.style.display = "flex";
+        traceBar.innerHTML = "";
+        const title = document.createElement("span");
+        title.className = "cross-trace-label";
+        title.textContent = "Cross-Hier Trace:";
+        traceBar.appendChild(title);
+
+        const appendHops = (hops, dirLabel) => {
+          hops.slice(0, 4).forEach((hop) => {
+            const chip = document.createElement("button");
+            chip.className = `cross-hop-chip${hop.is_cdc ? " is-cdc" : ""}`;
+            chip.title = `${dirLabel}: ${hop.instance_path} (${hop.module_name}${hop.block_label ? " / " + hop.block_label : ""})`;
+            chip.textContent = `${dirLabel} ${hop.scope_id}.${hop.signal_name}${hop.is_cdc ? " [CDC]" : ""}`;
+            chip.addEventListener("click", () => {
+              state.pendingFocusQuery = hop.block_label || hop.signal_name;
+              setScope(hop.scope_id, true);
+              if (hop.file_path && hop.line) {
+                vscode.postMessage({ type: "openLocation", filePath: hop.file_path, line: hop.line });
+              }
+            });
+            traceBar.appendChild(chip);
+          });
+        };
+        appendHops(trace.upstream || [], "←");
+        const curPill = document.createElement("span");
+        curPill.className = "cross-hop-curr";
+        curPill.textContent = trace.net_name || sel.label;
+        traceBar.appendChild(curPill);
+        appendHops(trace.downstream || [], "→");
+      } else {
+        traceBar.style.display = "none";
+        traceBar.innerHTML = "";
+      }
     }
   }
 
@@ -2430,37 +2859,92 @@
       }
     }
 
-    // 3. Run-to-Run Signal Diff
-    const diffCard = $("diffCard");
-    const diffCont = $("diffContent");
-    const diff = state.analysis && state.analysis.run_diff;
-    if (diffCard && diffCont) {
-      if (!diff) {
-        diffCard.style.display = "none";
+    // 2b. Regression Sweep Matrix
+    const regCard = $("regressionCard");
+    const regCont = $("regressionContent");
+    const reg = meta.regressionSummary;
+    if (regCard && regCont) {
+      if (!reg || !Array.isArray(reg.cells) || reg.cells.length === 0) {
+        regCard.style.display = "none";
       } else {
-        diffCard.style.display = "block";
-        const topDeltas = (diff.top_deltas || []).slice(0, 8);
-        diffCont.innerHTML = `
-          <div class="val-detail">Signals: ${diff.prev_total_signals} → ${diff.curr_total_signals} • Newly active: ${diff.newly_active.length} • Newly dead: ${diff.newly_dead.length}</div>
-          ${
-            topDeltas.length > 0
-              ? topDeltas
-                  .map(
-                    (d) =>
-                      `<div class="history-row"><span class="net-path">${escapeHtml(d.instance_path)}</span><span>${d.prev_toggles} → ${d.curr_toggles} (${d.delta >= 0 ? "+" : ""}${d.delta})</span></div>`
-                  )
-                  .join("")
-              : ""
-          }`;
+        regCard.style.display = "block";
+        const allOk = reg.failedCells === 0 && reg.passedCells === reg.totalCells;
+        const mCov = reg.mergedCoverage;
+        const covTxt = mCov
+          ? ` • Merged Line ${Math.round(mCov.line_pct || 0)}%${mCov.user_total > 0 ? ` • SVA/CG ${Math.round(mCov.user_pct || 0)}%` : ""}`
+          : "";
+        let html = `<div class="val-detail" style="margin-bottom:6px;"><span class="test-badge ${allOk ? "pass" : "fail"}">${reg.passedCells}/${reg.totalCells} PASS</span>${escapeHtml(covTxt)} • ${Number(reg.durationSec || 0).toFixed(1)}s</div>`;
+        html += `<div class="reg-matrix-table">`;
+        for (const c of reg.cells) {
+          html += `
+            <div class="reg-cell-row">
+              <div class="reg-cell-main">
+                <span class="test-badge ${c.passed ? "pass" : "fail"}">#${c.idx}</span>
+                <strong>${escapeHtml(c.testTarget)}</strong>
+                <span class="val-detail">[${escapeHtml(c.parameterSet)}] • seed:${escapeHtml(c.seed)} • ${Number(c.durationSec || 0).toFixed(1)}s</span>
+              </div>
+              <button class="btn-ghost btn-load-cell" data-cell-id="${escapeHtml(c.id)}" title="Load this regression cell's schematic &amp; waveform">Load</button>
+            </div>`;
+        }
+        html += `</div>`;
+        regCont.innerHTML = html;
+        regCont.querySelectorAll(".btn-load-cell").forEach((btn) => {
+          btn.addEventListener("click", () => {
+            const cid = btn.getAttribute("data-cell-id");
+            if (cid) vscode.postMessage({ type: "loadRegressionCell", cellId: cid });
+          });
+        });
       }
     }
 
-    // 3b. Code & Toggle Coverage
+    // 3. Run-to-Run Signal & Netlist Diff
+    const diffCard = $("diffCard");
+    const diffCont = $("diffContent");
+    const diff = state.analysis && state.analysis.run_diff;
+    const netDiff = state.analysis && state.analysis.netlist_diff;
+    if (diffCard && diffCont) {
+      if (!diff && !netDiff) {
+        diffCard.style.display = "none";
+      } else {
+        diffCard.style.display = "block";
+        const chunks = [];
+        if (netDiff) {
+          const baseLbl = (state.analysis && state.analysis.pinned_baseline_label) || meta.pinnedBaselineLabel;
+          chunks.push(
+            `<div class="val-detail">${baseLbl ? `vs Baseline (${escapeHtml(baseLbl)}): ` : "Structural Netlist Diff: "}Scopes ${netDiff.prev_scope_count} → ${netDiff.curr_scope_count} • +${netDiff.added_blocks_count || 0} / -${netDiff.removed_blocks_count || 0} / ~${netDiff.modified_blocks_count || 0} blocks</div>`
+          );
+          if ((netDiff.added_scopes || []).length > 0 || (netDiff.removed_scopes || []).length > 0) {
+            chunks.push(
+              `<div class="val-detail">Added scopes: ${(netDiff.added_scopes || []).map(escapeHtml).join(", ") || "none"} • Removed: ${(netDiff.removed_scopes || []).map(escapeHtml).join(", ") || "none"}</div>`
+            );
+          }
+        }
+        if (diff) {
+          const topDeltas = (diff.top_deltas || []).slice(0, 8);
+          chunks.push(
+            `<div class="val-detail">Signals: ${diff.prev_total_signals} → ${diff.curr_total_signals} • Newly active: ${diff.newly_active.length} • Newly dead: ${diff.newly_dead.length}</div>`
+          );
+          if (topDeltas.length > 0) {
+            chunks.push(
+              topDeltas
+                .map(
+                  (d) =>
+                    `<div class="history-row"><span class="net-path">${escapeHtml(d.instance_path)}</span><span>${d.prev_toggles} → ${d.curr_toggles} (${d.delta >= 0 ? "+" : ""}${d.delta})</span></div>`
+                )
+                .join("")
+            );
+          }
+        }
+        diffCont.innerHTML = chunks.join("");
+      }
+    }
+
+    // 3b. Code, Toggle & SVA/Covergroup Coverage
     const covCard = $("coverageCard");
     const covCont = $("coverageContent");
     const cov = state.analysis && state.analysis.coverage;
     if (covCard && covCont) {
-      if (!cov || (cov.line_total === 0 && cov.toggle_total === 0 && cov.branch_total === 0)) {
+      if (!cov || (cov.line_total === 0 && cov.toggle_total === 0 && cov.branch_total === 0 && (!cov.user_total || cov.user_total === 0))) {
         covCard.style.display = "none";
       } else {
         covCard.style.display = "block";
@@ -2476,6 +2960,7 @@
         let html = bar("Line Coverage", cov.line_pct, cov.line_covered, cov.line_total);
         if (cov.toggle_total > 0) html += bar("Toggle Coverage", cov.toggle_pct, cov.toggle_covered, cov.toggle_total);
         if (cov.branch_total > 0) html += bar("Branch Coverage", cov.branch_pct, cov.branch_covered, cov.branch_total);
+        if (cov.user_total > 0) html += bar("SVA & Covergroup Coverage", cov.user_pct || 0, cov.user_covered || 0, cov.user_total);
         html += `<div class="toolbar-inline" style="margin:6px 0;"><button id="btnCovApplySchem" class="btn-secondary">${state.coverageOverlay ? "Hide Schematic Overlay" : "Overlay on Schematic"}</button></div>`;
         covCont.innerHTML = html;
         covCont.querySelector("#btnCovApplySchem")?.addEventListener("click", () => {
@@ -2491,7 +2976,7 @@
           fRow.className = "cov-file-row";
           const pct = Math.round(fc.line_pct || 0);
           const tier = pct >= 90 ? "cov-hi" : pct >= 60 ? "cov-mid" : "cov-low";
-          const missed = (fc.uncovered_lines || []).slice(0, 8);
+          const missed = (fc.line_misses || fc.uncovered_lines || []).slice(0, 8);
           fRow.innerHTML = `
             <div class="cov-file-head">
               <span class="file-name" title="${escapeHtml(fc.file_path)}">${escapeHtml(basename(fc.file_path))}</span>
@@ -2514,6 +2999,32 @@
             });
           });
           covCont.appendChild(fRow);
+        }
+
+        const userPts = cov.user_points || [];
+        if (userPts.length > 0) {
+          const upWrap = document.createElement("div");
+          upWrap.className = "cov-user-points";
+          upWrap.innerHTML = `<div class="val-detail" style="font-weight:600;margin-top:6px;">SVA Properties &amp; Covergroups</div>`;
+          for (const pt of userPts.slice(0, 24)) {
+            const uRow = document.createElement("div");
+            uRow.className = "cov-file-row cov-user-row";
+            const hitCls = pt.hits > 0 ? "cov-hi" : "cov-low";
+            const kindBadge = pt.kind === "cover_property" ? "SVA" : "CG";
+            uRow.innerHTML = `
+              <div class="cov-file-head">
+                <span><span class="qf-kind-tag">${kindBadge}</span> <strong>${escapeHtml(pt.name)}</strong> <span class="val-detail">${escapeHtml(basename(pt.file_path))}:${pt.line}</span></span>
+                <span class="tree-cov-pill ${hitCls}">${pt.hits} hits</span>
+              </div>`;
+            if (pt.file_path && pt.line) {
+              uRow.style.cursor = "pointer";
+              uRow.addEventListener("click", () => {
+                vscode.postMessage({ type: "openLocation", filePath: pt.file_path, line: pt.line });
+              });
+            }
+            upWrap.appendChild(uRow);
+          }
+          covCont.appendChild(upWrap);
         }
       }
     }
@@ -2604,8 +3115,17 @@
           renderActiveSchematic(false);
           renderNetsList();
         }
+        syncScrubberBounds();
+        syncSettingsInputs();
         renderConsoleExtras();
         renderStatusAndChrome();
+        break;
+      }
+      case "regressionUpdate": {
+        if (state.meta) {
+          state.meta.regressionSummary = msg.summary || null;
+          renderConsoleExtras();
+        }
         break;
       }
       case "scopeData": {
@@ -2647,6 +3167,12 @@
       }
       case "liveValues": {
         state.liveValues = msg.values || {};
+        if (typeof msg.time === "number" && Number.isFinite(msg.time)) {
+          const tsInfo = parseTimescaleInfo();
+          const msgNsScale = unitToNsFactor(msg.units || tsInfo.unit);
+          const ticks = tsInfo.nsScale > 0 ? (msg.time * msgNsScale) / tsInfo.nsScale : msg.time;
+          updateScrubberDisplay(ticks);
+        }
         const badge = $("liveCursorBadge");
         if (badge) {
           if (typeof msg.time === "number") {

@@ -707,6 +707,44 @@ export async function addNetToVaporView(
   }
 }
 
+export async function setVaporViewCursorTime(
+  waveformPath: string,
+  timeVal: number,
+  units = "ns"
+): Promise<boolean> {
+  if (!fs.existsSync(waveformPath) || !Number.isFinite(timeVal)) {
+    return false;
+  }
+  const uriStr = vscode.Uri.file(waveformPath).toString();
+  const clamped = Math.max(0, timeVal);
+  const unitStr = units || "ns";
+  const vvApi = await getVaporViewApi();
+  if (vvApi?.setMarker) {
+    try {
+      await vvApi.setMarker({
+        uri: uriStr,
+        time: clamped,
+        units: unitStr,
+        markerType: 0,
+      });
+      return true;
+    } catch {
+      // fall back to command
+    }
+  }
+  try {
+    await vscode.commands.executeCommand("waveformViewer.setMarker", {
+      uri: uriStr,
+      time: clamped,
+      units: unitStr,
+      markerType: 0,
+    });
+    return true;
+  } catch {
+    return false;
+  }
+}
+
 export async function jumpVaporViewToTime(
   waveformPath: string,
   timeNs: number,

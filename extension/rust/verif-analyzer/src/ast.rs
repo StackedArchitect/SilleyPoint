@@ -192,7 +192,7 @@ fn parse_range_width(range: &str) -> Option<u32> {
     Some((a - b).unsigned_abs() as u32 + 1)
 }
 
-fn parse_sv_const(name: &str) -> Option<u64> {
+pub fn parse_sv_const(name: &str) -> Option<u64> {
     let trimmed = name.trim();
     if let Ok(v) = trimmed.parse::<u64>() {
         return Some(v);

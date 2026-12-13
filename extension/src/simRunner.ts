@@ -173,6 +173,21 @@ function parseAnalysisContent(
         if (f.file_path) f.file_path = convertLoc(f.file_path);
       }
     }
+    if (parsed.coverage?.user_points) {
+      for (const pt of parsed.coverage.user_points) {
+        if (pt.file_path) pt.file_path = convertLoc(pt.file_path);
+      }
+    }
+    if (parsed.cross_traces) {
+      for (const tr of Object.values(parsed.cross_traces)) {
+        for (const hop of tr.upstream || []) {
+          if (hop.file_path) hop.file_path = convertLoc(hop.file_path);
+        }
+        for (const hop of tr.downstream || []) {
+          if (hop.file_path) hop.file_path = convertLoc(hop.file_path);
+        }
+      }
+    }
     parsed.analysisDirHost = path.dirname(analysisPath);
     return parsed;
   } catch {
@@ -200,24 +215,30 @@ export function loadScopeJson(
   }
 }
 
+export interface RunExecutionOptions {
+  outDirHostOverride?: string;
+  simBuildSuffix?: string;
+  baselineAnalysisHost?: string;
+  trackSingleProc?: boolean;
+  onSpawned?: (ctrl: ProcessController, pgidFileHost: string) => void;
+}
+
 export class SimulationRunner {
   private activeProc: ProcessController | null = null;
   private activePgidFileHost: string | null = null;
+  private extraActiveProcs = new Set<{ ctrl: ProcessController; pgidFileHost: string }>();
   private activeDistro = "Ubuntu";
 
   constructor(private readonly extensionPath: string) {}
 
   public isRunning(): boolean {
-    return this.activeProc !== null;
+    return this.activeProc !== null || this.extraActiveProcs.size > 0;
   }
 
-  public stop(): void {
-    if (!this.activeProc) {
-      return;
-    }
-    if (isWindowsHost() && this.activePgidFileHost && fs.existsSync(this.activePgidFileHost)) {
+  private killPgidFile(pgidFileHost: string | null): void {
+    if (isWindowsHost() && pgidFileHost && fs.existsSync(pgidFileHost)) {
       try {
-        const pgid = fs.readFileSync(this.activePgidFileHost, "utf-8").trim();
+        const pgid = fs.readFileSync(pgidFileHost, "utf-8").trim();
         if (/^\d+$/.test(pgid)) {
           cp.spawn("wsl.exe", ["-d", this.activeDistro, "-e", "kill", "-TERM", `-${pgid}`], {
             windowsHide: true,
@@ -227,8 +248,19 @@ export class SimulationRunner {
         // Ignore cleanup errors
       }
     }
-    this.activeProc.stop();
-    this.activeProc = null;
+  }
+
+  public stop(): void {
+    if (this.activeProc) {
+      this.killPgidFile(this.activePgidFileHost);
+      this.activeProc.stop();
+      this.activeProc = null;
+    }
+    for (const item of Array.from(this.extraActiveProcs)) {
+      this.killPgidFile(item.pgidFileHost);
+      item.ctrl.stop();
+    }
+    this.extraActiveProcs.clear();
   }
 
   public async runDoctor(tempDirHost: string, workspaceRoot?: string): Promise<DoctorReport> {
@@ -328,9 +360,11 @@ export class SimulationRunner {
     config: SimulationConfig,
     mode: "sim" | "elaborate",
     onLine: (line: string) => void,
-    onStage?: (stage: PipelineStage, detail?: string) => void
+    onStage?: (stage: PipelineStage, detail?: string) => void,
+    options?: RunExecutionOptions
   ): Promise<SimulationResult> {
-    if (this.activeProc) {
+    const trackSingle = options?.trackSingleProc !== false;
+    if (trackSingle && this.isRunning()) {
       return Promise.reject(new Error("A simulation is already running."));
     }
 
@@ -344,7 +378,7 @@ export class SimulationRunner {
       workspaceRoot ||
       (config.testFilePath ? path.dirname(config.testFilePath) : path.dirname(config.rtlFiles[0]));
 
-    const outDirHost = path.join(baseRoot, "sim_out");
+    const outDirHost = options?.outDirHostOverride || path.join(baseRoot, "sim_out");
     fs.mkdirSync(outDirHost, { recursive: true });
 
     const projHash = crypto.createHash("sha1").update(baseRoot).digest("hex").slice(0, 12);
@@ -354,7 +388,8 @@ export class SimulationRunner {
       workspaceRoot || baseRoot
     );
     const homeDirPosix = homeDir.replace(/\/$/, "");
-    const simBuildWsl = `${homeDirPosix}/.cache/silleypoint/${projHash}/sim_build`;
+    const buildDirName = options?.simBuildSuffix ? `sim_build_${options.simBuildSuffix}` : "sim_build";
+    const simBuildWsl = `${homeDirPosix}/.cache/silleypoint/${projHash}/${buildDirName}`;
 
     const configHostPath = path.join(outDirHost, "run_config.json");
     const pgidHostPath = path.join(outDirHost, ".sim_pgid");
@@ -365,7 +400,9 @@ export class SimulationRunner {
         // ignore
       }
     }
-    this.activePgidFileHost = pgidHostPath;
+    if (trackSingle) {
+      this.activePgidFileHost = pgidHostPath;
+    }
 
     const testDir = config.testFilePath ? path.dirname(config.testFilePath) : baseRoot;
     const testModule = config.testFilePath ? path.basename(config.testFilePath, ".py") : "";
@@ -414,6 +451,11 @@ export class SimulationRunner {
       compile_top_module: compileTop,
       sv_tb_top_module: config.svTbTopModule || "",
       enable_coverage: Boolean(config.enableCoverage),
+      enable_assertions: config.enableAssertions !== false,
+      baseline_analysis_path:
+        options?.baselineAnalysisHost && fs.existsSync(options.baselineAnalysisHost)
+          ? hostToWslPath(options.baselineAnalysisHost)
+          : "",
       test_modules: testModule,
       testcase: config.testcase,
       python_paths: pythonPaths,
@@ -469,13 +511,18 @@ export class SimulationRunner {
         onLine(line);
       };
 
+      let procEntry: { ctrl: ProcessController; pgidFileHost: string } | null = null;
       const ctrl = spawnWslOrLocal(
         distro,
         [pythonExe, scriptWsl, configWsl],
         handleLine,
         (code) => {
-          this.activeProc = null;
-          this.activePgidFileHost = null;
+          if (trackSingle) {
+            this.activeProc = null;
+            this.activePgidFileHost = null;
+          } else if (procEntry) {
+            this.extraActiveProcs.delete(procEntry);
+          }
           if (code === 130) {
             cancelled = true;
           }
@@ -520,8 +567,12 @@ export class SimulationRunner {
           });
         },
         (err) => {
-          this.activeProc = null;
-          this.activePgidFileHost = null;
+          if (trackSingle) {
+            this.activeProc = null;
+            this.activePgidFileHost = null;
+          } else if (procEntry) {
+            this.extraActiveProcs.delete(procEntry);
+          }
           onLine(`[ERROR] Failed to launch simulation process: ${err.message}`);
           resolve({
             mode,
@@ -534,7 +585,85 @@ export class SimulationRunner {
         }
       );
 
-      this.activeProc = ctrl;
+      if (trackSingle) {
+        this.activeProc = ctrl;
+      } else {
+        procEntry = { ctrl, pgidFileHost: pgidHostPath };
+        this.extraActiveProcs.add(procEntry);
+      }
+      options?.onSpawned?.(ctrl, pgidHostPath);
+    });
+  }
+
+  public async mergeCoverage(
+    workspaceRoot: string | undefined,
+    topModule: string,
+    maxSignals: number,
+    outDirHost: string,
+    simBuildSuffix: string,
+    covInputsHost: string[],
+    waveHostPath: string | undefined,
+    onLine: (line: string) => void
+  ): Promise<{ coverageDatPath?: string; analysisPath?: string; analysis?: DesignAnalysis | null }> {
+    const validInputs = covInputsHost.filter((p) => p && fs.existsSync(p));
+    if (validInputs.length === 0) {
+      return {};
+    }
+
+    const vsCfg = vscode.workspace.getConfiguration("silleypoint");
+    const distro = vsCfg.get<string>("wslDistro", "Ubuntu") || "Ubuntu";
+    const venvRaw = vsCfg.get<string>("pythonVenvPath", "") || "";
+    const baseRoot = workspaceRoot || path.dirname(outDirHost);
+    const projHash = crypto.createHash("sha1").update(baseRoot).digest("hex").slice(0, 12);
+    const { pythonExe, homeDir } = await resolveWslPythonAndHomeAsync(distro, venvRaw, baseRoot);
+    const homeDirPosix = homeDir.replace(/\/$/, "");
+    const buildDirName = simBuildSuffix ? `sim_build_${simBuildSuffix}` : "sim_build";
+    const simBuildWsl = `${homeDirPosix}/.cache/silleypoint/${projHash}/${buildDirName}`;
+
+    fs.mkdirSync(outDirHost, { recursive: true });
+    const cfgHostPath = path.join(outDirHost, "merge_cov_config.json");
+    const bundledAnalyzerHost = path.join(this.extensionPath, "resources", "bin", "verif-analyzer");
+    const rustDirHost = path.join(this.extensionPath, "rust", "verif-analyzer");
+
+    const payload = {
+      mode: "merge-cov",
+      top_module: topModule,
+      compile_top_module: topModule,
+      max_signals: maxSignals || 40,
+      sim_build_dir: simBuildWsl,
+      out_dir: hostToWslPath(outDirHost),
+      cov_inputs: validInputs.map(hostToWslPath),
+      wave_file: waveHostPath && fs.existsSync(waveHostPath) ? hostToWslPath(waveHostPath) : "",
+      wave_host_path: waveHostPath || "",
+      analyzer_bin: fs.existsSync(bundledAnalyzerHost) ? hostToWslPath(bundledAnalyzerHost) : "",
+      rust_manifest_dir: fs.existsSync(rustDirHost) ? hostToWslPath(rustDirHost) : "",
+    };
+    fs.writeFileSync(cfgHostPath, JSON.stringify(payload, null, 2), "utf-8");
+
+    const scriptWsl = hostToWslPath(path.join(this.extensionPath, "resources", "run_sim.py"));
+    const cfgWsl = hostToWslPath(cfgHostPath);
+
+    return new Promise((resolve) => {
+      const ctrl = spawnWslOrLocal(
+        distro,
+        [pythonExe, scriptWsl, cfgWsl],
+        onLine,
+        (code) => {
+          void code;
+          const covHost = path.join(outDirHost, "coverage.dat");
+          const analysisHost = path.join(outDirHost, "analysis.json");
+          resolve({
+            coverageDatPath: fs.existsSync(covHost) ? covHost : undefined,
+            analysisPath: fs.existsSync(analysisHost) ? analysisHost : undefined,
+            analysis: fs.existsSync(analysisHost) ? loadAnalysisJson(analysisHost, distro) : null,
+          });
+        },
+        (err) => {
+          onLine(`[ERROR] Failed merging regression coverage: ${err.message}`);
+          resolve({});
+        }
+      );
+      void ctrl;
     });
   }
 }

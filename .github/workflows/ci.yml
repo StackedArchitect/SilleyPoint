@@ -147,7 +147,7 @@ jobs:
             test -s "$OUT/coverage.dat"
             test -s "$OUT/results.xml"
             test -s "$OUT/analysis.json"
-            python3 -c "import json; d=json.load(open('$OUT/analysis.json')); assert d['coverage']['line_total'] > 0; print('CI SV E2E coverage:', d['coverage']['line_pct'])"
+            python3 -c "import json; d=json.load(open('$OUT/analysis.json')); assert d['coverage']['line_total'] > 0 and d['coverage']['user_total'] > 0; assert len(d['clock_edges']) > 0; print('CI SV E2E coverage:', d['coverage']['line_pct'], 'SVA:', d['coverage']['user_covered'], '/', d['coverage']['user_total'])"
           else
             echo "Skipping --binary check on older apt Verilator"
           fi

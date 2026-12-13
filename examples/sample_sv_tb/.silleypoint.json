@@ -5,6 +5,18 @@
   "simMode": "sv_binary",
   "svTbTopModule": "tb_packet_arb",
   "enableCoverage": true,
+  "enableAssertions": true,
+  "regressionSpec": {
+    "testTargets": [],
+    "parameterSets": [
+      "LANES=4"
+    ],
+    "seeds": [
+      "101",
+      "202"
+    ],
+    "concurrency": 2
+  },
   "rtlFiles": [
     "rtl/lane_counter.sv",
     "rtl/packet_arb_dut.sv",

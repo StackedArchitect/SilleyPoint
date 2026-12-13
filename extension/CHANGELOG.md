@@ -2,6 +2,13 @@
 
 All notable changes to **SilleyPoint** are documented in this file.
 
+## [0.4.0] - 2026-12-13
+
+- **Multi-Run Regression Matrix & Merged Coverage**: Sweep cartesian `Testcases x -G Parameters x Seeds` matrices from Setup (reusing compiled Verilator binaries per parameter set), merge `coverage.dat` across cells (`verilator_coverage --write`), and load any cell's schematic & waveform with one click.
+- **Cross-Hierarchy Tracing, CDC Badges & Netlist Diff**: Trace net drivers/loads across submodule boundaries with clickable scope jumps, inspect highlighted Clock-Domain Crossing (`CDC`) wires & hazards, and pin netlist baselines (`Pin Base` / `Diff` overlay) across Elaborate and Sim runs.
+- **Schematic Time-Scrubber & ELK FSM Diagrams**: Scrub clock edges and play live cursor values directly from the Schematic toolbar in sync with VaporView, and open Web-Worker ELK-routed FSM diagrams showing visit counts and clickable entry timestamps.
+- **Default `--assert` & SVA/Covergroup Tracking**: Collect `cover property` and `covergroup` metrics (`v_user/*`) alongside Line/Toggle/Branch coverage with dedicated purple/amber RTL editor gutters and updated `sample_sv_tb` demo.
+
 ## [0.3.1] - 2026-12-13
 
 - **Verilator `5.020+` & Ubuntu 24.04 CI Fix**: Added `--xml-only` AST-to-JSON bridge and `SP_COVERAGE_FILE` / `coverage.dat` `page=v_*` compatibility in `run_sim.py` and `verif-analyzer` (`coverage.rs`) so Pure-SV `--binary` simulation, `--coverage` overlays, FSM extraction, and `Elaborate & Lint` work cleanly on stock Ubuntu 24.04 `apt` Verilator (`5.020`), plus fixed `sp_sv_main.cpp` C++ compilation.

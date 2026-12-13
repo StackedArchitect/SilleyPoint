@@ -3,6 +3,7 @@ mod coverage;
 mod diff;
 mod relevance;
 mod schematic;
+mod trace;
 mod vaporview_session;
 mod waveform;
 
@@ -15,11 +16,15 @@ use std::time::Instant;
 
 use ast::parse_verilator_json;
 use coverage::{parse_coverage_file, CoverageReport};
-use diff::{compute_run_diff, RunDiffSummary};
+use diff::{compute_netlist_diff, compute_run_diff, NetlistDiffSummary, RunDiffSummary};
 use relevance::{rank_relevant_nets, RelevantNet};
-use schematic::{build_schematic_bundle, HierarchyNode, SchematicScope, ScopeManifestEntry};
+use schematic::{
+    attach_waveform_timeline_to_scopes, build_schematic_bundle, collect_fsm_timeline_specs,
+    HierarchyNode, SchematicScope, ScopeManifestEntry,
+};
+use trace::{build_cross_hier_traces, CrossHierTrace};
 use vaporview_session::build_vaporview_session;
-use waveform::analyze_waveform;
+use waveform::analyze_waveform_with_extras;
 
 #[derive(Parser, Debug)]
 #[command(name = "verif-analyzer", version, about = "Verilator AST + wellen waveform analyzer")]
@@ -67,13 +72,17 @@ struct AnalysisOutput {
     dead_count: usize,
     total_scopes: usize,
     analyze_ms: f64,
+    primary_clock: String,
+    clock_edges: Vec<u64>,
     hierarchy: Option<HierarchyNode>,
     scope_manifest: BTreeMap<String, ScopeManifestEntry>,
     schematics: BTreeMap<String, SchematicScope>,
     relevant_nets: Vec<RelevantNet>,
     quick_index: Vec<QuickSearchEntry>,
+    cross_traces: BTreeMap<String, CrossHierTrace>,
     coverage: Option<CoverageReport>,
     run_diff: Option<RunDiffSummary>,
+    netlist_diff: Option<NetlistDiffSummary>,
 }
 
 fn package_scopes_for_output(
@@ -188,19 +197,24 @@ fn main() -> Result<(), String> {
         _ => None,
     };
 
-    let wf_summary = match &args.wave {
-        Some(wave) if wave.exists() => match analyze_waveform(wave) {
-            Ok(w) => Some(w),
+    let fsm_specs = parsed_ast
+        .as_ref()
+        .map(collect_fsm_timeline_specs)
+        .unwrap_or_default();
+
+    let (wf_summary, wf_extras) = match &args.wave {
+        Some(wave) if wave.exists() => match analyze_waveform_with_extras(wave, &fsm_specs) {
+            Ok((w, ex)) => (Some(w), Some(ex)),
             Err(err) => {
                 if parsed_ast.is_some() {
                     eprintln!("[ANALYZER] Warning: {err}; falling back to AST-only analysis.");
-                    None
+                    (None, None)
                 } else {
                     return Err(err);
                 }
             }
         },
-        _ => None,
+        _ => (None, None),
     };
 
     let wave_signals = wf_summary
@@ -221,13 +235,17 @@ fn main() -> Result<(), String> {
         _ => None,
     };
 
-    let (hierarchy, schematics) = if let Some(ref ast) = parsed_ast {
+    let (hierarchy, mut schematics) = if let Some(ref ast) = parsed_ast {
         build_schematic_bundle(ast, wave_signals, parsed_cov.as_ref())
     } else {
         (None, BTreeMap::new())
     };
+    if let Some(ref extras) = wf_extras {
+        attach_waveform_timeline_to_scopes(&mut schematics, extras);
+    }
 
     let relevant_nets = rank_relevant_nets(parsed_ast.as_ref(), wave_signals, args.max_signals);
+    let cross_traces = build_cross_hier_traces(&schematics, hierarchy.as_ref(), &relevant_nets);
     let selected_count = relevant_nets.iter().filter(|n| n.selected).count();
     let dead_count = if wf_summary.is_some() {
         relevant_nets.iter().filter(|n| n.is_dead).count()
@@ -254,6 +272,11 @@ fn main() -> Result<(), String> {
     } else {
         None
     };
+    let netlist_diff = args
+        .prev
+        .as_ref()
+        .filter(|p| p.exists())
+        .and_then(|p| compute_netlist_diff(p, &schematics));
 
     if let Some(ref sess_path) = args.vaporview_session {
         if wf_summary.is_some() {
@@ -329,13 +352,17 @@ fn main() -> Result<(), String> {
         dead_count,
         total_scopes,
         analyze_ms,
+        primary_clock: wf_extras.as_ref().map(|e| e.primary_clock.clone()).unwrap_or_default(),
+        clock_edges: wf_extras.as_ref().map(|e| e.clock_edges.clone()).unwrap_or_default(),
         hierarchy,
         scope_manifest,
         schematics: inlined_schematics,
         relevant_nets,
         quick_index,
+        cross_traces,
         coverage: parsed_cov.map(|c| c.report),
         run_diff,
+        netlist_diff,
     };
 
     if let Some(parent) = args.out.parent() {
@@ -698,5 +725,91 @@ mod tests {
         assert_eq!(mon_nodes[0].array_members.as_ref().unwrap().len(), 4);
 
         let _ = fs::remove_dir_all(&tmp_dir);
+    }
+
+    #[test]
+    fn test_cdc_cross_hier_trace_and_netlist_diff() {
+        let mut prev_dir = std::env::temp_dir();
+        let stamp = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
+        prev_dir.push(format!("sp_v04_rust_test_{stamp}"));
+        let _ = fs::create_dir_all(&prev_dir);
+        let meta_path = prev_dir.join("m.json");
+        let tree_path = prev_dir.join("t.json");
+        fs::write(&meta_path, r#"{"files":{"f1":{"filename":"cdc.sv","realpath":"cdc.sv"}}}"#).unwrap();
+
+        let tree_json = serde_json::json!({
+            "miscsp": [{"type":"TYPETABLE","typesp":[{"type":"BASICDTYPE","addr":"d1","name":"logic"}]}],
+            "modulesp": [
+                {
+                    "type":"MODULE","addr":"m_child","name":"child_rx","origName":"child_rx","level":2,"loc":"f1,10:1",
+                    "stmtsp": [
+                        {"type":"VAR","addr":"c_clk","name":"clk_b","dtypep":"d1","direction":"INPUT","isPrimaryIO":true,"loc":"f1,10:1"},
+                        {"type":"VAR","addr":"c_in","name":"din","dtypep":"d1","direction":"INPUT","isPrimaryIO":true,"loc":"f1,10:1"},
+                        {"type":"VAR","addr":"c_out","name":"q","dtypep":"d1","direction":"OUTPUT","isPrimaryIO":true,"loc":"f1,10:1"},
+                        {"type":"ALWAYS","keyword":"always_ff","loc":"f1,12:1",
+                         "sentreep":[{"type":"SENTREE","sensesp":[{"type":"SENITEM","edgeType":"POS","sensp":[{"type":"VARREF","name":"clk_b","varp":"c_clk","access":"RD"}]}]}],
+                         "stmtsp":[{"type":"ASSIGNDLY","loc":"f1,13:1","lhsp":[{"type":"VARREF","name":"q","varp":"c_out","access":"WR"}],"rhsp":[{"type":"VARREF","name":"din","varp":"c_in","access":"RD"}]}]}
+                    ]
+                },
+                {
+                    "type":"MODULE","addr":"m_top","name":"cdc_top","origName":"cdc_top","level":1,"loc":"f1,1:1",
+                    "stmtsp": [
+                        {"type":"VAR","addr":"t_clka","name":"clk_a","dtypep":"d1","direction":"INPUT","isPrimaryIO":true,"loc":"f1,1:1"},
+                        {"type":"VAR","addr":"t_clkb","name":"clk_b","dtypep":"d1","direction":"INPUT","isPrimaryIO":true,"loc":"f1,1:1"},
+                        {"type":"VAR","addr":"t_a","name":"sig_a","dtypep":"d1","direction":"NONE","loc":"f1,2:1"},
+                        {"type":"VAR","addr":"t_b","name":"sig_b","dtypep":"d1","direction":"NONE","loc":"f1,2:1"},
+                        {"type":"VAR","addr":"t_y","name":"sig_y","dtypep":"d1","direction":"OUTPUT","isPrimaryIO":true,"loc":"f1,1:1"},
+                        {"type":"ALWAYS","keyword":"always_ff","loc":"f1,3:1",
+                         "sentreep":[{"type":"SENTREE","sensesp":[{"type":"SENITEM","edgeType":"POS","sensp":[{"type":"VARREF","name":"clk_a","varp":"t_clka","access":"RD"}]}]}],
+                         "stmtsp":[{"type":"ASSIGNDLY","loc":"f1,4:1","lhsp":[{"type":"VARREF","name":"sig_a","varp":"t_a","access":"WR"}],"rhsp":[{"type":"CONST","name":"1'b1"}]}]},
+                        {"type":"ALWAYS","keyword":"always_ff","loc":"f1,5:1",
+                         "sentreep":[{"type":"SENTREE","sensesp":[{"type":"SENITEM","edgeType":"POS","sensp":[{"type":"VARREF","name":"clk_b","varp":"t_clkb","access":"RD"}]}]}],
+                         "stmtsp":[{"type":"ASSIGNDLY","loc":"f1,6:1","lhsp":[{"type":"VARREF","name":"sig_b","varp":"t_b","access":"WR"}],"rhsp":[{"type":"VARREF","name":"sig_a","varp":"t_a","access":"RD"}]}]},
+                        {"type":"CELL","name":"u_rx","modName":"child_rx","modp":"m_child","loc":"f1,7:1",
+                         "pinsp":[
+                            {"name":"clk_b","exprp":[{"type":"VARREF","name":"clk_b","varp":"t_clkb","access":"RD"}]},
+                            {"name":"din","exprp":[{"type":"VARREF","name":"sig_b","varp":"t_b","access":"RD"}]},
+                            {"name":"q","exprp":[{"type":"VARREF","name":"sig_y","varp":"t_y","access":"WR"}]}
+                         ]}
+                    ]
+                }
+            ]
+        });
+        fs::write(&tree_path, serde_json::to_string(&tree_json).unwrap()).unwrap();
+        let ast = parse_verilator_json(&tree_path, &meta_path, "cdc_top").unwrap();
+        let (hier, scopes) = build_schematic_bundle(&ast, &[], None);
+        let top_sc = scopes.get("cdc_top").unwrap();
+        assert!(top_sc.edges.iter().any(|e| e.is_cdc && e.src_clock.as_deref() == Some("clk_a") && e.dst_clock.as_deref() == Some("clk_b")));
+        assert!(top_sc.nodes.iter().any(|n| n.hazards.iter().any(|h| h.kind == "cdc")));
+
+        let rel = rank_relevant_nets(Some(&ast), &[], 40);
+        let traces = build_cross_hier_traces(&scopes, hier.as_ref(), &rel);
+        let din_trace = traces.values().find(|tr| tr.net_name == "sig_b" && !tr.downstream.is_empty());
+        assert!(din_trace.is_some(), "expected cross-hierarchy trace across sig_b -> child_rx");
+
+        // Write a slightly different prior analysis snapshot and check NetlistDiffSummary
+        let prev_out = prev_dir.join("prev.json");
+        let prev_stub = serde_json::json!({
+            "scope_manifest": {
+                "cdc_top": {"rel_path": null}
+            },
+            "schematics": {
+                "cdc_top": {
+                    "nodes": [
+                        {"id": "removed_dummy", "label": "old_blk", "node_type": "always_comb", "subtitle": "L99", "pins": []}
+                    ],
+                    "edges": [{"net_name": "stale_net"}]
+                }
+            }
+        });
+        fs::write(&prev_out, serde_json::to_string(&prev_stub).unwrap()).unwrap();
+        let ndiff = compute_netlist_diff(&prev_out, &scopes).unwrap();
+        assert!(ndiff.added_blocks_count > 0);
+        assert_eq!(ndiff.removed_blocks_count, 1);
+
+        let _ = fs::remove_dir_all(&prev_dir);
     }
 }

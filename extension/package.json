@@ -2,7 +2,7 @@
   "name": "silleypoint",
   "displayName": "SilleyPoint — RTL-to-GDS Verification Studio",
   "description": "Zero-CLI SystemVerilog/Verilog verification studio inside VS Code: Verilator + cocotb/pyuvm execution, native Rust AST/waveform analyzer, interactive ELK block schematic, grouped VaporView wave sync, and live cursor back-annotation.",
-  "version": "0.3.1",
+  "version": "0.4.0",
   "publisher": "StackedArchitect",
   "license": "MIT",
   "icon": "media/icon.png",
@@ -125,6 +125,16 @@
         "command": "silleypoint.toggleCoverageGutter",
         "title": "SilleyPoint: Toggle Editor Coverage Gutters",
         "icon": "$(pass)"
+      },
+      {
+        "command": "silleypoint.pinNetlistBaseline",
+        "title": "SilleyPoint: Pin Current Netlist as Diff Baseline",
+        "icon": "$(pin)"
+      },
+      {
+        "command": "silleypoint.runRegression",
+        "title": "SilleyPoint: Run Multi-Seed & Parameter Regression Sweep",
+        "icon": "$(run-all)"
       }
     ],
     "menus": {
@@ -254,7 +264,19 @@
         "silleypoint.coverageGutter": {
           "type": "boolean",
           "default": true,
-          "description": "Show Verilator line coverage gutter indicators directly in RTL source editors when coverage data is loaded."
+          "description": "Show Verilator line and SVA/covergroup coverage gutter indicators directly in RTL source editors when coverage data is loaded."
+        },
+        "silleypoint.enableAssertions": {
+          "type": "boolean",
+          "default": true,
+          "description": "Enable SystemVerilog SVA assertions & functional cover properties (--assert) for Verilator builds."
+        },
+        "silleypoint.playbackIntervalMs": {
+          "type": "number",
+          "default": 350,
+          "minimum": 80,
+          "maximum": 3000,
+          "description": "Step interval in milliseconds when playing schematic live-value frames across clock edges."
         }
       }
     }

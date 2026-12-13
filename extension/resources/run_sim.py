@@ -54,6 +54,7 @@ def compute_build_signature(cfg: dict) -> str:
         "trace_depth": int(cfg.get("trace_depth", 0) or 0),
         "trace_max_array": int(cfg.get("trace_max_array", 0) or 0),
         "enable_coverage": bool(cfg.get("enable_coverage", False)),
+        "enable_assertions": bool(cfg.get("enable_assertions", True)),
         "has_user_dumpfile": has_user_dump,
         "timing": bool(cfg.get("timing", False)),
         "no_fatal": bool(cfg.get("no_fatal", False)),
@@ -202,6 +203,9 @@ def build_common_verilator_flags(cfg: dict) -> list[str]:
         arg_clean = str(arg).strip()
         if arg_clean:
             flags.append(arg_clean)
+
+    if cfg.get("enable_assertions", True) and "--assert" not in flags:
+        flags.append("--assert")
 
     return flags
 
@@ -384,8 +388,11 @@ def run_verif_analyzer(
             cmd.extend(["--vaporview-session", str(cfg["vaporview_session_path"])])
     if cov_file and cov_file.exists() and cov_file.stat().st_size > 0:
         cmd.extend(["--cov", str(cov_file)])
-    if prev_analysis.exists() and wave_file and wave_file.exists() and wave_file.stat().st_size > 16:
-        cmd.extend(["--prev", str(prev_analysis)])
+    baseline_raw = str(cfg.get("baseline_analysis_path", "") or "").strip()
+    baseline_path = pathlib.Path(baseline_raw) if baseline_raw else None
+    compare_prev = baseline_path if (baseline_path and baseline_path.exists()) else prev_analysis
+    if compare_prev and compare_prev.exists():
+        cmd.extend(["--prev", str(compare_prev)])
 
     a_rc, _ = run_streaming(cmd, out_dir, base_env)
     if a_rc == 0 and analysis_file.exists():
@@ -1062,6 +1069,75 @@ def _synthesize_sv_results_xml(
     return check_results_xml(results_file)
 
 
+def _merge_cov_files_python(cov_paths: list[pathlib.Path], out_cov: pathlib.Path) -> bool:
+    counts: dict[str, int] = {}
+    order: list[str] = []
+    line_re = re.compile(r"^C\s+'([^']+)'\s+(\d+)\s*$")
+    for p in cov_paths:
+        try:
+            for raw in p.read_text(encoding="utf-8", errors="ignore").splitlines():
+                m = line_re.match(raw.strip())
+                if not m:
+                    continue
+                key = m.group(1)
+                val = int(m.group(2))
+                if key not in counts:
+                    order.append(key)
+                    counts[key] = 0
+                counts[key] += val
+        except OSError:
+            continue
+    if not order:
+        return False
+    lines = ["# SystemC::Coverage-3"] + [f"C '{k}' {counts[k]}" for k in order]
+    out_cov.write_text("\n".join(lines) + "\n", encoding="utf-8")
+    return True
+
+
+def run_merge_coverage(cfg: dict) -> int:
+    sim_build, out_dir = resolve_run_dirs(cfg)
+    out_dir.mkdir(parents=True, exist_ok=True)
+    cov_inputs = [pathlib.Path(str(p)) for p in cfg.get("cov_inputs", []) if str(p).strip()]
+    valid_covs = [p for p in cov_inputs if p.exists() and p.stat().st_size > 0]
+    if not valid_covs:
+        print("[WARNING] No non-empty coverage.dat files supplied for merge.", flush=True)
+        return 0
+
+    merged_cov = out_dir / "coverage.dat"
+    emit_stage("analyzing", f"Merging coverage from {len(valid_covs)} regression run(s)")
+    base_env = os.environ.copy()
+    vcov_bin = str(cfg.get("verilator_coverage_bin") or "").strip() or shutil.which("verilator_coverage")
+    merged_ok = False
+    if vcov_bin and len(valid_covs) > 1:
+        rc, _ = run_streaming([vcov_bin, "--write", str(merged_cov), *[str(p) for p in valid_covs]], out_dir, base_env)
+        merged_ok = rc == 0 and merged_cov.exists() and merged_cov.stat().st_size > 0
+    if not merged_ok:
+        if len(valid_covs) == 1:
+            shutil.copy2(valid_covs[0], merged_cov)
+            merged_ok = merged_cov.exists()
+        else:
+            merged_ok = _merge_cov_files_python(valid_covs, merged_cov)
+
+    if not merged_ok or not merged_cov.exists():
+        print("[ERROR] Failed to produce merged coverage.dat.", flush=True)
+        return 1
+
+    print(f"[COVERAGE] {merged_cov}", flush=True)
+    tree_raw = str(cfg.get("tree_json") or "").strip()
+    meta_raw = str(cfg.get("meta_json") or "").strip()
+    tree_json = pathlib.Path(tree_raw) if tree_raw else (sim_build / "design.tree.json")
+    meta_json = pathlib.Path(meta_raw) if meta_raw else (sim_build / "design.tree.meta.json")
+    wave_raw = str(cfg.get("wave_file") or "").strip()
+    wave_file = pathlib.Path(wave_raw) if wave_raw else None
+    if wave_file and (not wave_file.exists() or wave_file.stat().st_size <= 16):
+        wave_file = None
+
+    if tree_json.exists() and meta_json.exists():
+        run_verif_analyzer(cfg, out_dir, tree_json, meta_json, wave_file, base_env, merged_cov)
+    emit_stage("done", "Merged regression coverage")
+    return 0
+
+
 def main() -> int:
     if len(sys.argv) < 2:
         print("[ERROR] Missing config JSON path", file=sys.stderr, flush=True)
@@ -1077,6 +1153,8 @@ def main() -> int:
     mode = str(cfg.get("mode", "sim")).lower()
     if mode == "doctor":
         return run_doctor(cfg)
+    if mode == "merge-cov":
+        return run_merge_coverage(cfg)
 
     try:
         os.setpgrp()
@@ -1179,7 +1257,6 @@ def main() -> int:
                     str(sim_build),
                     "--top-module",
                     compile_top,
-                    "--assert",
                     "--prefix",
                     "Vtop",
                     "-o",

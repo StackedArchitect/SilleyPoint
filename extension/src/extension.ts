@@ -48,6 +48,12 @@ export function activate(context: vscode.ExtensionContext): void {
     }),
     vscode.commands.registerCommand("silleypoint.toggleCoverageGutter", () => {
       controller.toggleCoverageGutter();
+    }),
+    vscode.commands.registerCommand("silleypoint.pinNetlistBaseline", () => {
+      controller.pinCurrentBaseline();
+    }),
+    vscode.commands.registerCommand("silleypoint.runRegression", async () => {
+      await controller.runRegression();
     })
   );
 

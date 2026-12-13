@@ -496,6 +496,8 @@ export function saveProfileFile(profileDir: string, config: SimulationConfig): s
     simMode: config.simMode,
     svTbTopModule: config.svTbTopModule,
     enableCoverage: config.enableCoverage,
+    enableAssertions: config.enableAssertions,
+    regressionSpec: config.regressionSpec,
     rtlFiles: config.rtlFiles.map(toRel),
     includeDirs: config.includeDirs.map(toRel),
     libDirs: (config.libDirs || []).map(toRel),

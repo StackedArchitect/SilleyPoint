@@ -2,6 +2,7 @@ import * as crypto from "crypto";
 import * as fs from "fs";
 import * as path from "path";
 import * as vscode from "vscode";
+import { CoverageGutterManager } from "./editorDecorations";
 import {
   loadProfileFile,
   publishDiagnostics,
@@ -10,6 +11,7 @@ import {
   saveProfileFile,
   validateProjectConfig,
 } from "./preflight";
+import { executeRegressionSweep } from "./regressionRunner";
 import {
   analyzeRtlHierarchy,
   computeReachableCompileFiles,
@@ -31,6 +33,8 @@ import {
   DoctorReport,
   ModuleInfo,
   PipelineStage,
+  RegressionSpec,
+  RegressionSummary,
   RtlHierarchyAnalysis,
   RunHistoryEntry,
   SchematicScope,
@@ -47,6 +51,7 @@ import {
   jumpVaporViewToTime,
   openAndPopulateVaporView,
   queryValuesAtTime,
+  setVaporViewCursorTime,
 } from "./vaporviewBridge";
 import { hostToWslPath, isWindowsHost, wslToHostPath } from "./wslBridge";
 
@@ -118,30 +123,14 @@ export class SilleyPointController implements vscode.WebviewViewProvider, vscode
   private scanInFlight: Promise<void> | null = null;
   private scanQueued = false;
   private coverageGutterEnabled = true;
-  private readonly covHitDeco: vscode.TextEditorDecorationType;
-  private readonly covMissDeco: vscode.TextEditorDecorationType;
+  private readonly gutterManager: CoverageGutterManager;
+  private regressionSummary: RegressionSummary | null = null;
+  private pinnedBaselineLabel = "";
 
   constructor(private readonly context: vscode.ExtensionContext) {
     this.runner = new SimulationRunner(context.extensionPath);
     this.diagCollection = vscode.languages.createDiagnosticCollection("SilleyPoint");
-    this.covHitDeco = vscode.window.createTextEditorDecorationType({
-      isWholeLine: true,
-      backgroundColor: "rgba(46, 160, 67, 0.10)",
-      borderWidth: "0 0 0 3px",
-      borderStyle: "solid",
-      borderColor: "#3fb950",
-      overviewRulerColor: "#3fb950",
-      overviewRulerLane: vscode.OverviewRulerLane.Left,
-    });
-    this.covMissDeco = vscode.window.createTextEditorDecorationType({
-      isWholeLine: true,
-      backgroundColor: "rgba(248, 81, 73, 0.13)",
-      borderWidth: "0 0 0 3px",
-      borderStyle: "solid",
-      borderColor: "#f85149",
-      overviewRulerColor: "#f85149",
-      overviewRulerLane: vscode.OverviewRulerLane.Left,
-    });
+    this.gutterManager = new CoverageGutterManager();
 
     const vsCfg = vscode.workspace.getConfiguration("silleypoint");
     this.coverageGutterEnabled = vsCfg.get<boolean>("coverageGutter", true);
@@ -158,6 +147,7 @@ export class SilleyPointController implements vscode.WebviewViewProvider, vscode
       simMode: vsCfg.get<SimRunnerMode>("defaultSimMode", "auto"),
       svTbTopModule: "",
       enableCoverage: vsCfg.get<boolean>("enableCoverage", false),
+      enableAssertions: vsCfg.get<boolean>("enableAssertions", true),
       testFilePath: "",
       testcase: "",
       traceFormat: vsCfg.get<"fst" | "vcd">("defaultTraceFormat", "fst"),
@@ -210,8 +200,7 @@ export class SilleyPointController implements vscode.WebviewViewProvider, vscode
   public dispose(): void {
     if (this.markerDebounce) clearTimeout(this.markerDebounce);
     this.diagCollection.dispose();
-    this.covHitDeco.dispose();
-    this.covMissDeco.dispose();
+    this.gutterManager.dispose();
     for (const d of this.vaporViewDisposables) {
       d.dispose();
     }
@@ -229,47 +218,74 @@ export class SilleyPointController implements vscode.WebviewViewProvider, vscode
   }
 
   private applyCoverageDecorations(): void {
-    const covFiles = this.analysis?.coverage?.files;
-    for (const editor of vscode.window.visibleTextEditors) {
-      if (!this.coverageGutterEnabled || !covFiles || covFiles.length === 0) {
-        editor.setDecorations(this.covHitDeco, []);
-        editor.setDecorations(this.covMissDeco, []);
-        continue;
-      }
-      const edNorm = path.normalize(editor.document.uri.fsPath).toLowerCase();
-      const edBase = path.basename(edNorm);
-      const match =
-        covFiles.find((f) => path.normalize(f.file_path).toLowerCase() === edNorm) ||
-        covFiles.find((f) => path.basename(f.file_path).toLowerCase() === edBase);
-      if (!match) {
-        editor.setDecorations(this.covHitDeco, []);
-        editor.setDecorations(this.covMissDeco, []);
-        continue;
-      }
-      const lineCount = editor.document.lineCount;
-      const hitDecos: vscode.DecorationOptions[] = [];
-      for (const ln of match.line_hits || []) {
-        const idx = ln - 1;
-        if (idx >= 0 && idx < lineCount) {
-          hitDecos.push({
-            range: new vscode.Range(idx, 0, idx, 0),
-            hoverMessage: "Covered in simulation",
-          });
-        }
-      }
-      const missDecos: vscode.DecorationOptions[] = [];
-      for (const ln of match.line_misses || []) {
-        const idx = ln - 1;
-        if (idx >= 0 && idx < lineCount) {
-          missDecos.push({
-            range: new vscode.Range(idx, 0, idx, 0),
-            hoverMessage: "Uncovered line (0 hits)",
-          });
-        }
-      }
-      editor.setDecorations(this.covHitDeco, hitDecos);
-      editor.setDecorations(this.covMissDeco, missDecos);
+    this.gutterManager.apply(this.analysis?.coverage, this.coverageGutterEnabled);
+  }
+
+  private getBaselineDirHost(): string | undefined {
+    const projectRoot = this.getActiveProjectRoot() || this.getWorkspaceRoot();
+    return projectRoot ? path.join(projectRoot, "sim_out", ".baseline") : undefined;
+  }
+
+  private getBaselineAnalysisPath(): string | undefined {
+    const dir = this.getBaselineDirHost();
+    if (!dir) return undefined;
+    const analysisFile = path.join(dir, "analysis.json");
+    if (!fs.existsSync(analysisFile)) {
+      this.pinnedBaselineLabel = "";
+      return undefined;
     }
+    const metaFile = path.join(dir, "meta.json");
+    if (fs.existsSync(metaFile)) {
+      try {
+        const meta = JSON.parse(fs.readFileSync(metaFile, "utf-8")) as { label?: string };
+        this.pinnedBaselineLabel = meta.label || "Pinned Baseline";
+      } catch {
+        this.pinnedBaselineLabel = "Pinned Baseline";
+      }
+    } else {
+      this.pinnedBaselineLabel = "Pinned Baseline";
+    }
+    return analysisFile;
+  }
+
+  public pinCurrentBaseline(): void {
+    const projectRoot = this.getActiveProjectRoot() || this.getWorkspaceRoot();
+    if (!projectRoot) {
+      vscode.window.showWarningMessage("Open a project or run a build first before pinning a baseline.");
+      return;
+    }
+    const simOutDir = path.join(projectRoot, "sim_out");
+    const srcAnalysis = path.join(simOutDir, "analysis.json");
+    if (!fs.existsSync(srcAnalysis)) {
+      vscode.window.showWarningMessage("Run Elaborate or Simulation first to create a netlist analysis before pinning.");
+      return;
+    }
+    const baseDir = path.join(simOutDir, ".baseline");
+    fs.rmSync(baseDir, { recursive: true, force: true });
+    fs.mkdirSync(baseDir, { recursive: true });
+    fs.copyFileSync(srcAnalysis, path.join(baseDir, "analysis.json"));
+    const srcScopes = path.join(simOutDir, "scopes");
+    if (fs.existsSync(srcScopes)) {
+      fs.cpSync(srcScopes, path.join(baseDir, "scopes"), { recursive: true });
+    }
+    const label = `${this.config.topModule || this.analysis?.top_module || "design"} @ ${new Date().toLocaleTimeString()}`;
+    fs.writeFileSync(path.join(baseDir, "meta.json"), JSON.stringify({ label }), "utf-8");
+    this.pinnedBaselineLabel = label;
+    if (this.analysis) {
+      this.analysis.pinned_baseline_label = label;
+    }
+    this.postMetaState();
+    vscode.window.showInformationMessage(`Pinned netlist baseline: ${label}`);
+  }
+
+  public clearBaseline(): void {
+    const baseDir = this.getBaselineDirHost();
+    if (baseDir && fs.existsSync(baseDir)) {
+      fs.rmSync(baseDir, { recursive: true, force: true });
+    }
+    this.pinnedBaselineLabel = "";
+    this.postMetaState();
+    vscode.window.setStatusBarMessage("Cleared pinned netlist baseline (diff uses previous run).", 3500);
   }
 
   public getWorkspaceRoot(): string {
@@ -415,7 +431,7 @@ export class SilleyPointController implements vscode.WebviewViewProvider, vscode
     for (const res of chunkResults) {
       Object.assign(mergedValues, res);
     }
-    if (Object.keys(mergedValues).length > 0) {
+    if (Object.keys(mergedValues).length > 0 || Number.isFinite(time)) {
       this.broadcast({
         type: "liveValues",
         time,
@@ -871,6 +887,9 @@ export class SilleyPointController implements vscode.WebviewViewProvider, vscode
         this.stage = st;
         this.stageDetail = detail || "";
         this.broadcast({ type: "stageProgress", stage: st, detail: detail || "" });
+      },
+      {
+        baselineAnalysisHost: this.getBaselineAnalysisPath(),
       }
     );
 
@@ -1020,6 +1039,9 @@ export class SilleyPointController implements vscode.WebviewViewProvider, vscode
         this.stage = st;
         this.stageDetail = detail || "";
         this.broadcast({ type: "stageProgress", stage: st, detail: detail || "" });
+      },
+      {
+        baselineAnalysisHost: this.getBaselineAnalysisPath(),
       }
     );
 
@@ -1117,6 +1139,197 @@ export class SilleyPointController implements vscode.WebviewViewProvider, vscode
       this.stage = "idle";
       this.postMetaState();
     }
+  }
+
+  public async runRegression(): Promise<void> {
+    if (this.runner.isRunning()) {
+      vscode.window.showWarningMessage("A simulation or regression sweep is already running.");
+      return;
+    }
+    await this.ensureInitializedAsync();
+
+    const simIssues = validateProjectConfig(this.config, this.scanResult, "sim");
+    this.validationIssues = simIssues;
+    const fatal = simIssues.find((i) => i.severity === "error");
+    if (fatal) {
+      this.postMetaState();
+      vscode.window.showErrorMessage(`Validation blocked regression: ${fatal.message}`);
+      return;
+    }
+
+    await vscode.workspace.saveAll(false);
+    this.logs = [];
+    this.status = "running";
+    this.stage = "simulating";
+    this.stageDetail = "Running multi-seed & parameter regression matrix";
+    this.regressionSummary = null;
+    this.broadcast({ type: "clearLog" });
+    this.postMetaState("console");
+
+    const appendLine = (line: string) => {
+      this.logs.push(line);
+      if (this.logs.length > 4000) this.logs.shift();
+      this.broadcast({ type: "log", line });
+    };
+
+    const projectRoot = this.getActiveProjectRoot() || this.getWorkspaceRoot() || "";
+    const {
+      files: compiledRtl,
+      runnerMode,
+      svTbTopModule,
+    } = this.getEffectiveCompileRtl("sim");
+    const pythonDirs = Array.from(
+      new Set([
+        ...(this.scanResult.testFiles || []).map((tf) => path.dirname(tf.filePath)),
+        ...this.externalFiles
+          .filter((fp) => fp.toLowerCase().endsWith(".py"))
+          .map((fp) => path.dirname(fp)),
+      ])
+    );
+
+    const spec: RegressionSpec = this.config.regressionSpec || {
+      testTargets: this.config.testcase ? [this.config.testcase] : [],
+      parameterSets: this.config.parameters.length > 0 ? [this.config.parameters.join(", ")] : [],
+      seeds: this.config.seed ? [this.config.seed] : ["101", "202"],
+      concurrency: 2,
+    };
+
+    const effectiveProjectRoot =
+      projectRoot ||
+      (this.config.testFilePath
+        ? path.dirname(this.config.testFilePath)
+        : path.dirname(compiledRtl[0]));
+
+    const summary = await executeRegressionSweep({
+      runner: this.runner,
+      projectRoot: effectiveProjectRoot,
+      baseConfig: {
+        ...this.config,
+        simMode: runnerMode,
+        svTbTopModule,
+        rtlFiles: compiledRtl,
+        pythonDirs,
+      },
+      spec,
+      runnerMode,
+      svTbModules: this.rtlHierarchy.svTestbenchModules || [],
+      baselineAnalysisHost: this.getBaselineAnalysisPath(),
+      onLine: appendLine,
+      onCellUpdate: (cells, totalCells) => {
+        this.regressionSummary = {
+          id: "live",
+          startedAt: new Date().toLocaleTimeString(),
+          durationSec: 0,
+          totalCells,
+          passedCells: cells.filter((c) => c.passed).length,
+          failedCells: cells.filter((c) => !c.passed).length,
+          cells,
+        };
+        this.stageDetail = `Regression ${cells.length}/${totalCells} complete`;
+        this.broadcast({ type: "regressionUpdate", summary: this.regressionSummary });
+      },
+    });
+
+    this.regressionSummary = summary;
+    const vsCfg = vscode.workspace.getConfiguration("silleypoint");
+    const distro = vsCfg.get<string>("wslDistro", "Ubuntu") || "Ubuntu";
+
+    const analysisSource =
+      summary.mergedAnalysisPath ||
+      summary.cells.find((c) => c.passed && c.analysisPath)?.analysisPath ||
+      summary.cells.find((c) => c.analysisPath)?.analysisPath;
+    if (analysisSource) {
+      const loaded = await loadAnalysisJsonAsync(analysisSource, distro);
+      if (loaded) {
+        this.analysis = loaded;
+        if (this.pinnedBaselineLabel) {
+          this.analysis.pinned_baseline_label = this.pinnedBaselineLabel;
+        }
+        this.analysisVersion++;
+        this.applyCoverageDecorations();
+      }
+    }
+
+    const repCell = summary.cells.find((c) => c.passed) || summary.cells[0];
+    if (repCell) {
+      this.lastResult = {
+        mode: "sim",
+        simRunner: runnerMode,
+        passed: summary.failedCells === 0 && summary.passedCells === summary.totalCells,
+        exitCode: summary.failedCells > 0 ? 1 : 0,
+        durationSec: summary.durationSec,
+        waveformPath: repCell.waveformPath,
+        resultsXmlPath: repCell.resultsXmlPath,
+        coverageDatPath: summary.mergedCoverageDatPath || repCell.coverageDatPath,
+        testResults: [],
+      };
+    }
+
+    this.status =
+      summary.failedCells === 0 && summary.passedCells === summary.totalCells ? "pass" : "fail";
+    this.stage = this.status === "pass" ? "done" : "error";
+    this.postMetaState("console");
+    this.postAnalysisState();
+
+    if (this.status === "pass") {
+      vscode.window.showInformationMessage(
+        `Regression PASSED (${summary.passedCells}/${summary.totalCells} cells in ${summary.durationSec.toFixed(1)}s).`
+      );
+    } else {
+      vscode.window.showWarningMessage(
+        `Regression finished: ${summary.passedCells}/${summary.totalCells} passed, ${summary.failedCells} failed.`
+      );
+    }
+  }
+
+  public async loadRegressionCell(cellId: string): Promise<void> {
+    const cell = this.regressionSummary?.cells.find((c) => c.id === cellId);
+    if (!cell) return;
+    const vsCfg = vscode.workspace.getConfiguration("silleypoint");
+    const distro = vsCfg.get<string>("wslDistro", "Ubuntu") || "Ubuntu";
+
+    if (cell.analysisPath && fs.existsSync(cell.analysisPath)) {
+      const loaded = await loadAnalysisJsonAsync(cell.analysisPath, distro);
+      if (loaded) {
+        this.analysis = loaded;
+        if (this.pinnedBaselineLabel) {
+          this.analysis.pinned_baseline_label = this.pinnedBaselineLabel;
+        }
+        this.analysisVersion++;
+        this.applyCoverageDecorations();
+        this.postAnalysisState();
+      }
+    }
+    this.lastResult = {
+      mode: "sim",
+      passed: cell.passed,
+      exitCode: cell.exitCode,
+      durationSec: cell.durationSec,
+      waveformPath: cell.waveformPath,
+      resultsXmlPath: cell.resultsXmlPath,
+      coverageDatPath: cell.coverageDatPath,
+      testResults: [],
+    };
+    this.postMetaState();
+
+    if (cell.waveformPath && fs.existsSync(cell.waveformPath)) {
+      const sessPath = path.join(path.dirname(cell.waveformPath), "dump.vaporview.json");
+      await openAndPopulateVaporView({
+        waveformPath: cell.waveformPath,
+        sessionFilePath: fs.existsSync(sessPath) ? sessPath : undefined,
+        topModule: this.config.topModule,
+        relevantNets: this.analysis?.relevant_nets || [],
+        autoPopulate: this.config.autoPopulateNets,
+        preserveCustomNets: this.config.preserveCustomNets,
+        forcePopulate: true,
+        pinnedWatchlist: this.pinnedWatchlist,
+      });
+      void this.attachVaporViewMarkerWatcher();
+    }
+    vscode.window.setStatusBarMessage(
+      `Loaded cell #${cell.idx}: ${cell.testTarget} (${cell.parameterSet}, seed=${cell.seed})`,
+      3500
+    );
   }
 
   public async reapplyNetsToVaporView(): Promise<void> {
@@ -1247,6 +1460,21 @@ export class SilleyPointController implements vscode.WebviewViewProvider, vscode
     }
     if (typeof obj.svTbTopModule === "string") this.config.svTbTopModule = obj.svTbTopModule.trim();
     if (typeof obj.enableCoverage === "boolean") this.config.enableCoverage = obj.enableCoverage;
+    if (typeof obj.enableAssertions === "boolean") this.config.enableAssertions = obj.enableAssertions;
+    if (obj.regressionSpec && typeof obj.regressionSpec === "object" && !Array.isArray(obj.regressionSpec)) {
+      const rs = obj.regressionSpec as Record<string, unknown>;
+      const toList = (val: unknown) =>
+        Array.isArray(val)
+          ? val.map((x) => String(x).trim()).filter(Boolean).slice(0, 64)
+          : [];
+      const concRaw = Number(rs.concurrency);
+      this.config.regressionSpec = {
+        testTargets: toList(rs.testTargets),
+        parameterSets: toList(rs.parameterSets),
+        seeds: toList(rs.seeds),
+        concurrency: Number.isFinite(concRaw) ? Math.max(1, Math.min(4, Math.round(concRaw))) : 2,
+      };
+    }
     if (typeof obj.testFilePath === "string" && !obj.testFilePath.includes("\0")) {
       this.config.testFilePath = obj.testFilePath;
     }
@@ -1787,6 +2015,34 @@ export class SilleyPointController implements vscode.WebviewViewProvider, vscode
         case "toggleCoverageGutter":
           this.toggleCoverageGutter();
           break;
+        case "pinBaseline":
+          this.pinCurrentBaseline();
+          break;
+        case "clearBaseline":
+          this.clearBaseline();
+          break;
+        case "runRegression":
+          await this.runRegression();
+          break;
+        case "loadRegressionCell":
+          if (typeof msg.cellId === "string") {
+            await this.loadRegressionCell(msg.cellId);
+          }
+          break;
+        case "setWaveTime": {
+          const wavePath = this.findLatestWaveformPath();
+          const tVal = Number(msg.rawTime !== undefined ? msg.rawTime : msg.timeNs);
+          const units = typeof msg.units === "string" && msg.units ? msg.units : "ns";
+          if (wavePath && Number.isFinite(tVal)) {
+            await setVaporViewCursorTime(wavePath, tVal, units);
+            await this.handleVaporViewMarkerUpdate(
+              vscode.Uri.file(wavePath).toString(),
+              tVal,
+              units
+            );
+          }
+          break;
+        }
         case "saveProfile": {
           const root = this.getActiveProjectRoot() || this.getWorkspaceRoot();
           if (!root) {
@@ -2144,6 +2400,12 @@ export class SilleyPointController implements vscode.WebviewViewProvider, vscode
       config: this.config,
       effectiveRunnerMode: effTarget.runnerMode,
       coverageGutterEnabled: this.coverageGutterEnabled,
+      playbackIntervalMs: vscode.workspace
+        .getConfiguration("silleypoint")
+        .get<number>("playbackIntervalMs", 350),
+      hasBaseline: Boolean(this.getBaselineAnalysisPath()),
+      pinnedBaselineLabel: this.pinnedBaselineLabel,
+      regressionSummary: this.regressionSummary,
       lastResult: this.lastResult
         ? { ...this.lastResult, analysis: undefined }
         : null,
@@ -2211,6 +2473,9 @@ export class SilleyPointController implements vscode.WebviewViewProvider, vscode
             <button id="btnBundles" class="btn-ghost active-toggle" title="Collapse interface, struct & protocol bus pins into expandable groups">Bundles</button>
             <button id="btnArrayFold" class="btn-ghost active-toggle" title="Collapse generated module arrays (e.g. gen_lane[0..3]) into stacked blocks">Array Fold</button>
             <button id="btnCoverage" class="btn-ghost" title="Overlay Verilator code/branch coverage % colors &amp; badges on schematic blocks">Coverage</button>
+            <button id="btnNetlistDiff" class="btn-ghost" title="Highlight netlist structural changes vs previous run or pinned baseline">Diff</button>
+            <button id="btnPinBaseline" class="btn-ghost" title="Pin current elaborated netlist as diff baseline (right-click or Clear to unpin)">Pin Base</button>
+            <button id="btnClearBaseline" class="btn-ghost" style="display:none;" title="Clear pinned netlist baseline">Unpin</button>
             <button id="btnHeatmap" class="btn-ghost" title="Color wires & blocks by toggle activity heatmap">Heatmap</button>
             <button id="btnLiveVals" class="btn-ghost active-toggle" title="Overlay live signal values at VaporView cursor timestamp">Live Values</button>
             <button id="btnZoomIn" class="btn-ghost" title="Zoom In">+</button>
@@ -2230,6 +2495,17 @@ export class SilleyPointController implements vscode.WebviewViewProvider, vscode
             <span>Hide clock/reset wires</span>
           </label>
           <span id="liveCursorBadge" class="live-cursor-badge" style="display:none;"></span>
+        </div>
+        <div id="schemScrubberBar" class="schem-scrubber-bar" style="display:none;">
+          <div class="scrubber-btns">
+            <button id="btnScrubFirst" class="btn-ghost" title="Jump to start / first clock edge">|&lt;</button>
+            <button id="btnScrubPrev" class="btn-ghost" title="Step back one clock edge">&lt;</button>
+            <button id="btnScrubPlay" class="btn-secondary" title="Play / pause across clock edges">Play</button>
+            <button id="btnScrubNext" class="btn-ghost" title="Step forward one clock edge">&gt;</button>
+            <button id="btnScrubLast" class="btn-ghost" title="Jump to end of simulation">&gt;|</button>
+          </div>
+          <input id="schemTimeSlider" class="scrubber-slider" type="range" min="0" max="100" step="1" value="0" />
+          <span id="schemTimeLabel" class="scrubber-time-label">0 ns</span>
         </div>
       </div>
       <div class="schematic-split ${showTree ? "tree-open" : ""}" id="schematicSplit">
@@ -2251,6 +2527,7 @@ export class SilleyPointController implements vscode.WebviewViewProvider, vscode
           <button id="btnSchemAction" class="btn-secondary" style="display: none;">+ VaporView</button>
         </div>
       </div>
+      <div id="crossHierTraceBar" class="cross-hier-trace-bar" style="display:none;"></div>
       <div id="quickFindOverlay" class="qf-overlay" style="display:none;">
         <div class="qf-dialog">
           <input id="quickFindInput" type="text" placeholder="Jump to module, instance, net, or pin (Ctrl+K)..." />
@@ -2509,6 +2786,7 @@ export class SilleyPointController implements vscode.WebviewViewProvider, vscode
           <label class="checkbox-row" style="margin-top:0;"><input id="chkEnableCoverage" type="checkbox" /><span>Collect Verilator coverage (--coverage)</span></label>
           <button id="btnToggleCovGutter" class="btn-ghost" title="Toggle inline green/red coverage highlights in RTL editors">Gutters: ON</button>
         </div>
+        <label class="checkbox-row"><input id="chkEnableAssertions" type="checkbox" checked /><span>Enable SVA assertions &amp; cover properties (--assert)</span></label>
 
         <details style="margin-top: 8px;">
           <summary>Advanced Flags &amp; Complex Design Options</summary>
@@ -2559,6 +2837,31 @@ export class SilleyPointController implements vscode.WebviewViewProvider, vscode
             <input id="inputExtraArgs" type="text" placeholder="-Wall" />
           </div>
         </details>
+      <div class="card">
+        <details id="regressionSetupCard">
+          <summary>Multi-Seed &amp; Parameter Regression Sweep</summary>
+          <div class="field" style="margin-top:7px;">
+            <label for="inputRegTargets">Testcases / Files (comma-separated, blank = active TB)</label>
+            <input id="inputRegTargets" type="text" placeholder="test_smoke, test_stress" />
+          </div>
+          <div class="field">
+            <label for="inputRegParams">Parameter Matrix Sets (semicolon or newline separated)</label>
+            <textarea id="inputRegParams" rows="2" placeholder="WIDTH=8, DEPTH=8&#10;WIDTH=16, DEPTH=16"></textarea>
+          </div>
+          <div class="grid-2">
+            <div class="field">
+              <label for="inputRegSeeds">Seeds (comma-separated)</label>
+              <input id="inputRegSeeds" type="text" placeholder="101, 202, 303" />
+            </div>
+            <div class="field">
+              <label for="inputRegConcurrency">Parallel Jobs</label>
+              <input id="inputRegConcurrency" type="number" min="1" max="4" value="2" />
+            </div>
+          </div>
+          <div class="toolbar-inline" style="justify-content: flex-end; margin-top:4px;">
+            <button id="btnRunRegression" class="btn-secondary" title="Run cartesian regression sweep, cache shared parameter builds &amp; merge coverage">Run Regression Matrix</button>
+          </div>
+        </details>
       </div>
     </div>
 
@@ -2593,8 +2896,12 @@ export class SilleyPointController implements vscode.WebviewViewProvider, vscode
         <div class="card-header"><span class="card-title">Verilator Lint &amp; Compile Diagnostics</span></div>
         <div id="diagnosticsContent" class="diag-list"></div>
       </div>
+      <div id="regressionCard" class="card" style="display: none;">
+        <div class="card-header"><span class="card-title">Regression Sweep Matrix</span></div>
+        <div id="regressionContent" class="regression-summary"></div>
+      </div>
       <div id="diffCard" class="card" style="display: none;">
-        <div class="card-header"><span class="card-title">Run-to-Run Signal Diff</span></div>
+        <div class="card-header"><span class="card-title">Run-to-Run Signal &amp; Netlist Diff</span></div>
         <div id="diffContent" class="diff-summary"></div>
       </div>
       <div id="coverageCard" class="card" style="display: none;">

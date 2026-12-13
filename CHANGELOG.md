@@ -2,6 +2,18 @@
 
 All notable changes to **SilleyPoint** are documented in this file.
 
+## [0.4.0] - 2026-12-13
+
+Regression sweep automation with merged coverage, cross-hierarchy signal tracing, clock-domain crossing (CDC) highlighting, structural netlist diffing, schematic time-scrubbing synced to VaporView, ELK-routed FSM diagrams, and default-on SystemVerilog SVA & coverpoint tracking.
+
+### Added
+- **Multi-Run Regression Matrix & Merged Coverage (`regressionRunner.ts`, `run_sim.py`)**: Added Setup sweep configurator (`Testcases / Files x Parameter Matrix x Seeds` with configurable concurrency and `.silleypoint.json` persistence) that caches shared Verilator builds across identical `-G` parameter sets, merges per-run `coverage.dat` files via `verilator_coverage --write`, and renders a live Console Regression Matrix where clicking **Load** opens any cell's schematic and waveform.
+- **Cross-Hierarchy Signal Tracing & CDC Highlighting (`trace.rs`, `schematic.rs`)**: Computed multi-hop upstream driver and downstream load chains across parent/submodule boundaries, surfaced clickable cross-hierarchy trace chips below the schematic inspector, and highlighted clock-domain crossing edges (`is_cdc`, `CDC clk_a -> clk_b` badges + hazards) directly on the schematic canvas and SVG/PNG exports.
+- **Structural Netlist Diff & Pinned Baselines (`diff.rs`)**: Added `Pin Base` / `Unpin` baseline snapshots (`sim_out/.baseline/`) and a **Diff** schematic overlay (emerald `+NEW` / amber `~MOD` blocks & edges, plus Hierarchy Tree `~Δ`/`+NEW` pills and Console Structural Diff summaries across both Elaborate and Simulation modes).
+- **Schematic Clock-Edge Time-Scrubber & ELK-Routed FSM Diagrams (`waveform.rs`, `schematicRenderer.ts`)**: Extracted primary clock rising edges and FSM state visit histograms/timestamps in Rust, adding a schematic transport bar (`|<`, `<`, `Play/Pause`, `>`, `>|`, ns slider) synced to VaporView (`setVaporViewCursorTime`) and asynchronous ELK-routed FSM diagrams with state hit counts and clickable `@<time>ns` jump pills.
+- **SVA (`--assert`) & Functional Coverage (`coverage.rs`, `editorDecorations.ts`)**: Enabled `--assert` by default for both Pure-SV and Python builds (`silleypoint.enableAssertions`), extracted `t="user"` / `page="v_user/*"` SVA `cover property` and `covergroup` metrics alongside code coverage, added purple/amber RTL editor coverpoint gutters, added SVA assertions/cover properties to `examples/sample_sv_tb/`, and bundled `sample_sv_tb` into `extension/resources/demos/`.
+- **Clean Architecture & Test Coverage**: Extracted editor gutter logic into `src/editorDecorations.ts` and sweep orchestration into `src/regressionRunner.ts`, plus added `test/v04_suite.test.ts` and expanded Rust unit tests.
+
 ## [0.3.1] - 2026-12-13
 
 Verilator `5.020+` compatibility and Ubuntu 24.04 CI fix.

@@ -4,10 +4,21 @@ use std::fs;
 use std::path::Path;
 
 #[derive(Debug, Clone, Serialize)]
+pub struct UserCoverPoint {
+    pub name: String,
+    pub file_path: String,
+    pub line: u32,
+    pub hits: u64,
+    pub kind: String, // "cover_property" | "covergroup"
+}
+
+#[derive(Debug, Clone, Serialize)]
 pub struct FileCoverageInfo {
     pub file_path: String,
     pub line_hits: Vec<u32>,
     pub line_misses: Vec<u32>,
+    pub user_hits: Vec<u32>,
+    pub user_misses: Vec<u32>,
     pub line_pct: f64,
     pub toggle_covered: usize,
     pub toggle_total: usize,
@@ -38,6 +49,10 @@ pub struct CoverageReport {
     pub branch_pct: f64,
     pub branch_covered: usize,
     pub branch_total: usize,
+    pub user_pct: f64,
+    pub user_covered: usize,
+    pub user_total: usize,
+    pub user_points: Vec<UserCoverPoint>,
     pub files: Vec<FileCoverageInfo>,
     pub modules: Vec<ModuleCoverageInfo>,
 }
@@ -50,11 +65,14 @@ struct CovCounters {
     tog_tot: usize,
     br_cov: usize,
     br_tot: usize,
+    user_cov: usize,
+    user_tot: usize,
 }
 
 #[derive(Default)]
 struct FileCovAcc {
     lines: BTreeMap<u32, u64>,
+    user_lines: BTreeMap<u32, u64>,
     tog_cov: usize,
     tog_tot: usize,
     br_cov: usize,
@@ -75,6 +93,35 @@ fn calc_pct(covered: usize, total: usize) -> f64 {
     } else {
         ((covered as f64 / total as f64) * 1000.0).round() / 10.0
     }
+}
+
+fn expand_line_spans(span_str: &str, primary_line: u32) -> Vec<u32> {
+    let mut out = Vec::new();
+    if primary_line > 0 {
+        out.push(primary_line);
+    }
+    if span_str.trim().is_empty() {
+        return out;
+    }
+    for part in span_str.split(',') {
+        let p = part.trim();
+        if let Some((a_s, b_s)) = p.split_once('-') {
+            if let (Ok(a), Ok(b)) = (a_s.trim().parse::<u32>(), b_s.trim().parse::<u32>()) {
+                if a > 0 && b >= a && (b - a) <= 24 {
+                    for ln in a..=b {
+                        if !out.contains(&ln) {
+                            out.push(ln);
+                        }
+                    }
+                }
+            }
+        } else if let Ok(ln) = p.parse::<u32>() {
+            if ln > 0 && !out.contains(&ln) {
+                out.push(ln);
+            }
+        }
+    }
+    out
 }
 
 fn parse_cov_fields(payload: &str) -> HashMap<String, String> {
@@ -170,6 +217,7 @@ pub fn parse_coverage_file(
     let mut by_file_line: HashMap<String, BTreeMap<u32, u64>> = HashMap::new();
 
     let mut tot = CovCounters::default();
+    let mut user_points: Vec<UserCoverPoint> = Vec::new();
 
     for raw_line in content.lines() {
         let trimmed = raw_line.trim();
@@ -245,6 +293,12 @@ pub fn parse_coverage_file(
                     c.br_cov += 1;
                 }
             }
+            "user" => {
+                c.user_tot += 1;
+                if covered {
+                    c.user_cov += 1;
+                }
+            }
             _ => {}
         };
 
@@ -253,19 +307,47 @@ pub fn parse_coverage_file(
             update_cnt(mods_acc.entry(page_mod).or_default());
         }
         if !norm_hier.is_empty() {
-            update_cnt(scope_acc.entry(norm_hier).or_default());
+            update_cnt(scope_acc.entry(norm_hier.clone()).or_default());
+        }
+
+        if cov_type == "user" {
+            let obj_comment = fields.get("o").map(|s| s.trim()).unwrap_or("");
+            let is_cg = page_full.to_ascii_lowercase().contains("covergroup")
+                || obj_comment.contains("::")
+                || obj_comment.to_ascii_lowercase().contains("covergroup");
+            let label = if !obj_comment.is_empty() {
+                obj_comment.to_string()
+            } else if !norm_hier.is_empty() {
+                format!("{norm_hier}:L{line_num}")
+            } else {
+                format!("cover@L{line_num}")
+            };
+            user_points.push(UserCoverPoint {
+                name: label,
+                file_path: resolved_file.clone(),
+                line: line_num,
+                hits,
+                kind: if is_cg { "covergroup" } else { "cover_property" }.to_string(),
+            });
         }
 
         if !resolved_file.is_empty() {
             let fa = files_acc.entry(resolved_file.clone()).or_default();
             match cov_type {
                 "line" | "block" | "case" => {
-                    if line_num > 0 {
-                        let entry = fa.lines.entry(line_num).or_insert(0);
+                    let s_field = fields.get("S").map(|s| s.as_str()).unwrap_or("");
+                    for ln in expand_line_spans(s_field, line_num) {
+                        let entry = fa.lines.entry(ln).or_insert(0);
                         *entry = (*entry).max(hits);
-                        let fl = by_file_line.entry(resolved_file).or_default();
-                        let le = fl.entry(line_num).or_insert(0);
+                        let fl = by_file_line.entry(resolved_file.clone()).or_default();
+                        let le = fl.entry(ln).or_insert(0);
                         *le = (*le).max(hits);
+                    }
+                }
+                "user" => {
+                    if line_num > 0 {
+                        let entry = fa.user_lines.entry(line_num).or_insert(0);
+                        *entry = (*entry).max(hits);
                     }
                 }
                 "toggle" => {
@@ -299,12 +381,23 @@ pub fn parse_coverage_file(
                     misses.push(*ln);
                 }
             }
+            let mut user_hits = Vec::new();
+            let mut user_misses = Vec::new();
+            for (ln, cnt) in &acc.user_lines {
+                if *cnt > 0 {
+                    user_hits.push(*ln);
+                } else {
+                    user_misses.push(*ln);
+                }
+            }
             let lt = hits.len() + misses.len();
             FileCoverageInfo {
                 file_path: fp,
                 line_pct: calc_pct(hits.len(), lt),
                 line_hits: hits,
                 line_misses: misses,
+                user_hits,
+                user_misses,
                 toggle_covered: acc.tog_cov,
                 toggle_total: acc.tog_tot,
                 toggle_pct: calc_pct(acc.tog_cov, acc.tog_tot),
@@ -313,6 +406,31 @@ pub fn parse_coverage_file(
             }
         })
         .collect();
+
+    let mut merged_user: HashMap<(String, String, u32, String), UserCoverPoint> = HashMap::new();
+    for pt in user_points {
+        let key = (pt.name.clone(), pt.file_path.clone(), pt.line, pt.kind.clone());
+        let entry = merged_user.entry(key).or_insert_with(|| UserCoverPoint {
+            name: pt.name,
+            file_path: pt.file_path,
+            line: pt.line,
+            hits: 0,
+            kind: pt.kind,
+        });
+        entry.hits = entry.hits.saturating_add(pt.hits);
+    }
+    let mut user_points: Vec<UserCoverPoint> = merged_user.into_values().collect();
+    let dedup_user_tot = user_points.len();
+    let dedup_user_cov = user_points.iter().filter(|p| p.hits > 0).count();
+
+    user_points.sort_by(|a, b| {
+        (a.hits > 0)
+            .cmp(&(b.hits > 0))
+            .then_with(|| a.file_path.cmp(&b.file_path))
+            .then_with(|| a.line.cmp(&b.line))
+            .then_with(|| a.name.cmp(&b.name))
+    });
+    user_points.truncate(400);
 
     let mut modules: Vec<ModuleCoverageInfo> = mods_acc
         .iter()
@@ -328,6 +446,9 @@ pub fn parse_coverage_file(
         .collect();
     modules.sort_by(|a, b| a.line_pct.partial_cmp(&b.line_pct).unwrap_or(std::cmp::Ordering::Equal));
 
+    let final_user_tot = if dedup_user_tot > 0 { dedup_user_tot } else { tot.user_tot };
+    let final_user_cov = if dedup_user_tot > 0 { dedup_user_cov } else { tot.user_cov };
+
     let report = CoverageReport {
         line_pct: calc_pct(tot.line_cov, tot.line_tot),
         line_covered: tot.line_cov,
@@ -338,6 +459,10 @@ pub fn parse_coverage_file(
         branch_pct: calc_pct(tot.br_cov, tot.br_tot),
         branch_covered: tot.br_cov,
         branch_total: tot.br_tot,
+        user_pct: calc_pct(final_user_cov, final_user_tot),
+        user_covered: final_user_cov,
+        user_total: final_user_tot,
+        user_points,
         files,
         modules,
     };
@@ -458,6 +583,8 @@ C '\x01f\x02dut.sv\x01l\x021\x01n\x0228\x01page\x02v_toggle/fsm_dut\x01o\x02clk\
 C '\x01f\x02dut.sv\x01l\x0212\x01n\x023\x01page\x02v_line/fsm_dut\x01o\x02block\x01h\x02.tb.u_dut' 4
 C '\x01f\x02dut.sv\x01l\x0216\x01n\x025\x01page\x02v_line/fsm_dut\x01o\x02case\x01h\x02.tb.u_dut' 0
 C '\x01f\x02dut.sv\x01l\x0220\x01n\x027\x01page\x02v_branch/fsm_dut\x01o\x02if\x01h\x02.tb.u_dut' 2
+C '\x01f\x02dut.sv\x01l\x0230\x01t\x02user\x01page\x02v_user/fsm_dut\x01o\x02cov_req_handshake\x01h\x02.tb.u_dut' 5
+C '\x01f\x02dut.sv\x01l\x0234\x01page\x02v_user/fsm_dut\x01o\x02cg_burst::bins_idle\x01h\x02.tb.u_dut' 0
 ";
         fs::write(&tmp_5020, sample_5020).unwrap();
         let p5020 = parse_coverage_file(&tmp_5020, &meta).unwrap();
@@ -466,6 +593,13 @@ C '\x01f\x02dut.sv\x01l\x0220\x01n\x027\x01page\x02v_branch/fsm_dut\x01o\x02if\x
         assert_eq!(p5020.report.line_total, 2);
         assert_eq!(p5020.report.toggle_covered, 1);
         assert_eq!(p5020.report.branch_covered, 1);
+        assert_eq!(p5020.report.user_covered, 1);
+        assert_eq!(p5020.report.user_total, 2);
+        assert_eq!(p5020.report.user_pct, 50.0);
+        assert_eq!(p5020.report.files[0].user_hits, vec![30]);
+        assert_eq!(p5020.report.files[0].user_misses, vec![34]);
+        assert_eq!(p5020.report.user_points[0].kind, "covergroup");
+        assert_eq!(p5020.report.user_points[1].kind, "cover_property");
         let (lc2, tc2) = p5020.scope_metrics("tb.u_dut", "fsm_dut");
         assert_eq!(lc2, Some(50.0));
         assert_eq!(tc2, Some(100.0));

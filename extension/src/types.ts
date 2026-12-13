@@ -162,6 +162,7 @@ export interface SimulationConfig {
   simMode?: SimRunnerMode;
   svTbTopModule?: string;
   enableCoverage?: boolean;
+  enableAssertions?: boolean;
   testFilePath: string;
   pythonDirs?: string[];
   testcase: string;
@@ -181,6 +182,44 @@ export interface SimulationConfig {
   autoPopulateNets: boolean;
   preserveCustomNets: boolean;
   cleanBuild?: boolean;
+  regressionSpec?: RegressionSpec;
+}
+
+export interface RegressionSpec {
+  testTargets: string[];
+  parameterSets: string[];
+  seeds: string[];
+  concurrency?: number;
+}
+
+export interface RegressionCellResult {
+  id: string;
+  idx: number;
+  testTarget: string;
+  parameterSet: string;
+  seed: string;
+  passed: boolean;
+  exitCode: number;
+  durationSec: number;
+  outDirHost: string;
+  waveformPath?: string;
+  resultsXmlPath?: string;
+  coverageDatPath?: string;
+  analysisPath?: string;
+  failureSummary?: string;
+}
+
+export interface RegressionSummary {
+  id: string;
+  startedAt: string;
+  durationSec: number;
+  totalCells: number;
+  passedCells: number;
+  failedCells: number;
+  mergedCoverageDatPath?: string;
+  mergedAnalysisPath?: string;
+  mergedCoverage?: CoverageReport | null;
+  cells: RegressionCellResult[];
 }
 
 export interface TestCaseResult {
@@ -222,15 +261,21 @@ export interface FsmTransition {
   is_reset?: boolean;
 }
 
+export interface FsmStateVisitInfo {
+  count: number;
+  sample_times: number[];
+}
+
 export interface FsmGraph {
   state_var: string;
   instance_path: string;
   states: FsmStateInfo[];
   transitions: FsmTransition[];
+  state_visits?: Record<string, FsmStateVisitInfo>;
 }
 
 export interface SchematicHazard {
-  kind: "latch" | "multi_driver" | "undriven" | "lint" | "dead_logic";
+  kind: "latch" | "multi_driver" | "undriven" | "lint" | "dead_logic" | "cdc";
   message: string;
   file_path?: string;
   line?: number;
@@ -306,6 +351,9 @@ export interface SchematicEdge {
   width: number;
   kind: "clock" | "reset" | "control" | "bus" | "wire";
   toggle_count: number;
+  is_cdc?: boolean;
+  src_clock?: string;
+  dst_clock?: string;
 }
 
 export interface SchematicScope {
@@ -371,10 +419,58 @@ export interface RunDiffSummary {
   }>;
 }
 
+export interface UserCoverPoint {
+  name: string;
+  file_path: string;
+  line: number;
+  hits: number;
+  kind: "covergroup" | "cover_property" | string;
+}
+
+export interface TraceHop {
+  instance_path: string;
+  scope_id: string;
+  module_name: string;
+  signal_name: string;
+  block_label: string;
+  direction: string;
+  file_path: string;
+  line: number;
+  is_cdc?: boolean;
+}
+
+export interface CrossHierTrace {
+  instance_path: string;
+  net_name: string;
+  upstream: TraceHop[];
+  downstream: TraceHop[];
+}
+
+export interface ScopeNetlistDiff {
+  added_nodes: string[];
+  removed_nodes: string[];
+  modified_nodes: string[];
+  added_nets: string[];
+  removed_nets: string[];
+}
+
+export interface NetlistDiffSummary {
+  prev_scope_count: number;
+  curr_scope_count: number;
+  added_scopes: string[];
+  removed_scopes: string[];
+  added_blocks_count: number;
+  removed_blocks_count: number;
+  modified_blocks_count: number;
+  per_scope: Record<string, ScopeNetlistDiff>;
+}
+
 export interface FileCoverageInfo {
   file_path: string;
   line_hits: number[];
   line_misses: number[];
+  user_hits?: number[];
+  user_misses?: number[];
   line_pct: number;
   toggle_covered: number;
   toggle_total: number;
@@ -403,6 +499,10 @@ export interface CoverageReport {
   branch_pct: number;
   branch_covered: number;
   branch_total: number;
+  user_pct?: number;
+  user_covered?: number;
+  user_total?: number;
+  user_points?: UserCoverPoint[];
   files: FileCoverageInfo[];
   modules: ModuleCoverageInfo[];
 }
@@ -432,6 +532,11 @@ export interface DesignAnalysis {
   quick_index?: QuickSearchEntry[];
   coverage?: CoverageReport | null;
   run_diff?: RunDiffSummary | null;
+  primary_clock?: string;
+  clock_edges?: number[];
+  cross_traces?: Record<string, CrossHierTrace>;
+  netlist_diff?: NetlistDiffSummary | null;
+  pinned_baseline_label?: string;
   analysisDirHost?: string;
 }
 

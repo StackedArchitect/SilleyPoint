@@ -119,4 +119,18 @@ module packet_arb_dut #(
   end
 
   assign lane0_pkts = lane_counts[0];
+
+  // SVA assertions and functional cover properties (--assert + --coverage)
+  always_ff @(posedge clk) begin
+    if (rst_n) begin
+      cov_grant_active: cover (grant_valid && drain_ready);
+      cov_err_recovered: cover (state_q == ST_ERR && !err_inject);
+      assert_no_grant_on_err: assert (!(grant_valid && err_flag));
+    end
+  end
+
+  property p_grant_drain;
+    @(posedge clk) disable iff (!rst_n) (grant_valid && drain_ready);
+  endproperty
+  cp_grant_drain: cover property (p_grant_drain);
 endmodule
