@@ -4,8 +4,8 @@
   <p><strong>Zero-CLI RTL Simulation, Block Schematics, and Smart VaporView Waveforms inside VS Code</strong></p>
   <p>
     <a href="https://github.com/StackedArchitect/SilleyPoint/actions/workflows/ci.yml"><img src="https://img.shields.io/badge/CI-Rust%20%2B%20TypeScript-blue?style=flat-square" alt="CI Status" /></a>
-    <img src="https://img.shields.io/badge/version-0.3.0-teal?style=flat-square" alt="Version 0.3.0" />
-    <img src="https://img.shields.io/badge/Verilator-%3E%3D5.036%20(5.054%20tested)-orange?style=flat-square" alt="Verilator" />
+    <img src="https://img.shields.io/badge/version-0.3.1-teal?style=flat-square" alt="Version 0.3.1" />
+    <img src="https://img.shields.io/badge/Verilator-%3E%3D5.020%20(5.054%20tested)-orange?style=flat-square" alt="Verilator" />
     <img src="https://img.shields.io/badge/cocotb%20%2B%20pyuvm%20%2B%20SV%20--binary-purple?style=flat-square" alt="cocotb pyuvm and SystemVerilog" />
     <img src="https://img.shields.io/badge/license-MIT-green?style=flat-square" alt="MIT License" />
   </p>
@@ -114,7 +114,7 @@ flowchart LR
 | Tool | Recommended Version | Purpose |
 | :--- | :--- | :--- |
 | **VS Code** | `>= 1.95.0` | IDE host (installs **VaporView** `Lramseyer.vaporview` automatically via `extensionDependencies`) |
-| **Verilator** | `>= 5.036` (`5.054` tested) | RTL linting, `--json-only` AST emission, and FST/VCD simulation |
+| **Verilator** | `>= 5.020` (Pure-SV/Elaborate), `>= 5.036` (`cocotb 2.x`, `5.054` tested) | RTL linting, AST JSON/XML emission, and FST/VCD simulation |
 | **Python + cocotb / pyuvm** | Python `3.10+`, `cocotb >= 2.0`, `pyuvm >= 4.0` | Python testbench execution (`find-libpython` included) |
 | **WSL2 (Windows users)** | Ubuntu 22.04 / 24.04 | Executes Linux Verilator & cocotb seamlessly from Windows VS Code |
 | **Rust (`cargo`)** | Stable *(optional on x86_64 Linux/WSL2)* | Builds native `verif-analyzer` from `extension/rust/verif-analyzer` on macOS/ARM64 |

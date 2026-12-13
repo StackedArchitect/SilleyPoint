@@ -60,6 +60,7 @@ def compute_build_signature(cfg: dict) -> str:
         "timescale": cfg.get("timescale", "1ns/1ps"),
         "extra_verilator_args": cfg.get("extra_verilator_args", []),
         "verilator_bin": cfg.get("verilator_bin", "verilator"),
+        "sv_main_v": 2,
     }
     h.update(json.dumps(sig_payload, sort_keys=True).encode("utf-8"))
 
@@ -288,6 +289,11 @@ def run_doctor(cfg: dict) -> int:
         import cocotb
         report["cocotb_ok"] = True
         report["cocotb_version"] = getattr(cocotb, "__version__", "installed")
+        ver_t = _verilator_version_tuple(ver_exe) if ver_exe else (0, 0)
+        if ver_t != (0, 0) and ver_t < (5, 36):
+            report["issues"].append(
+                f"Verilator {ver_t[0]}.{ver_t[1]:03d} detected: Pure-SV (--binary) and Elaborate work cleanly, while cocotb 2.x requires Verilator >= 5.036."
+            )
     except Exception as exc:
         report["issues"].append(f"cocotb import failed: {exc}")
 
@@ -396,6 +402,492 @@ def resolve_run_dirs(cfg: dict) -> tuple[pathlib.Path, pathlib.Path]:
     return sim_build, out_dir
 
 
+_VERILATOR_HELP_CACHE: dict[str, str] = {}
+_VERILATOR_VER_CACHE: dict[str, tuple[int, int]] = {}
+
+
+def _get_verilator_help(verilator_bin: str) -> str:
+    if verilator_bin not in _VERILATOR_HELP_CACHE:
+        try:
+            res = subprocess.run([verilator_bin, "--help"], capture_output=True, text=True, timeout=5)
+            _VERILATOR_HELP_CACHE[verilator_bin] = (res.stdout or "") + "\n" + (res.stderr or "")
+        except Exception:
+            _VERILATOR_HELP_CACHE[verilator_bin] = ""
+    return _VERILATOR_HELP_CACHE[verilator_bin]
+
+
+def _verilator_version_tuple(verilator_bin: str) -> tuple[int, int]:
+    if verilator_bin not in _VERILATOR_VER_CACHE:
+        parsed = (0, 0)
+        try:
+            res = subprocess.run([verilator_bin, "--version"], capture_output=True, text=True, timeout=5)
+            txt = (res.stdout or "") + "\n" + (res.stderr or "")
+            m = re.search(r"Verilator\s+(\d+)\.(\d+)", txt)
+            if m:
+                parsed = (int(m.group(1)), int(m.group(2)))
+        except Exception:
+            parsed = (0, 0)
+        _VERILATOR_VER_CACHE[verilator_bin] = parsed
+    return _VERILATOR_VER_CACHE[verilator_bin]
+
+
+def _supports_verilator_flag(verilator_bin: str, flag: str) -> bool:
+    return flag in _get_verilator_help(verilator_bin)
+
+
+def _xml_loc_to_json(loc: str) -> str:
+    # Verilator XML uses "fileId,line,col,endLine,endCol" -> AST JSON uses "fileId,line:col"
+    parts = (loc or "").split(",")
+    if len(parts) >= 3:
+        return f"{parts[0]},{parts[1]}:{parts[2]}"
+    return loc or ""
+
+
+def _convert_verilator_xml_to_json(
+    xml_path: pathlib.Path,
+    tree_json: pathlib.Path,
+    meta_json: pathlib.Path,
+) -> bool:
+    try:
+        root = ET.parse(xml_path).getroot()
+    except Exception as exc:
+        print(f"[WARNING] Failed to parse Verilator XML {xml_path}: {exc}", flush=True)
+        return False
+
+    files_map: dict[str, dict[str, str]] = {}
+    file_lines_cache: dict[str, list[str]] = {}
+    for fnode in root.findall("./files/file"):
+        fid = fnode.attrib.get("id", "")
+        fname = fnode.attrib.get("filename", "")
+        if fid:
+            files_map[fid] = {"filename": fname, "realpath": fname}
+
+    def _source_line(raw_loc: str) -> str:
+        parts = (raw_loc or "").split(",")
+        if len(parts) < 2:
+            return ""
+        fid = parts[0]
+        try:
+            ln = int(parts[1])
+        except ValueError:
+            return ""
+        if fid not in file_lines_cache:
+            fp = files_map.get(fid, {}).get("filename", "")
+            try:
+                file_lines_cache[fid] = pathlib.Path(fp).read_text(encoding="utf-8", errors="ignore").splitlines() if fp and not fp.startswith("<") else []
+            except OSError:
+                file_lines_cache[fid] = []
+        lines = file_lines_cache[fid]
+        return lines[ln - 1] if 1 <= ln <= len(lines) else ""
+
+    types_list: list[dict] = []
+    enum_by_name: dict[str, str] = {}
+    struct_by_name: dict[str, str] = {}
+    tt = root.find("./netlist/typetable")
+    if tt is not None:
+        for tnode in list(tt):
+            tid = tnode.attrib.get("id", "")
+            tag = tnode.tag.lower()
+            tname = tnode.attrib.get("name", "")
+            if tid and tname:
+                d_addr = f"d_{tid}"
+                if tag == "enumdtype":
+                    enum_by_name[tname] = d_addr
+                    enum_by_name.setdefault(tname.split(".")[-1], d_addr)
+                elif tag == "structdtype":
+                    struct_by_name[tname] = d_addr
+                    struct_by_name.setdefault(tname.split(".")[-1], d_addr)
+        for tnode in list(tt):
+            tid = tnode.attrib.get("id", "")
+            tag = tnode.tag.lower()
+            d_addr = f"d_{tid}" if tid else ""
+            sub_id = tnode.attrib.get("sub_dtype_id", "")
+            ref_addr = f"d_{sub_id}" if sub_id else None
+            if tag == "basicdtype":
+                left = tnode.attrib.get("left")
+                right = tnode.attrib.get("right")
+                rng = f"[{left}:{right}]" if left is not None and right is not None else None
+                entry: dict = {
+                    "type": "BASICDTYPE",
+                    "addr": d_addr,
+                    "name": tnode.attrib.get("name", "logic"),
+                }
+                if rng:
+                    entry["range"] = rng
+                types_list.append(entry)
+            elif tag == "enumdtype":
+                items = []
+                for ei in tnode.findall("enumitem"):
+                    cn = ei.find("const")
+                    c_val = cn.attrib.get("name", "0") if cn is not None else "0"
+                    items.append(
+                        {
+                            "type": "ENUMITEM",
+                            "name": ei.attrib.get("name", ""),
+                            "valuep": [{"type": "CONST", "name": c_val}],
+                        }
+                    )
+                entry = {
+                    "type": "ENUMDTYPE",
+                    "addr": d_addr,
+                    "name": tnode.attrib.get("name", ""),
+                    "itemsp": items,
+                }
+                if ref_addr:
+                    entry["refDTypep"] = ref_addr
+                types_list.append(entry)
+            elif tag == "structdtype":
+                memsp = []
+                for mem in tnode.findall("memberdtype"):
+                    m_sub = mem.attrib.get("sub_dtype_id", "")
+                    memsp.append(
+                        {
+                            "type": "MEMBERDTYPE",
+                            "name": mem.attrib.get("name", ""),
+                            "subDTypep": f"d_{m_sub}" if m_sub else "",
+                            "refDTypep": f"d_{m_sub}" if m_sub else "",
+                        }
+                    )
+                types_list.append(
+                    {
+                        "type": "STRUCTDTYPE",
+                        "addr": d_addr,
+                        "name": tnode.attrib.get("name", ""),
+                        "membersp": memsp,
+                    }
+                )
+            elif tag in ("packarraydtype", "unpackarraydtype"):
+                rng_str = None
+                rng_el = tnode.find("range")
+                if rng_el is not None:
+                    consts = rng_el.findall("const")
+                    if len(consts) >= 2:
+                        rng_str = f"[{consts[0].attrib.get('name', '')}:{consts[1].attrib.get('name', '')}]"
+                entry = {
+                    "type": tag.upper(),
+                    "addr": d_addr,
+                }
+                if ref_addr:
+                    entry["subDTypep"] = ref_addr
+                    entry["refDTypep"] = ref_addr
+                if rng_str:
+                    entry["range"] = rng_str
+                types_list.append(entry)
+            elif tag == "refdtype":
+                rname = tnode.attrib.get("name", "")
+                resolved_ref = (
+                    enum_by_name.get(rname)
+                    or enum_by_name.get(rname.split(".")[-1])
+                    or struct_by_name.get(rname)
+                    or struct_by_name.get(rname.split(".")[-1])
+                    or ref_addr
+                )
+                entry = {
+                    "type": "REFDTYPE",
+                    "addr": d_addr,
+                    "name": rname,
+                }
+                if resolved_ref:
+                    entry["refDTypep"] = resolved_ref
+                    entry["subDTypep"] = resolved_ref
+                types_list.append(entry)
+
+    mod_addr_by_name: dict[str, str] = {}
+    xml_mods = root.findall("./netlist/module") + root.findall("./netlist/iface")
+    for idx, mnode in enumerate(xml_mods):
+        mname = mnode.attrib.get("name", "")
+        if mname:
+            mod_addr_by_name[mname] = f"m_{idx}_{mname}"
+
+    def convert_expr(el: ET.Element, var_addrs: dict[str, str], access: str = "RD") -> dict:
+        tag = el.tag.lower()
+        node_type = tag.upper()
+        loc = _xml_loc_to_json(el.attrib.get("loc", ""))
+        children = list(el)
+        if tag == "varref":
+            vname = el.attrib.get("name", "")
+            out: dict = {"type": "VARREF", "name": vname, "loc": loc, "access": access}
+            if vname in var_addrs:
+                out["varp"] = var_addrs[vname]
+            return out
+        if tag == "const":
+            return {"type": "CONST", "name": el.attrib.get("name", ""), "loc": loc}
+        if tag == "memberref":
+            return {"type": "MEMBERSEL", "name": el.attrib.get("name", ""), "loc": loc, "fromp": [convert_expr(c, var_addrs, access) for c in children]}
+        if tag in ("sel", "arraysel", "structsel"):
+            out = {"type": node_type, "loc": loc}
+            if "name" in el.attrib:
+                out["name"] = el.attrib["name"]
+            if children:
+                out["fromp"] = [convert_expr(children[0], var_addrs, access)]
+            if len(children) >= 2:
+                out["lsbp"] = [convert_expr(children[1], var_addrs, "RD")]
+                out["bitp"] = [convert_expr(children[1], var_addrs, "RD")]
+            if len(children) >= 3:
+                out["widthp"] = [convert_expr(children[2], var_addrs, "RD")]
+            return out
+        out = {"type": node_type, "loc": loc}
+        if "name" in el.attrib:
+            out["name"] = el.attrib["name"]
+        if children:
+            out["lhsp"] = [convert_expr(children[0], var_addrs, "RD")]
+        if len(children) >= 2:
+            out["rhsp"] = [convert_expr(children[1], var_addrs, "RD")]
+        if len(children) >= 3:
+            out["thsp"] = [convert_expr(children[2], var_addrs, "RD")]
+        return out
+
+    def convert_stmt(el: ET.Element, var_addrs: dict[str, str]) -> dict | list[dict] | None:
+        tag = el.tag.lower()
+        loc = _xml_loc_to_json(el.attrib.get("loc", ""))
+        children = list(el)
+        if tag == "var":
+            vname = el.attrib.get("name", "")
+            vaddr = var_addrs.get(vname, f"v_loc_{vname}")
+            var_addrs.setdefault(vname, vaddr)
+            dir_raw = el.attrib.get("dir", "").lower()
+            dir_map = {"input": "INPUT", "in": "INPUT", "output": "OUTPUT", "out": "OUTPUT", "inout": "INOUT"}
+            did = el.attrib.get("dtype_id", "")
+            dtypep = f"d_{did}" if did else ""
+            raw_loc = el.attrib.get("loc", "")
+            if enum_by_name and dtypep not in enum_by_name.values():
+                sline = _source_line(raw_loc)
+                if sline:
+                    for ename, edaddr in enum_by_name.items():
+                        leaf_ename = ename.split(".")[-1]
+                        if leaf_ename and re.search(rf"\b{re.escape(leaf_ename)}\b", sline):
+                            dtypep = edaddr
+                            break
+            return {
+                "type": "VAR",
+                "addr": vaddr,
+                "name": vname,
+                "origName": el.attrib.get("origName", vname),
+                "loc": loc,
+                "dtypep": dtypep,
+                "direction": dir_map.get(dir_raw, "NONE"),
+                "isPrimaryIO": dir_raw in dir_map,
+            }
+        if tag == "instance":
+            def_name = el.attrib.get("defName", "")
+            pins = []
+            for pnode in el.findall("port"):
+                pdir = pnode.attrib.get("direction", "").lower()
+                pacc = "WR" if pdir in ("out", "output") else ("RW" if pdir == "inout" else "RD")
+                pexprs = [convert_expr(c, var_addrs, pacc) for c in list(pnode)]
+                pins.append(
+                    {
+                        "type": "PIN",
+                        "name": pnode.attrib.get("name", ""),
+                        "loc": _xml_loc_to_json(pnode.attrib.get("loc", "")),
+                        "exprp": pexprs,
+                    }
+                )
+            return {
+                "type": "CELL",
+                "name": el.attrib.get("name", ""),
+                "origName": el.attrib.get("origName", el.attrib.get("name", "")),
+                "modName": def_name,
+                "modp": mod_addr_by_name.get(def_name, ""),
+                "loc": loc,
+                "pinsp": pins,
+            }
+        if tag in ("begin", "genbegin"):
+            bname = el.attrib.get("name", "")
+            items = []
+            for ch in children:
+                conv = convert_stmt(ch, var_addrs)
+                if isinstance(conv, list):
+                    items.extend(conv)
+                elif conv is not None:
+                    items.append(conv)
+            if not bname:
+                return items
+            norm_bname = re.sub(r"\[(\d+)\]", r"__BRA__\1__KET__", bname)
+            return {
+                "type": "GENBLOCK" if ("[" in bname or "__BRA__" in norm_bname) else "BEGIN",
+                "name": norm_bname,
+                "loc": loc,
+                "stmtsp": items,
+            }
+        if tag in ("contassign", "assign", "assigndly"):
+            atype = {"contassign": "ASSIGNW", "assign": "ASSIGN", "assigndly": "ASSIGNDLY"}[tag]
+            rhs = [convert_expr(children[0], var_addrs, "RD")] if len(children) >= 1 else []
+            lhs = [convert_expr(children[1], var_addrs, "WR")] if len(children) >= 2 else []
+            return {"type": atype, "loc": loc, "lhsp": lhs, "rhsp": rhs}
+        if tag == "always":
+            sentreep = []
+            stmts = []
+            sline = _source_line(el.attrib.get("loc", ""))
+            if "always_comb" in sline:
+                kw = "always_comb"
+            elif "always_latch" in sline:
+                kw = "always_latch"
+            elif "always_ff" in sline:
+                kw = "always_ff"
+            else:
+                kw = "always"
+            for ch in children:
+                if ch.tag.lower() == "sentree":
+                    kw = "always_ff"
+                    senses = []
+                    for si in list(ch):
+                        et = si.attrib.get("edgeType", "")
+                        senses.append(
+                            {
+                                "type": "SENITEM",
+                                "edgeType": et,
+                                "sensp": [convert_expr(x, var_addrs) for x in list(si)],
+                            }
+                        )
+                    sentreep.append({"type": "SENTREE", "sensesp": senses})
+                else:
+                    conv = convert_stmt(ch, var_addrs)
+                    if isinstance(conv, list):
+                        stmts.extend(conv)
+                    elif conv is not None:
+                        stmts.append(conv)
+            return {"type": "ALWAYS", "keyword": kw, "loc": loc, "sentreep": sentreep, "stmtsp": stmts}
+        if tag == "if":
+            cond = [convert_expr(children[0], var_addrs)] if len(children) >= 1 else []
+            then_l = []
+            if len(children) >= 2:
+                c1 = convert_stmt(children[1], var_addrs)
+                then_l = c1 if isinstance(c1, list) else ([c1] if c1 else [])
+            else_l = []
+            if len(children) >= 3:
+                c2 = convert_stmt(children[2], var_addrs)
+                else_l = c2 if isinstance(c2, list) else ([c2] if c2 else [])
+            return {"type": "IF", "loc": loc, "condp": cond, "thensp": then_l, "elsesp": else_l}
+        if tag == "case":
+            expr = [convert_expr(children[0], var_addrs)] if len(children) >= 1 else []
+            items = []
+            for ci in children[1:]:
+                if ci.tag.lower() != "caseitem":
+                    continue
+                ci_children = list(ci)
+                conds = []
+                ci_stmts = []
+                for cc in ci_children:
+                    ctag = cc.tag.lower()
+                    if ctag in ("const", "varref", "expr"):
+                        conds.append(convert_expr(cc, var_addrs))
+                    else:
+                        conv = convert_stmt(cc, var_addrs)
+                        if isinstance(conv, list):
+                            ci_stmts.extend(conv)
+                        elif conv is not None:
+                            ci_stmts.append(conv)
+                items.append({"type": "CASEITEM", "condsp": conds, "stmtsp": ci_stmts})
+            return {"type": "CASE", "loc": loc, "exprp": expr, "itemsp": items}
+        if tag in ("initial", "initialstatic", "final"):
+            stmts = []
+            for ch in children:
+                conv = convert_stmt(ch, var_addrs)
+                if isinstance(conv, list):
+                    stmts.extend(conv)
+                elif conv is not None:
+                    stmts.append(conv)
+            return {"type": "INITIAL" if tag != "final" else "FINAL", "loc": loc, "stmtsp": stmts}
+        if tag in ("while", "delay", "eventcontrol"):
+            sub_stmts = []
+            for ch in children:
+                conv = convert_stmt(ch, var_addrs)
+                if isinstance(conv, list):
+                    sub_stmts.extend(conv)
+                elif conv is not None:
+                    sub_stmts.append(conv)
+            return {"type": tag.upper(), "loc": loc, "stmtsp": sub_stmts}
+        return None
+
+    modulesp: list[dict] = []
+    for idx, mnode in enumerate(xml_mods):
+        mname = mnode.attrib.get("name", "")
+        if not mname or mname.startswith("__"):
+            continue
+        is_iface = mnode.tag.lower() == "iface"
+        var_addrs: dict[str, str] = {}
+        for v_idx, vnode in enumerate(mnode.findall("var")):
+            vn = vnode.attrib.get("name", "")
+            if vn and vn not in var_addrs:
+                var_addrs[vn] = f"v_{idx}_{v_idx}_{vn}"
+        stmtsp: list[dict] = []
+        for ch in list(mnode):
+            conv = convert_stmt(ch, var_addrs)
+            if isinstance(conv, list):
+                stmtsp.extend(conv)
+            elif conv is not None:
+                stmtsp.append(conv)
+        modulesp.append(
+            {
+                "type": "IFACE" if is_iface else "MODULE",
+                "addr": mod_addr_by_name.get(mname, f"m_{idx}_{mname}"),
+                "name": mname,
+                "origName": mnode.attrib.get("origName", mname),
+                "level": 1 if mnode.attrib.get("topModule") == "1" else 2,
+                "loc": _xml_loc_to_json(mnode.attrib.get("loc", "")),
+                "stmtsp": stmtsp,
+            }
+        )
+
+    meta_json.write_text(json.dumps({"files": files_map}), encoding="utf-8")
+    tree_json.write_text(
+        json.dumps({"miscsp": [{"type": "TYPETABLE", "typesp": types_list}], "modulesp": modulesp}),
+        encoding="utf-8",
+    )
+    return True
+
+
+def _export_verilator_ast(
+    verilator_bin: str,
+    top_module: str,
+    common_flags: list[str],
+    rtl_files: list[str],
+    tree_json: pathlib.Path,
+    meta_json: pathlib.Path,
+    sim_build: pathlib.Path,
+    out_dir: pathlib.Path,
+    base_env: dict[str, str],
+) -> int:
+    if _supports_verilator_flag(verilator_bin, "--json-only"):
+        json_cmd = [
+            verilator_bin,
+            "--json-only",
+            "--json-only-output",
+            str(tree_json),
+        ]
+        if _supports_verilator_flag(verilator_bin, "--json-only-meta-output"):
+            json_cmd.extend(["--json-only-meta-output", str(meta_json)])
+        json_cmd.extend(["--bbox-sys", "--bbox-unsup", "--top-module", top_module])
+        json_cmd.extend(common_flags)
+        json_cmd.extend(rtl_files)
+        j_rc, _ = run_streaming(json_cmd, out_dir, base_env)
+        if not meta_json.exists() and tree_json.exists():
+            meta_json.write_text(json.dumps({"files": {}}), encoding="utf-8")
+        return j_rc
+
+    if _supports_verilator_flag(verilator_bin, "--xml-only"):
+        xml_out = sim_build / "design.xml"
+        xml_cmd = [
+            verilator_bin,
+            "--xml-only",
+            "--xml-output",
+            str(xml_out),
+            "--bbox-sys",
+            "--bbox-unsup",
+            "--top-module",
+            top_module,
+        ]
+        xml_cmd.extend(common_flags)
+        xml_cmd.extend(rtl_files)
+        x_rc, _ = run_streaming(xml_cmd, out_dir, base_env)
+        if xml_out.exists():
+            _convert_verilator_xml_to_json(xml_out, tree_json, meta_json)
+        return x_rc
+
+    return 0
+
+
 def run_elaborate(cfg: dict) -> int:
     rtl_files: list[str] = cfg.get("rtl_files", [])
     top_module: str = cfg.get("top_module", "").strip()
@@ -420,23 +912,18 @@ def run_elaborate(cfg: dict) -> int:
     common_flags = build_common_verilator_flags(cfg)
     base_env = os.environ.copy()
 
-    emit_stage("elaborating", "Verilator quick lint & JSON AST elaboration")
-    json_cmd = [
+    emit_stage("elaborating", "Verilator quick lint & AST elaboration")
+    rc = _export_verilator_ast(
         verilator_bin,
-        "--json-only",
-        "--json-only-output",
-        str(tree_json),
-        "--json-only-meta-output",
-        str(meta_json),
-        "--bbox-sys",
-        "--bbox-unsup",
-        "--top-module",
         top_module,
-    ]
-    json_cmd.extend(common_flags)
-    json_cmd.extend(rtl_files)
-
-    rc, _ = run_streaming(json_cmd, out_dir, base_env)
+        common_flags,
+        rtl_files,
+        tree_json,
+        meta_json,
+        sim_build,
+        out_dir,
+        base_env,
+    )
     if tree_json.exists() and meta_json.exists():
         run_verif_analyzer(cfg, out_dir, tree_json, meta_json, None, base_env)
     if rc != 0:
@@ -500,9 +987,9 @@ int main(int argc, char** argv, char**) {{
 
     topp->final();
 #if VM_COVERAGE
-    contextp->coveragep()->write();
+    const char* covFile = std::getenv("SP_COVERAGE_FILE");
+    contextp->coveragep()->write((covFile && *covFile) ? covFile : "coverage.dat");
 #endif
-    contextp->statsPrintSummary();
     return 0;
 }}
 """
@@ -764,25 +1251,21 @@ def main() -> int:
                 print(f"[ERROR] Verilator failed with exit code {rc}.", flush=True)
                 return rc
 
-            emit_stage("elaborating", "Extracting elaborated netlist JSON for schematic")
-            json_cmd = [
+            emit_stage("elaborating", "Extracting elaborated netlist AST for schematic")
+            j_rc = _export_verilator_ast(
                 verilator_bin,
-                "--json-only",
-                "--json-only-output",
-                str(tree_json),
-                "--json-only-meta-output",
-                str(meta_json),
-                "--bbox-sys",
-                "--bbox-unsup",
-                "--top-module",
                 compile_top,
-            ]
-            json_cmd.extend(common_flags)
-            json_cmd.extend(rtl_files)
-            j_rc, _ = run_streaming(json_cmd, out_dir, base_env)
+                common_flags,
+                rtl_files,
+                tree_json,
+                meta_json,
+                sim_build,
+                out_dir,
+                base_env,
+            )
             if j_rc != 0:
                 print(
-                    f"[WARNING] Verilator --json-only exited with {j_rc}; schematic detail may be limited.",
+                    f"[WARNING] Verilator AST export exited with {j_rc}; schematic detail may be limited.",
                     flush=True,
                 )
 
@@ -815,7 +1298,10 @@ def main() -> int:
             wave_file = out_dir / "dump.vcd"
 
         if enable_coverage:
-            sim_cmd.append(f"+verilator+coverage+file+{cov_file}")
+            if sim_runner == "sv_binary" and trace_format in ("fst", "vcd") and not has_user_dumpfile:
+                sim_env["SP_COVERAGE_FILE"] = str(cov_file)
+            elif _verilator_version_tuple(verilator_bin) >= (5, 24):
+                sim_cmd.append(f"+verilator+coverage+file+{cov_file}")
 
         sim_lines: list[str] = []
         sim_start_ts = time.time()

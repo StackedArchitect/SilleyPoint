@@ -2,6 +2,10 @@
 
 All notable changes to **SilleyPoint** are documented in this file.
 
+## [0.3.1] - 2026-12-13
+
+- **Verilator `5.020+` & Ubuntu 24.04 CI Fix**: Added `--xml-only` AST-to-JSON bridge and `SP_COVERAGE_FILE` / `coverage.dat` `page=v_*` compatibility in `run_sim.py` and `verif-analyzer` (`coverage.rs`) so Pure-SV `--binary` simulation, `--coverage` overlays, FSM extraction, and `Elaborate & Lint` work cleanly on stock Ubuntu 24.04 `apt` Verilator (`5.020`), plus fixed `sp_sv_main.cpp` C++ compilation.
+
 ## [0.3.0] - 2026-12-10
 
 - **Pure SystemVerilog `--binary` Runner**: Auto-switches between Python (`.py` cocotb/pyuvm) and Pure SV (`verilator --binary --assert`) testbenches while keeping the DUT as Top Module, capturing `dump.fst` automatically via `SP_TRACE_FILE`, parsing `[PASS]`/`[FAIL]`/`$fatal` into Test Results, and generating starter `tb_<mod>.sv` benches.

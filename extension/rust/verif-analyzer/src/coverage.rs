@@ -191,7 +191,21 @@ pub fn parse_coverage_file(
         let covered = hits > 0;
 
         let fields = parse_cov_fields(payload);
-        let cov_type = fields.get("t").map(|s| s.as_str()).unwrap_or("");
+        let page_full = fields.get("page").map(|s| s.trim()).unwrap_or("");
+        let explicit_t = fields.get("t").map(|s| s.trim()).unwrap_or("");
+        let cov_type = if !explicit_t.is_empty() {
+            explicit_t
+        } else if page_full.starts_with("v_line/") {
+            "line"
+        } else if page_full.starts_with("v_toggle/") {
+            "toggle"
+        } else if page_full.starts_with("v_branch/") {
+            "branch"
+        } else if page_full.starts_with("v_user/") {
+            "user"
+        } else {
+            ""
+        };
         if cov_type.is_empty() {
             continue;
         }
@@ -202,14 +216,15 @@ pub fn parse_coverage_file(
             .and_then(|s| s.parse().ok())
             .unwrap_or(0);
 
-        let page_mod = fields
-            .get("page")
-            .and_then(|p| p.split('/').nth(1))
+        let page_mod = page_full
+            .split('/')
+            .nth(1)
             .unwrap_or("")
             .trim()
             .to_string();
         let hier_raw = fields.get("h").map(|s| s.trim()).unwrap_or("");
-        let norm_hier = hier_raw.strip_prefix("TOP.").unwrap_or(hier_raw).to_string();
+        let clean_h = hier_raw.trim_start_matches('.');
+        let norm_hier = clean_h.strip_prefix("TOP.").unwrap_or(clean_h).to_string();
 
         let update_cnt = |c: &mut CovCounters| match cov_type {
             "line" | "block" | "case" => {
@@ -338,10 +353,28 @@ pub fn parse_coverage_file(
 
 impl ParsedCoverage {
     pub fn scope_metrics(&self, scope_id: &str, module_name: &str) -> (Option<f64>, Option<f64>) {
-        let norm_sid = scope_id.strip_prefix("TOP.").unwrap_or(scope_id);
+        let trim_sid = scope_id.trim_start_matches('.');
+        let norm_sid = trim_sid.strip_prefix("TOP.").unwrap_or(trim_sid);
         let stats = self
             .by_scope
             .get(norm_sid)
+            .or_else(|| {
+                // Match Verilator 5.020 wildcard hierarchy entries like gen_lane[*].u_cnt
+                let wildcard: String = norm_sid
+                    .split('[')
+                    .enumerate()
+                    .map(|(i, part)| {
+                        if i == 0 {
+                            part.to_string()
+                        } else if let Some(rest) = part.split_once(']') {
+                            format!("[*]{}", rest.1)
+                        } else {
+                            part.to_string()
+                        }
+                    })
+                    .collect();
+                self.by_scope.get(&wildcard)
+            })
             .or_else(|| self.by_module.get(module_name));
         match stats {
             Some(c) => (
@@ -416,5 +449,25 @@ C '\x01f\x02dut.sv\x01l\x0214\x01t\x02line\x01page\x02v_line/fsm_dut\x01o\x02cas
         let (lc, tc) = parsed.scope_metrics("tb.u_dut", "fsm_dut");
         assert_eq!(lc, Some(50.0));
         assert_eq!(tc, Some(50.0));
+
+        // Verify Verilator 5.020 record format (no 't' key; uses 'page=v_*' and leading dot '.h')
+        let tmp_5020 = std::env::temp_dir().join(format!("sp_cov_5020_{stamp}.dat"));
+        let sample_5020 = "\
+# SystemC::Coverage-3
+C '\x01f\x02dut.sv\x01l\x021\x01n\x0228\x01page\x02v_toggle/fsm_dut\x01o\x02clk\x01h\x02.tb.u_dut' 8
+C '\x01f\x02dut.sv\x01l\x0212\x01n\x023\x01page\x02v_line/fsm_dut\x01o\x02block\x01h\x02.tb.u_dut' 4
+C '\x01f\x02dut.sv\x01l\x0216\x01n\x025\x01page\x02v_line/fsm_dut\x01o\x02case\x01h\x02.tb.u_dut' 0
+C '\x01f\x02dut.sv\x01l\x0220\x01n\x027\x01page\x02v_branch/fsm_dut\x01o\x02if\x01h\x02.tb.u_dut' 2
+";
+        fs::write(&tmp_5020, sample_5020).unwrap();
+        let p5020 = parse_coverage_file(&tmp_5020, &meta).unwrap();
+        let _ = fs::remove_file(&tmp_5020);
+        assert_eq!(p5020.report.line_covered, 1);
+        assert_eq!(p5020.report.line_total, 2);
+        assert_eq!(p5020.report.toggle_covered, 1);
+        assert_eq!(p5020.report.branch_covered, 1);
+        let (lc2, tc2) = p5020.scope_metrics("tb.u_dut", "fsm_dut");
+        assert_eq!(lc2, Some(50.0));
+        assert_eq!(tc2, Some(100.0));
     }
 }

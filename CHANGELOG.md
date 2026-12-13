@@ -2,6 +2,15 @@
 
 All notable changes to **SilleyPoint** are documented in this file.
 
+## [0.3.1] - 2026-12-13
+
+Verilator `5.020+` compatibility and Ubuntu 24.04 CI fix.
+
+### Fixed
+- **Verilator `5.020` AST XML-to-JSON Fallback**: Added `--xml-only` AST conversion in `run_sim.py` (`_convert_verilator_xml_to_json`) for Verilator builds before `5.022` (such as Ubuntu 24.04 `apt` Verilator `5.020`) that lack `--json-only` / `--json-only-meta-output`, preserving module hierarchy, `enumdtype` FSM graphs, `generate` arrays, and pin/wire connectivity.
+- **Verilator `5.020` `coverage.dat` & `sp_sv_main.cpp` Compatibility**: Updated `coverage.rs` to infer coverage categories from `page=v_line/*`, `v_toggle/*`, and `v_branch/*` and strip leading `.` hierarchy prefixes in Verilator `5.020` `coverage.dat` files; removed `statsPrintSummary()` and switched to `SP_COVERAGE_FILE` / version-gated `+verilator+coverage+file+` so Pure-SV `--binary` + `--coverage` compiles and passes CI cleanly on Ubuntu `24.04`.
+- **Health Doctor Advisory**: Added a clear diagnostic note when `cocotb 2.x` runs against Verilator `< 5.036` while confirming Pure-SV and Elaborate support on `5.020+`.
+
 ## [0.3.0] - 2026-12-10
 
 Pure SystemVerilog simulation (`verilator --binary`), end-to-end Verilator coverage overlays & editor gutters, interactive FSM state diagrams, generate-array folding, AST/lint hazard checks, and bidirectional VaporView integration.
