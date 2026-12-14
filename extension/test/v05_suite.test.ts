@@ -336,8 +336,12 @@ test("v0.5 regression traceOnFailOnly runs fast pass first then re-runs failed c
 });
 
 test("v0.5 riscv_6stage_pipeline example preset resolves files.f, RTL, and mem/hazard_suite.hex", () => {
-  const exDir = path.resolve(__dirname, "../../..", "examples", "riscv_6stage_pipeline");
-  if (!fs.existsSync(exDir)) return;
+  const candidates = [
+    path.resolve(__dirname, "../../..", "examples", "riscv_6stage_pipeline"),
+    path.resolve(process.cwd(), "..", "examples", "riscv_6stage_pipeline"),
+  ];
+  const exDir = candidates.find((c) => fs.existsSync(c));
+  assert.ok(exDir, `Expected examples/riscv_6stage_pipeline near ${candidates.join(" or ")}`);
   const prof = loadProfileFile(exDir);
   assert.ok(prof);
   assert.equal(prof.topModule, "riscv_soc_top");

@@ -1587,16 +1587,14 @@ export function parseFilelist(
   const tokens = tokenizeFilelist(cleaned);
 
   const resolveEnvPath = (raw: string) => {
+    const resolveVar = (v: string) =>
+      v === "PWD" || v === "PROJ_ROOT" || v === "TOP_DIR"
+        ? baseDir
+        : process.env[v] || "";
     const expanded = raw
-      .replace(/\$\(([A-Za-z_]\w*)\)/g, (_, v) =>
-        process.env[v] || (v === "PWD" || v === "PROJ_ROOT" || v === "TOP_DIR" ? baseDir : "")
-      )
-      .replace(/\$\{([A-Za-z_]\w*)\}/g, (_, v) =>
-        process.env[v] || (v === "PWD" || v === "PROJ_ROOT" || v === "TOP_DIR" ? baseDir : "")
-      )
-      .replace(/\$([A-Za-z_]\w*)/g, (_, v) =>
-        process.env[v] || (v === "PWD" || v === "PROJ_ROOT" || v === "TOP_DIR" ? baseDir : "")
-      );
+      .replace(/\$\(([A-Za-z_]\w*)\)/g, (_, v) => resolveVar(v))
+      .replace(/\$\{([A-Za-z_]\w*)\}/g, (_, v) => resolveVar(v))
+      .replace(/\$([A-Za-z_]\w*)/g, (_, v) => resolveVar(v));
     return path.resolve(baseDir, expanded);
   };
 

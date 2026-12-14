@@ -9,3 +9,4 @@ rtl/riscv_dmem.sv
 rtl/riscv_core_6stage.sv
 rtl/riscv_soc_top.sv
 tb/tb_riscv_6stage.sv
+mem/hazard_suite.hex
