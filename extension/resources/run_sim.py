@@ -55,6 +55,7 @@ def compute_build_signature(cfg: dict) -> str:
         "trace_max_array": int(cfg.get("trace_max_array", 0) or 0),
         "enable_coverage": bool(cfg.get("enable_coverage", False)),
         "enable_assertions": bool(cfg.get("enable_assertions", True)),
+        "verilator_threads": int(cfg.get("verilator_threads", 0) or 0),
         "has_user_dumpfile": has_user_dump,
         "timing": bool(cfg.get("timing", False)),
         "no_fatal": bool(cfg.get("no_fatal", False)),
@@ -165,6 +166,56 @@ def check_results_xml(results_file: pathlib.Path) -> tuple[bool, int, int, int, 
     except Exception as exc:
         print(f"[ERROR] Failed to parse {results_file}: {exc}", flush=True)
         return False, 0, 0, 1, 0
+
+
+def _stage_data_files(cfg: dict, out_dir: pathlib.Path) -> None:
+    """Stage .hex/.mem/.bin data files into out_dir so relative $readmemh/$readmemb calls succeed."""
+    proj_raw = str(cfg.get("project_root") or "").strip()
+    proj_root = pathlib.Path(proj_raw) if proj_raw else None
+    candidates: list[pathlib.Path] = []
+    seen: set[str] = set()
+
+    for raw in cfg.get("data_files", []):
+        p = pathlib.Path(str(raw))
+        if p.is_file() and str(p) not in seen:
+            seen.add(str(p))
+            candidates.append(p)
+
+    # Also auto-discover standard mem/*.{hex,mem,bin,dat} beside project_root if not explicitly listed
+    if proj_root and proj_root.is_dir():
+        mem_dir = proj_root / "mem"
+        if mem_dir.is_dir():
+            for ext in ("*.hex", "*.mem", "*.bin", "*.dat"):
+                for p in sorted(mem_dir.glob(ext)):
+                    if p.is_file() and str(p) not in seen:
+                        seen.add(str(p))
+                        candidates.append(p)
+
+    for src in candidates:
+        targets = [out_dir / src.name]
+        if proj_root:
+            try:
+                rel = src.resolve().relative_to(proj_root.resolve())
+                if str(rel) and rel != pathlib.Path(src.name):
+                    targets.append(out_dir / rel)
+            except Exception:
+                pass
+        if src.parent.name.lower() == "mem":
+            mem_target = out_dir / "mem" / src.name
+            if mem_target not in targets:
+                targets.append(mem_target)
+        for dst in targets:
+            try:
+                if dst.resolve() == src.resolve():
+                    continue
+            except OSError:
+                pass
+            dst.parent.mkdir(parents=True, exist_ok=True)
+            try:
+                if not dst.exists() or dst.stat().st_mtime_ns < src.stat().st_mtime_ns or dst.stat().st_size != src.stat().st_size:
+                    shutil.copy2(src, dst)
+            except OSError:
+                pass
 
 
 def build_common_verilator_flags(cfg: dict) -> list[str]:
@@ -940,7 +991,7 @@ def run_elaborate(cfg: dict) -> int:
     return 0
 
 
-def _write_sv_trace_main(sim_build: pathlib.Path, compile_top: str) -> pathlib.Path:
+def _write_sv_trace_main(sim_build: pathlib.Path, compile_top: str, threads: int = 1) -> pathlib.Path:
     main_cpp = sim_build / "sp_sv_main.cpp"
     header = f"Vtop.h"
     content = f"""#include <cstdlib>
@@ -961,7 +1012,7 @@ int main(int argc, char** argv, char**) {{
     Verilated::debug(0);
     const std::unique_ptr<VerilatedContext> contextp{{new VerilatedContext}};
     contextp->traceEverOn(true);
-    contextp->threads(1);
+    contextp->threads({max(1, threads)});
     contextp->commandArgs(argc, argv);
 
     const std::unique_ptr<Vtop> topp{{new Vtop{{contextp.get(), ""}}}};
@@ -1247,6 +1298,7 @@ def main() -> int:
                 need_build = True
 
         base_env = os.environ.copy()
+        _stage_data_files(cfg, out_dir)
 
         if need_build:
             emit_stage("verilating", "Verilating RTL design")
@@ -1292,6 +1344,15 @@ def main() -> int:
             if enable_coverage:
                 verilator_cmd.append("--coverage")
 
+            v_threads = int(cfg.get("verilator_threads", 0) or 0)
+            eff_threads = 1
+            if v_threads >= 2:
+                if sim_runner != "sv_binary":
+                    print("[INFO] Skipping --threads in Python/cocotb mode (cocotb VPI harness uses single-threaded VerilatedContext).", flush=True)
+                elif _supports_verilator_flag(verilator_bin, "--threads"):
+                    eff_threads = min(16, v_threads)
+                    verilator_cmd.extend(["--threads", str(eff_threads)])
+
             if trace_format == "fst":
                 verilator_cmd.append("--trace-fst")
                 if trace_structs:
@@ -1316,7 +1377,7 @@ def main() -> int:
 
             if sim_runner == "sv_binary":
                 if use_auto_trace_main:
-                    sv_main_cpp = _write_sv_trace_main(sim_build, compile_top)
+                    sv_main_cpp = _write_sv_trace_main(sim_build, compile_top, eff_threads)
                     verilator_cmd.append(str(sv_main_cpp))
             else:
                 assert cocotb_cfg is not None

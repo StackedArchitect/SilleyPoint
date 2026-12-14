@@ -188,6 +188,11 @@ function parseAnalysisContent(
         }
       }
     }
+    if (parsed.memory_arrays) {
+      for (const m of parsed.memory_arrays) {
+        if (m.file_path) m.file_path = convertLoc(m.file_path);
+      }
+    }
     parsed.analysisDirHost = path.dirname(analysisPath);
     return parsed;
   } catch {
@@ -210,6 +215,35 @@ export function loadScopeJson(
     const sc = JSON.parse(fs.readFileSync(resolved, "utf-8")) as SchematicScope;
     convertScopePaths(sc, distro);
     return sc;
+  } catch {
+    return null;
+  }
+}
+
+export async function loadCrossTracesAsync(
+  analysisDirHost: string,
+  relPath: string,
+  distro: string
+): Promise<DesignAnalysis["cross_traces"] | null> {
+  if (!analysisDirHost || !relPath || relPath.includes("\0")) return null;
+  const baseRoot = path.resolve(analysisDirHost) + path.sep;
+  const resolved = path.resolve(analysisDirHost, relPath);
+  if (!resolved.startsWith(baseRoot) || !fs.existsSync(resolved)) {
+    return null;
+  }
+  try {
+    const raw = await fs.promises.readFile(resolved, "utf-8");
+    const parsed = JSON.parse(raw) as NonNullable<DesignAnalysis["cross_traces"]>;
+    const convertLoc = (fp: string) => (fp ? wslToHostPath(fp, distro) : "");
+    for (const tr of Object.values(parsed)) {
+      for (const hop of tr.upstream || []) {
+        if (hop.file_path) hop.file_path = convertLoc(hop.file_path);
+      }
+      for (const hop of tr.downstream || []) {
+        if (hop.file_path) hop.file_path = convertLoc(hop.file_path);
+      }
+    }
+    return parsed;
   } catch {
     return null;
   }
@@ -444,6 +478,8 @@ export class SimulationRunner {
       rtl_files: config.rtlFiles.map(hostToWslPath),
       include_dirs: config.includeDirs.map(hostToWslPath),
       lib_dirs: (config.libDirs || []).map(hostToWslPath),
+      data_files: (config.dataFiles || []).map(hostToWslPath),
+      project_root: baseRoot ? hostToWslPath(baseRoot) : "",
       lib_exts: config.libExts || [],
       defines: config.defines,
       parameters: config.parameters,
@@ -452,6 +488,8 @@ export class SimulationRunner {
       sv_tb_top_module: config.svTbTopModule || "",
       enable_coverage: Boolean(config.enableCoverage),
       enable_assertions: config.enableAssertions !== false,
+      verilator_threads:
+        config.verilatorThreads ?? vsCfg.get<number>("verilatorThreads", 0) ?? 0,
       baseline_analysis_path:
         options?.baselineAnalysisHost && fs.existsSync(options.baselineAnalysisHost)
           ? hostToWslPath(options.baselineAnalysisHost)

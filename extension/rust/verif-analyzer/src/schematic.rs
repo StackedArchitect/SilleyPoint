@@ -588,6 +588,10 @@ fn build_structural_projection(
     for e in edges {
         out_adj.entry(e.source_node.as_str()).or_default().push(e);
     }
+    let node_type_by_id: HashMap<&str, &str> = nodes
+        .iter()
+        .map(|n| (n.id.as_str(), n.node_type.as_str()))
+        .collect();
 
     let mut structural_edges = Vec::new();
     let mut dedup: HashSet<(String, String, String, String, String)> = HashSet::new();
@@ -617,17 +621,33 @@ fn build_structural_projection(
                 continue;
             }
 
+            // Never bridge global clock/reset nets or traverse sequential flip-flop barriers
+            // (always_ff / always_latch) when projecting combinational glue between submodules.
+            if fe.kind == "clock" || fe.kind == "reset" {
+                continue;
+            }
+            let first_target_type = node_type_by_id
+                .get(fe.target_node.as_str())
+                .copied()
+                .unwrap_or("");
+            if first_target_type == "always_ff" || first_target_type == "always_latch" {
+                continue;
+            }
+
             let mut q: VecDeque<(&str, usize)> = VecDeque::new();
             let mut visited: HashSet<&str> = HashSet::new();
             q.push_back((fe.target_node.as_str(), 0));
             visited.insert(fe.target_node.as_str());
 
             while let Some((cur, depth)) = q.pop_front() {
-                if depth >= 6 {
+                if depth >= 4 || visited.len() >= 48 {
                     continue;
                 }
                 if let Some(next_edges) = out_adj.get(cur) {
                     for ne in next_edges {
+                        if ne.kind == "clock" || ne.kind == "reset" {
+                            continue;
+                        }
                         if kept_ids.contains(ne.target_node.as_str()) {
                             if start_node.id == ne.target_node {
                                 continue;
@@ -649,19 +669,25 @@ fn build_structural_projection(
                                     target_node: ne.target_node.clone(),
                                     target_port: ne.target_port.clone(),
                                     width: fe.width.max(ne.width),
-                                    kind: if fe.kind == "clock" || fe.kind == "reset" {
-                                        fe.kind.clone()
-                                    } else {
-                                        ne.kind.clone()
-                                    },
+                                    kind: ne.kind.clone(),
                                     toggle_count: fe.toggle_count.max(ne.toggle_count),
                                     is_cdc: fe.is_cdc || ne.is_cdc,
                                     src_clock: fe.src_clock.clone().or_else(|| ne.src_clock.clone()),
                                     dst_clock: ne.dst_clock.clone().or_else(|| fe.dst_clock.clone()),
                                 });
                             }
-                        } else if visited.insert(ne.target_node.as_str()) {
-                            q.push_back((ne.target_node.as_str(), depth + 1));
+                        } else {
+                            let next_type = node_type_by_id
+                                .get(ne.target_node.as_str())
+                                .copied()
+                                .unwrap_or("");
+                            if next_type != "always_ff"
+                                && next_type != "always_latch"
+                                && visited.len() < 48
+                                && visited.insert(ne.target_node.as_str())
+                            {
+                                q.push_back((ne.target_node.as_str(), depth + 1));
+                            }
                         }
                     }
                 }

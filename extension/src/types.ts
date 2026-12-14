@@ -94,6 +94,7 @@ export interface WorkspaceScanResult {
   workspaceRoot: string;
   rtlFiles: string[];
   headerFiles: string[];
+  dataFiles?: string[];
   pythonFiles: string[];
   filelistFiles: string[];
   modules: ModuleInfo[];
@@ -114,6 +115,7 @@ export interface ValidationIssue {
     | "rescan"
     | "uploadFiles"
     | "uploadTb"
+    | "uploadDataFiles"
     | "addIncludeDir"
     | "autoSelectTop";
   quickFixLabel?: string;
@@ -154,6 +156,7 @@ export interface SimulationConfig {
   includeDirs: string[];
   libDirs: string[];
   libExts: string[];
+  dataFiles?: string[];
   defines: string[];
   parameters: string[];
   topModule: string;
@@ -163,6 +166,8 @@ export interface SimulationConfig {
   svTbTopModule?: string;
   enableCoverage?: boolean;
   enableAssertions?: boolean;
+  verilatorThreads?: number;
+  traceOnFailOnly?: boolean;
   testFilePath: string;
   pythonDirs?: string[];
   testcase: string;
@@ -190,6 +195,7 @@ export interface RegressionSpec {
   parameterSets: string[];
   seeds: string[];
   concurrency?: number;
+  traceOnFailOnly?: boolean;
 }
 
 export interface RegressionCellResult {
@@ -428,15 +434,26 @@ export interface UserCoverPoint {
 }
 
 export interface TraceHop {
-  instance_path: string;
   scope_id: string;
-  module_name: string;
-  signal_name: string;
-  block_label: string;
-  direction: string;
+  node_id: string;
+  node_label: string;
+  pin_name: string;
+  net_name: string;
   file_path: string;
   line: number;
   is_cdc?: boolean;
+}
+
+export interface MemoryArraySummary {
+  instance_path: string;
+  scope_id: string;
+  name: string;
+  depth: number;
+  width: number;
+  active_elements: number;
+  file_path?: string;
+  line?: number;
+  elem_template?: string;
 }
 
 export interface CrossHierTrace {
@@ -508,7 +525,7 @@ export interface CoverageReport {
 }
 
 export interface QuickSearchEntry {
-  kind: "MOD" | "IF" | "BLK" | "NET";
+  kind: "MOD" | "IF" | "BLK" | "NET" | "MEM";
   label: string;
   detail: string;
   scope_id: string;
@@ -535,6 +552,8 @@ export interface DesignAnalysis {
   primary_clock?: string;
   clock_edges?: number[];
   cross_traces?: Record<string, CrossHierTrace>;
+  cross_traces_rel_path?: string;
+  memory_arrays?: MemoryArraySummary[];
   netlist_diff?: NetlistDiffSummary | null;
   pinned_baseline_label?: string;
   analysisDirHost?: string;

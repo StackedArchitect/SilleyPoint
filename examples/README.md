@@ -1,6 +1,6 @@
 # SilleyPoint Example Projects
 
-All four designs under `examples/` are self-contained and ready to elaborate or simulate directly inside **SilleyPoint** with zero manual terminal setup.
+All five designs under `examples/` are self-contained and ready to elaborate or simulate directly inside **SilleyPoint** with zero manual terminal setup.
 
 ## 1. `sample_axi_router/` — Dual-Lane AXI-Stream Router
 
@@ -48,8 +48,19 @@ Showcases **SilleyPoint v0.3 / v0.4** native Pure SystemVerilog (`verilator --bi
   - `tb/tb_packet_arb.sv` — self-checking SystemVerilog testbench omitting `$dumpfile` to demonstrate automatic `SP_TRACE_FILE` FST waveform capture
   - `.silleypoint.json` — preconfigured with `"simMode": "sv_binary"`, `"enableCoverage": true`, `"enableAssertions": true`, and a multi-seed `"regressionSpec"` sweep
 
+## 5. `riscv_6stage_pipeline/` — 6-Stage Pipelined RV32I Processor (Forwarding + Hazard Stalling + `.hex` Staging)
+
+Built to validate and benchmark **SilleyPoint v0.5** scaling and verification ergonomics end to end on a multi-stage microprocessor.
+
+- **DUT Top Module**: `riscv_soc_top` ([`rtl/riscv_soc_top.sv`](riscv_6stage_pipeline/rtl/riscv_soc_top.sv))
+- **SV Testbench Top**: `tb_riscv_6stage` ([`tb/tb_riscv_6stage.sv`](riscv_6stage_pipeline/tb/tb_riscv_6stage.sv)) • **cocotb TB**: [`tb/test_riscv_6stage.py`](riscv_6stage_pipeline/tb/test_riscv_6stage.py)
+- **Sources & Features Exercised**:
+  - `rtl/riscv_core_6stage.sv` — 6-stage pipeline (`IF1 → IF2 → ID → EX → MEM → WB`) with EX-to-EX and MEM/WB bypass forwarding (`riscv_forwarding_unit.sv`) and load-use stalling + branch-mispredict flushing (`riscv_hazard_unit.sv`)
+  - `rtl/riscv_regfile.sv`, `riscv_imem.sv`, `riscv_dmem.sv`, `riscv_decoder.sv`, `riscv_alu.sv` — 32×32 RV32I register file (live-inspectable via **Arrays**) and `$readmemh("mem/hazard_suite.hex")` instruction ROM staged automatically via `"dataFiles"`
+  - `mem/hazard_suite.hex` — self-checking RV32I program verifying RAW/forwarding chains, load-use bubbles, branches, `JAL`, stores/loads, and `0xCAFEEBEF`/`0xCAFEBEEF` signature writes
+
 ## Running the Examples
 
 1. Open `SilleyPoint/examples/` in VS Code (or click **Load Demo** right inside the SilleyPoint Setup panel).
-2. Switch between `sample_axi_router`, `sample_fifo_uvm`, `complex_soc_switch`, and `sample_sv_tb` using the **Project Profile** selector.
+2. Switch between `sample_axi_router`, `sample_fifo_uvm`, `complex_soc_switch`, `sample_sv_tb`, and `riscv_6stage_pipeline` using the **Project Profile** selector.
 3. Click **Elaborate & Lint** to inspect the schematic immediately, or **Run Simulation** to run `cocotb`, `pyuvm`, or `verilator --binary`, overlay toggle/coverage metrics, and open VaporView.

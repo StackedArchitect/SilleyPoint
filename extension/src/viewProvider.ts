@@ -23,6 +23,7 @@ import {
 } from "./rtlParser";
 import {
   loadAnalysisJsonAsync,
+  loadCrossTracesAsync,
   loadScopeJson,
   SimulationRunner,
 } from "./simRunner";
@@ -31,6 +32,7 @@ import {
   DesignAnalysis,
   DiagnosticEntry,
   DoctorReport,
+  MemoryArraySummary,
   ModuleInfo,
   PipelineStage,
   RegressionSpec,
@@ -46,6 +48,7 @@ import {
   WorkspaceScanResult,
 } from "./types";
 import {
+  addNetsBatchToVaporView,
   addNetToVaporView,
   getVaporViewApi,
   jumpVaporViewToTime,
@@ -162,6 +165,8 @@ export class SilleyPointController implements vscode.WebviewViewProvider, vscode
       maxSignals: vsCfg.get<number>("maxSignals", 40),
       extraVerilatorArgs: [],
       plusargs: [],
+      dataFiles: [],
+      verilatorThreads: vsCfg.get<number>("verilatorThreads", 0),
       autoOpenVaporView: vsCfg.get<boolean>("autoOpenVaporView", true),
       autoPopulateNets: vsCfg.get<boolean>("autoPopulateNets", true),
       preserveCustomNets: vsCfg.get<boolean>("preserveCustomNets", true),
@@ -418,7 +423,7 @@ export class SilleyPointController implements vscode.WebviewViewProvider, vscode
         paths.add(n.fsm_graph.instance_path);
       }
     }
-    const allPaths = Array.from(paths);
+    const allPaths = Array.from(new Set([...paths, ...this.pinnedWatchlist.slice(0, 64)]));
     if (allPaths.length === 0) return;
 
     const mergedValues: Record<string, string> = {};
@@ -693,6 +698,7 @@ export class SilleyPointController implements vscode.WebviewViewProvider, vscode
           this.config.includeDirs = parsed.includeDirs;
           this.config.libDirs = parsed.libDirs;
           this.config.defines = parsed.defines;
+          this.config.dataFiles = parsed.dataFiles || [];
           this.config.topModuleAuto = true;
         } else {
           this.config.rtlFiles = [...scopedScan.rtlFiles];
@@ -765,6 +771,7 @@ export class SilleyPointController implements vscode.WebviewViewProvider, vscode
     this.config.libDirs = [];
     this.config.defines = [];
     this.config.parameters = [];
+    this.config.dataFiles = [];
     this.config.topModule = "";
     this.config.topModuleAuto = true;
     this.config.timing = false;
@@ -781,6 +788,7 @@ export class SilleyPointController implements vscode.WebviewViewProvider, vscode
       this.config.includeDirs = parsed.includeDirs;
       this.config.libDirs = parsed.libDirs;
       this.config.defines = parsed.defines;
+      this.config.dataFiles = parsed.dataFiles || [];
     }
 
     await this.refreshWorkspaceScanAsync();
@@ -799,6 +807,7 @@ export class SilleyPointController implements vscode.WebviewViewProvider, vscode
     this.config.parameters = [];
     this.config.extraVerilatorArgs = [];
     this.config.plusargs = [];
+    this.config.dataFiles = [];
     this.config.topModule = "";
     this.config.topModuleAuto = true;
     this.config.pruneUninstantiated = true;
@@ -1451,6 +1460,11 @@ export class SilleyPointController implements vscode.WebviewViewProvider, vscode
     if (extraArgs !== undefined) this.config.extraVerilatorArgs = extraArgs;
     const plus = strArr(obj.plusargs);
     if (plus !== undefined) this.config.plusargs = plus;
+    const dataFiles = strArr(obj.dataFiles);
+    if (dataFiles !== undefined) this.config.dataFiles = dataFiles;
+    if (typeof obj.verilatorThreads === "number" && Number.isFinite(obj.verilatorThreads)) {
+      this.config.verilatorThreads = Math.max(0, Math.min(32, Math.round(obj.verilatorThreads)));
+    }
 
     if (typeof obj.topModule === "string") this.config.topModule = obj.topModule.trim();
     if (typeof obj.topModuleAuto === "boolean") this.config.topModuleAuto = obj.topModuleAuto;
@@ -1473,6 +1487,7 @@ export class SilleyPointController implements vscode.WebviewViewProvider, vscode
         parameterSets: toList(rs.parameterSets),
         seeds: toList(rs.seeds),
         concurrency: Number.isFinite(concRaw) ? Math.max(1, Math.min(4, Math.round(concRaw))) : 2,
+        traceOnFailOnly: Boolean(rs.traceOnFailOnly),
       };
     }
     if (typeof obj.testFilePath === "string" && !obj.testFilePath.includes("\0")) {
@@ -1548,6 +1563,7 @@ export class SilleyPointController implements vscode.WebviewViewProvider, vscode
 
     let conflictPolicy: "ask" | "overwrite" | "rename" | "skip" = "ask";
     const nextRtl = new Set(this.config.rtlFiles);
+    const nextData = new Set(this.config.dataFiles || []);
     const uploadedPy: string[] = [];
     const filelistWarnings: string[] = [];
 
@@ -1558,6 +1574,8 @@ export class SilleyPointController implements vscode.WebviewViewProvider, vscode
           ? "tb"
           : ext === ".svh" || ext === ".vh"
           ? "inc"
+          : ext === ".hex" || ext === ".mem" || ext === ".bin" || ext === ".dat"
+          ? "mem"
           : ext === ".f"
           ? "."
           : "rtl";
@@ -1578,11 +1596,12 @@ export class SilleyPointController implements vscode.WebviewViewProvider, vscode
       return cand;
     };
 
+    const dataExts = new Set([".hex", ".mem", ".bin", ".dat"]);
     for (const item of items) {
       const ext = path.extname(item.name).toLowerCase();
-      if (![".v", ".sv", ".svh", ".vh", ".vlt", ".py", ".f"].includes(ext)) {
+      if (![".v", ".sv", ".svh", ".vh", ".vlt", ".py", ".f", ".hex", ".mem", ".bin", ".dat"].includes(ext)) {
         vscode.window.showWarningMessage(
-          `Skipped unsupported file '${item.name}'. Allowed: .v, .sv, .svh, .vh, .vlt, .py, .f`
+          `Skipped unsupported file '${item.name}'. Allowed: .v, .sv, .svh, .vh, .vlt, .py, .f, .hex, .mem, .bin, .dat`
         );
         continue;
       }
@@ -1643,6 +1662,12 @@ export class SilleyPointController implements vscode.WebviewViewProvider, vscode
         }
       } else if (ext === ".py") {
         uploadedPy.push(finalPath);
+      } else if (dataExts.has(ext)) {
+        const rel = path.relative(baseRoot, finalPath);
+        const storedPath = !rel.startsWith("..") && !path.isAbsolute(rel)
+          ? rel.replace(/\\/g, "/")
+          : finalPath;
+        nextData.add(storedPath);
       } else if (ext === ".f") {
         const parsed = parseFilelist(finalPath);
         filelistWarnings.push(...parsed.warnings);
@@ -1651,6 +1676,9 @@ export class SilleyPointController implements vscode.WebviewViewProvider, vscode
           if (!path.normalize(path.resolve(r)).toLowerCase().startsWith(rootNorm)) {
             if (!this.externalFiles.includes(r)) this.externalFiles.push(r);
           }
+        }
+        for (const df of parsed.dataFiles || []) {
+          nextData.add(df);
         }
         this.config.includeDirs = Array.from(
           new Set([...this.config.includeDirs, ...parsed.includeDirs])
@@ -1664,6 +1692,7 @@ export class SilleyPointController implements vscode.WebviewViewProvider, vscode
 
     await this.context.workspaceState.update(EXTERNAL_FILES_STATE_KEY, this.externalFiles);
     this.config.rtlFiles = orderSystemVerilogFiles(Array.from(nextRtl), this.config.defines || []);
+    this.config.dataFiles = Array.from(nextData);
     if (uploadedPy.length > 0) {
       const preferredPy =
         uploadedPy.find((fp) => parsePythonTestFile(fp).tests.length > 0) ||
@@ -1720,6 +1749,22 @@ export class SilleyPointController implements vscode.WebviewViewProvider, vscode
     });
     if (!picked || picked.length === 0) return;
 
+    await this.importLocalFiles(
+      picked.map((u) => ({ name: path.basename(u.fsPath), srcPath: u.fsPath })),
+      true
+    );
+  }
+
+  private async uploadDataFilesFromPc(): Promise<void> {
+    const picked = await vscode.window.showOpenDialog({
+      canSelectMany: true,
+      filters: {
+        "Memory / Stimulus Images (.hex, .mem, .bin, .dat)": ["hex", "mem", "bin", "dat"],
+        "All Files": ["*"],
+      },
+      openLabel: "Stage Memory / Data Files",
+    });
+    if (!picked || picked.length === 0) return;
     await this.importLocalFiles(
       picked.map((u) => ({ name: path.basename(u.fsPath), srcPath: u.fsPath })),
       true
@@ -1896,6 +1941,94 @@ export class SilleyPointController implements vscode.WebviewViewProvider, vscode
               });
             }
           }
+          break;
+        }
+        case "requestCrossTrace": {
+          if (this.analysis?.cross_traces_rel_path && this.analysis.analysisDirHost) {
+            const vsCfg = vscode.workspace.getConfiguration("silleypoint");
+            const distro = vsCfg.get<string>("wslDistro", "Ubuntu") || "Ubuntu";
+            const loaded = await loadCrossTracesAsync(
+              this.analysis.analysisDirHost,
+              this.analysis.cross_traces_rel_path,
+              distro
+            );
+            if (loaded) {
+              this.analysis.cross_traces = loaded;
+              this.analysis.cross_traces_rel_path = undefined;
+              void webview.postMessage({
+                type: "crossTraceData",
+                crossTraces: loaded,
+                instancePath: typeof msg.instancePath === "string" ? msg.instancePath : "",
+              });
+            }
+          } else if (this.analysis?.cross_traces) {
+            void webview.postMessage({
+              type: "crossTraceData",
+              crossTraces: this.analysis.cross_traces,
+              instancePath: typeof msg.instancePath === "string" ? msg.instancePath : "",
+            });
+          }
+          break;
+        }
+        case "pushScopeToVaporView": {
+          const wavePath = this.findLatestWaveformPath();
+          if (!wavePath) {
+            vscode.window.showInformationMessage("Run a simulation first to push a scope group to VaporView.");
+            return;
+          }
+          const scopeId = typeof msg.scopeId === "string" ? msg.scopeId : "";
+          const sc = scopeId ? await this.resolveScope(scopeId) : undefined;
+          const sigs = new Set<string>();
+          if (sc) {
+            for (const e of sc.edges || []) {
+              if (e.instance_path) sigs.add(e.instance_path);
+            }
+            for (const n of sc.nodes || []) {
+              for (const p of n.pins || []) {
+                if (p.instance_path) sigs.add(p.instance_path);
+              }
+            }
+          } else if (this.analysis?.relevant_nets) {
+            for (const rn of this.analysis.relevant_nets) {
+              if (rn.instance_path.includes(scopeId)) sigs.add(rn.instance_path);
+            }
+          }
+          const count = await addNetsBatchToVaporView(wavePath, Array.from(sigs), scopeId || undefined);
+          if (count > 0) {
+            vscode.window.setStatusBarMessage(`Pushed ${count} signals from ${scopeId} to VaporView`, 3500);
+          } else {
+            vscode.window.showWarningMessage(`No matching waveform signals found for scope ${scopeId}.`);
+          }
+          break;
+        }
+        case "queryMemoryArray": {
+          const arr = msg.array as MemoryArraySummary | undefined;
+          const wavePath = this.findLatestWaveformPath();
+          if (!arr || !wavePath || !fs.existsSync(wavePath)) {
+            void webview.postMessage({
+              type: "memoryArrayValues",
+              instancePath: arr?.instance_path || "",
+              values: {},
+              hasWaveform: false,
+            });
+            break;
+          }
+          const limit = Math.min(32, Math.max(1, Number(arr.depth) || 32));
+          const paths: string[] = [];
+          const tmpl = arr.elem_template || `${arr.instance_path}[{i}]`;
+          for (let i = 0; i < limit; i++) {
+            paths.push(tmpl.replace("{i}", String(i)));
+          }
+          const uriStr = vscode.Uri.file(wavePath).toString();
+          const tVal = typeof msg.time === "number" && Number.isFinite(msg.time) ? msg.time : 0;
+          const values = await queryValuesAtTime(uriStr, tVal, paths);
+          void webview.postMessage({
+            type: "memoryArrayValues",
+            instancePath: arr.instance_path,
+            values,
+            time: tVal,
+            hasWaveform: true,
+          });
           break;
         }
         case "toggleWatchlist": {
@@ -2090,6 +2223,9 @@ export class SilleyPointController implements vscode.WebviewViewProvider, vscode
             case "uploadTb":
               await this.uploadTestbenchesFromPc();
               break;
+            case "uploadDataFiles":
+              await this.uploadDataFilesFromPc();
+              break;
             case "addIncludeDir": {
               const picked = await vscode.window.showOpenDialog({
                 canSelectFiles: false,
@@ -2268,6 +2404,17 @@ export class SilleyPointController implements vscode.WebviewViewProvider, vscode
         case "uploadFiles":
           await this.uploadFilesFromPc();
           break;
+        case "uploadDataFiles":
+          await this.uploadDataFilesFromPc();
+          break;
+        case "removeDataFile":
+          if (typeof msg.filePath === "string") {
+            this.config.dataFiles = (this.config.dataFiles || []).filter((d) => d !== msg.filePath);
+            this.saveConfig();
+            this.recomputeValidation();
+            this.postMetaState();
+          }
+          break;
         case "uploadFolder":
           await this.uploadFolderFromPc();
           break;
@@ -2416,6 +2563,9 @@ export class SilleyPointController implements vscode.WebviewViewProvider, vscode
       history: this.history,
       pinnedWatchlist: this.pinnedWatchlist,
       analysisVersion: this.analysisVersion,
+      maxRenderedSignals: vscode.workspace
+        .getConfiguration("silleypoint")
+        .get<number>("maxRenderedSignals", 500),
       preferredTab,
     };
   }
@@ -2481,6 +2631,8 @@ export class SilleyPointController implements vscode.WebviewViewProvider, vscode
             <button id="btnZoomIn" class="btn-ghost" title="Zoom In">+</button>
             <button id="btnZoomOut" class="btn-ghost" title="Zoom Out">-</button>
             <button id="btnZoomFit" class="btn-ghost" title="Fit to View">Fit</button>
+            <button id="btnWaveGroup" class="btn-ghost" title="Push all signals of current scope into VaporView">+ Wave Group</button>
+            <button id="btnMemInspect" class="btn-ghost" style="display:none;" title="Inspect live @cursor register files &amp; memory arrays">Arrays</button>
             <button id="btnExportSchem" class="btn-ghost" title="Export Schematic as SVG or PNG">Export</button>
             ${mode === "full" ? `<button id="btnPopOutTab" class="btn-ghost" title="Open Schematic in Editor Tab">Pop Out</button>` : ""}
           </div>
@@ -2694,6 +2846,13 @@ export class SilleyPointController implements vscode.WebviewViewProvider, vscode
         </div>
         <div id="dropzone" class="dropzone">Drag &amp; drop local .v / .sv / .svh / .vh / .f files here, or click Upload RTL</div>
         <div id="rtlFileList" class="file-list"></div>
+        <div class="data-files-box">
+          <div class="card-header" style="margin-bottom:4px;">
+            <span class="card-title" style="font-size:11px;">Data / Memory Images (.hex / .mem)</span>
+            <button id="btnUploadData" class="btn-ghost" title="Stage .hex, .mem, .bin, or .dat files for $readmemh / $fopen">+ Data</button>
+          </div>
+          <div id="dataFileList" class="file-list"></div>
+        </div>
         <label class="checkbox-row" style="margin-top:5px;" title="Automatically exclude checked files whose modules are not instantiated under Top Module when Verilator elaborates/compiles">
           <input id="chkPruneUninstantiated" type="checkbox" checked />
           <span>Exclude uninstantiated / unused modules when compiling</span>
@@ -2748,6 +2907,10 @@ export class SilleyPointController implements vscode.WebviewViewProvider, vscode
             <label for="testcaseSelect">Testcase Filter</label>
             <select id="testcaseSelect"></select>
           </div>
+        </div>
+        <div class="field">
+          <label for="inputPlusargs">Runtime Plusargs (space-separated)</label>
+          <input id="inputPlusargs" type="text" placeholder="+MAX_CYCLES=500 +VERBOSE" />
         </div>
         <div class="tb-gen-box">
           <div class="tb-gen-title">Generate starter testbench from detected top ports:</div>
@@ -2812,9 +2975,15 @@ export class SilleyPointController implements vscode.WebviewViewProvider, vscode
           </div>
           <label class="checkbox-row"><input id="chkTiming" type="checkbox" /><span>Enable Verilator --timing</span></label>
           <label class="checkbox-row"><input id="chkNoFatal" type="checkbox" /><span>Treat lint warnings as non-fatal (-Wno-fatal)</span></label>
-          <div class="field" style="margin-top: 7px;">
-            <label for="inputSeed">Random Seed</label>
-            <input id="inputSeed" type="text" placeholder="Auto" />
+          <div class="grid-2" style="margin-top: 7px;">
+            <div class="field">
+              <label for="inputSeed">Random Seed</label>
+              <input id="inputSeed" type="text" placeholder="Auto" />
+            </div>
+            <div class="field">
+              <label for="inputThreads">Verilator Threads (0=1)</label>
+              <input id="inputThreads" type="number" min="0" max="32" value="0" />
+            </div>
           </div>
           <div class="field">
             <label for="inputIncludes">Include Dirs (+incdir+, comma-separated)</label>
@@ -2858,7 +3027,11 @@ export class SilleyPointController implements vscode.WebviewViewProvider, vscode
               <input id="inputRegConcurrency" type="number" min="1" max="4" value="2" />
             </div>
           </div>
-          <div class="toolbar-inline" style="justify-content: flex-end; margin-top:4px;">
+          <div class="toolbar-inline" style="justify-content: space-between; margin-top:4px;">
+            <label class="checkbox-row" style="margin-top:0; font-size:11px;" title="Run sweep without waveforms first, then re-run failed cells with FST/VCD tracing enabled">
+              <input id="chkRegTraceFailOnly" type="checkbox" />
+              <span>Trace failed cells only</span>
+            </label>
             <button id="btnRunRegression" class="btn-secondary" title="Run cartesian regression sweep, cache shared parameter builds &amp; merge coverage">Run Regression Matrix</button>
           </div>
         </details>
@@ -2884,7 +3057,9 @@ export class SilleyPointController implements vscode.WebviewViewProvider, vscode
         <button class="cat-pill" data-cat="internal">Sub/Int</button>
         <button class="cat-pill" data-cat="dead">Zero-Toggle</button>
       </div>
+      <div id="watchStrip" class="watch-strip" style="display:none;"></div>
       <div id="netsList"></div>
+      <div id="netsPager" class="nets-pager" style="display:none;"></div>
     </div>
 
     <div class="tab-panel" data-panel="console">

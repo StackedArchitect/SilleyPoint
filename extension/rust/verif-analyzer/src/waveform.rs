@@ -18,12 +18,53 @@ pub struct FsmStateVisitInfo {
     pub sample_times: Vec<u64>,
 }
 
+#[derive(Debug, Clone, Serialize)]
+pub struct MemoryArraySummary {
+    pub instance_path: String,
+    pub scope_id: String,
+    pub name: String,
+    pub depth: usize,
+    pub width: u32,
+    pub active_elements: usize,
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub file_path: String,
+    #[serde(default)]
+    pub line: u32,
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub elem_template: String,
+}
+
 #[derive(Debug, Clone)]
 pub struct WaveformTimelineExtras {
     pub primary_clock: String,
     pub clock_edges: Vec<u64>,
     /// Keyed by "<scope_id>::<state_var>" -> map<state_name, FsmStateVisitInfo>
     pub fsm_visits: HashMap<String, BTreeMap<String, FsmStateVisitInfo>>,
+    pub memory_arrays: Vec<MemoryArraySummary>,
+}
+
+pub fn parse_indexed_array_element(scope_path: &[String], name: &str) -> Option<(String, String, usize, &'static str)> {
+    if name.starts_with('[') && name.ends_with(']') && name.len() >= 3 && !scope_path.is_empty() {
+        if let Ok(idx) = name[1..name.len() - 1].parse::<usize>() {
+            let arr_name = scope_path.last().unwrap().clone();
+            let base_scope = scope_path[..scope_path.len() - 1].join(".");
+            return Some((base_scope, arr_name, idx, ".[{i}]"));
+        }
+    }
+    for (open, close, fmt) in [('[', ']', "[{i}]"), ('(', ')', "({i})")] {
+        if name.ends_with(close) {
+            if let Some(pos) = name.rfind(open) {
+                if pos > 0 {
+                    if let Ok(idx) = name[pos + 1..name.len() - 1].parse::<usize>() {
+                        let arr_name = name[..pos].to_string();
+                        let base_scope = scope_path.join(".");
+                        return Some((base_scope, arr_name, idx, fmt));
+                    }
+                }
+            }
+        }
+    }
+    None
 }
 
 #[derive(Debug, Clone)]
@@ -73,7 +114,7 @@ pub fn analyze_waveform_with_extras(
     let mut wf = simple::read(wave_path)
         .map_err(|e| format!("Failed to read waveform {}: {e:?}", wave_path.display()))?;
 
-    let (timescale, raw_entries, unique_refs, end_time) = {
+    let (timescale, raw_entries, unique_refs, end_time, array_dims) = {
         let hierarchy = wf.hierarchy();
         let ts = hierarchy
             .timescale()
@@ -82,7 +123,7 @@ pub fn analyze_waveform_with_extras(
         let end_time = wf.time_table().last().copied().unwrap_or(0);
 
         let mut entries = Vec::new();
-        let mut ref_set: HashMap<usize, SignalRef> = HashMap::new();
+        let mut array_counts: HashMap<(String, String), (usize, u32, &'static str)> = HashMap::new();
 
         for var_ref in hierarchy.all_vars() {
             let var = &hierarchy[var_ref];
@@ -112,12 +153,18 @@ pub fn analyze_waveform_with_extras(
                 Vec::new()
             };
 
+            let array_info = parse_indexed_array_element(&scope_path, &name);
+            if let Some((ref base_scope, ref arr_name, _, fmt)) = array_info {
+                let entry = array_counts
+                    .entry((base_scope.clone(), arr_name.clone()))
+                    .or_insert((0, width, fmt));
+                entry.0 += 1;
+                entry.1 = entry.1.max(width);
+            }
+
             let sig_ref = var.signal_ref();
             let sig_idx = sig_ref.index();
-            // Load value changes for signals <= 1024 bits (skip huge flattened arrays/strings)
-            if width <= 1024 && !var.is_string(hierarchy) {
-                ref_set.entry(sig_idx).or_insert(sig_ref);
-            }
+            let load_eligible = width <= 1024 && !var.is_string(hierarchy);
 
             entries.push((
                 full_name,
@@ -129,11 +176,29 @@ pub fn analyze_waveform_with_extras(
                 is_enum,
                 sig_ref,
                 sig_idx,
+                load_eligible,
+                array_info,
             ));
         }
 
+        let mut ref_set: HashMap<usize, SignalRef> = HashMap::new();
+        for e in &entries {
+            if !e.9 {
+                continue;
+            }
+            // For deep RAMs (> 64 words), decode boundary words only so large SoC dumps remain fast.
+            if let Some((ref base_scope, ref arr_name, elem_idx, _)) = e.10 {
+                if let Some(&(total_len, _, _)) = array_counts.get(&(base_scope.clone(), arr_name.clone())) {
+                    if total_len > 64 && elem_idx >= 16 && elem_idx + 4 < total_len {
+                        continue;
+                    }
+                }
+            }
+            ref_set.entry(e.8).or_insert(e.7);
+        }
+
         let unique_refs: Vec<SignalRef> = ref_set.into_values().collect();
-        (ts, entries, unique_refs, end_time)
+        (ts, entries, unique_refs, end_time, array_counts)
     };
 
     // Process signal value changes in bounded chunks so large 100k+ signal FSTs don't spike RAM.
@@ -163,13 +228,19 @@ pub fn analyze_waveform_with_extras(
         wf.unload_signals(chunk);
     }
 
+    let mut active_by_array: HashMap<(String, String), usize> = HashMap::new();
     let signals: Vec<WaveSignalInfo> = raw_entries
         .into_iter()
         .map(
-            |(full_name, scope_path, name, width, var_type, direction, is_enum, sig_ref, sig_idx)| {
+            |(full_name, scope_path, name, width, var_type, direction, is_enum, sig_ref, sig_idx, _eligible, array_info)| {
                 let (toggle_count, first_change_time, last_change_time) =
                     activity_map.get(&sig_idx).copied().unwrap_or((0, None, None));
                 let _ = sig_ref;
+                if toggle_count > 0 {
+                    if let Some((base_scope, arr_name, _, _)) = array_info {
+                        *active_by_array.entry((base_scope, arr_name)).or_insert(0) += 1;
+                    }
+                }
                 WaveSignalInfo {
                     instance_path: full_name,
                     scope_path,
@@ -186,6 +257,41 @@ pub fn analyze_waveform_with_extras(
             },
         )
         .collect();
+
+    let mut memory_arrays: Vec<MemoryArraySummary> = array_dims
+        .into_iter()
+        .filter(|(_, (depth, _, _))| *depth >= 8)
+        .map(|((base_scope, arr_name), (depth, width, fmt))| {
+            let active_elements = active_by_array
+                .get(&(base_scope.clone(), arr_name.clone()))
+                .copied()
+                .unwrap_or(0);
+            let clean_base = base_scope.trim_start_matches('.');
+            let instance_path = if clean_base.is_empty() {
+                arr_name.clone()
+            } else {
+                format!("{clean_base}.{arr_name}")
+            };
+            let scope_id = clean_base
+                .strip_prefix("TOP.")
+                .unwrap_or(if clean_base == "TOP" { "" } else { clean_base })
+                .trim_start_matches('.')
+                .to_string();
+            let elem_template = format!("{instance_path}{fmt}");
+            MemoryArraySummary {
+                instance_path,
+                scope_id,
+                name: arr_name,
+                depth,
+                width,
+                active_elements,
+                file_path: String::new(),
+                line: 0,
+                elem_template,
+            }
+        })
+        .collect();
+    memory_arrays.sort_by(|a, b| a.instance_path.cmp(&b.instance_path));
 
     let total_signals = signals.len();
 
@@ -314,6 +420,7 @@ pub fn analyze_waveform_with_extras(
         primary_clock,
         clock_edges,
         fsm_visits,
+        memory_arrays,
     };
     Ok((summary, extras))
 }

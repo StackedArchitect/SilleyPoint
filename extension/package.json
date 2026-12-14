@@ -2,7 +2,7 @@
   "name": "silleypoint",
   "displayName": "SilleyPoint — RTL-to-GDS Verification Studio",
   "description": "Zero-CLI SystemVerilog/Verilog verification studio inside VS Code: Verilator + cocotb/pyuvm execution, native Rust AST/waveform analyzer, interactive ELK block schematic, grouped VaporView wave sync, and live cursor back-annotation.",
-  "version": "0.4.0",
+  "version": "0.5.0",
   "publisher": "StackedArchitect",
   "license": "MIT",
   "icon": "media/icon.png",
@@ -277,6 +277,25 @@
           "minimum": 80,
           "maximum": 3000,
           "description": "Step interval in milliseconds when playing schematic live-value frames across clock edges."
+        },
+        "silleypoint.verilatorThreads": {
+          "type": "number",
+          "default": 0,
+          "minimum": 0,
+          "maximum": 16,
+          "description": "Verilator simulation thread count (--threads N; 0 = single-threaded default, >=2 enables parallel simulation)."
+        },
+        "silleypoint.traceOnFailOnly": {
+          "type": "boolean",
+          "default": false,
+          "description": "Run regression sweeps without FST/VCD tracing for maximum speed, automatically re-running only failed cells with tracing enabled."
+        },
+        "silleypoint.maxRenderedSignals": {
+          "type": "number",
+          "default": 500,
+          "minimum": 50,
+          "maximum": 5000,
+          "description": "Initial paginated row limit rendered inside the Nets & Watch panel before Load More."
         }
       }
     }

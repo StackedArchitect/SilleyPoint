@@ -90,6 +90,7 @@ export function expandRegressionCells(
 
   const rawSeeds = (spec.seeds || []).map((s) => s.trim()).filter(Boolean);
   const seeds = rawSeeds.length > 0 ? rawSeeds : [baseConfig.seed || ""];
+  const traceOnFailOnly = Boolean(spec.traceOnFailOnly ?? baseConfig.traceOnFailOnly);
 
   const svTbSet = new Set(svTbModules);
   const plans: PlannedRegressionCell[] = [];
@@ -105,8 +106,10 @@ export function expandRegressionCells(
           parameters:
             paramStr === "default" ? [...baseConfig.parameters] : parseParameterSetString(paramStr),
           seed,
+          traceFormat: traceOnFailOnly ? "none" : baseConfig.traceFormat,
           plusargs: [...(baseConfig.plusargs || [])],
           rtlFiles: [...baseConfig.rtlFiles],
+          dataFiles: [...(baseConfig.dataFiles || [])],
         };
 
         if (runnerMode === "python") {
@@ -265,6 +268,46 @@ export async function executeRegressionSweep(params: {
     }
   };
   await Promise.all(Array.from({ length: Math.min(concurrency, remainingPlans.length) }, () => worker()));
+
+  const traceOnFailOnly = Boolean(spec.traceOnFailOnly ?? baseConfig.traceOnFailOnly);
+  if (!aborted && traceOnFailOnly) {
+    const failedToRetrace = results.filter((c) => !c.passed).slice(0, 5);
+    if (failedToRetrace.length > 0) {
+      const targetTraceFmt = baseConfig.traceFormat === "none" ? "fst" : baseConfig.traceFormat;
+      onLine(
+        `[REG] traceOnFailOnly enabled: re-running ${failedToRetrace.length} failed cell(s) with ${targetTraceFmt.toUpperCase()} waveforms...`
+      );
+      for (const failedCell of failedToRetrace) {
+        if (aborted) break;
+        const plan = plans.find((p) => p.id === failedCell.id);
+        if (!plan) continue;
+        const tracedCfg: SimulationConfig = {
+          ...plan.cellConfig,
+          traceFormat: targetTraceFmt,
+        };
+        const tracedBuildKey = `reg_${computeCellBuildKey(tracedCfg, runnerMode)}`;
+        const updated = await runner.run(
+          projectRoot,
+          tracedCfg,
+          "sim",
+          (ln) => onLine(`[TRACE-RERUN #${plan.idx}] ${ln}`),
+          undefined,
+          {
+            outDirHostOverride: plan.outDirHost,
+            simBuildSuffix: tracedBuildKey,
+            baselineAnalysisHost,
+            trackSingleProc: false,
+          }
+        );
+        if (updated.cancelled) aborted = true;
+        const analysisHost = path.join(plan.outDirHost, "analysis.json");
+        failedCell.waveformPath = updated.waveformPath;
+        failedCell.coverageDatPath = updated.coverageDatPath || failedCell.coverageDatPath;
+        failedCell.analysisPath = fs.existsSync(analysisHost) ? analysisHost : failedCell.analysisPath;
+        onCellUpdate([...results], plans.length);
+      }
+    }
+  }
 
   const covInputs = results.map((c) => c.coverageDatPath).filter((p): p is string => Boolean(p));
   const repCell = results.find((c) => c.passed) || results[0];

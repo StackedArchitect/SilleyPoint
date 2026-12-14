@@ -14,6 +14,8 @@ pub struct TraceHop {
     pub file_path: String,
     #[serde(default)]
     pub line: u32,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub is_cdc: bool,
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -122,7 +124,7 @@ pub fn build_cross_hier_traces(
 
     for (sid, sc) in scopes {
         for e in &sc.edges {
-            if e.instance_path.is_empty() {
+            if e.instance_path.is_empty() || e.kind == "clock" || e.kind == "reset" {
                 continue;
             }
             let is_boundary = e.source_node == "__inputs__"
@@ -137,17 +139,20 @@ pub fn build_cross_hier_traces(
                     .and_then(|sidx| sidx.nodes_by_id.get(e.target_node.as_str()))
                     .map(|n| n.node_type == "submodule")
                     .unwrap_or(false);
-            if priority_paths.contains(e.instance_path.as_str()) || is_boundary {
+            if e.is_cdc || priority_paths.contains(e.instance_path.as_str()) || is_boundary {
                 seed_edges.entry(e.instance_path.clone()).or_insert((sid.as_str(), e));
             }
         }
     }
 
     let mut out = BTreeMap::new();
-    const MAX_TRACES: usize = 500;
-    const MAX_HOPS: usize = 8;
+    const MAX_TRACES: usize = 600;
+    const MAX_HOPS: usize = 6;
 
-    for (ip, (start_sid, seed_e)) in seed_edges.into_iter().take(MAX_TRACES) {
+    for (ip, (start_sid, seed_e)) in seed_edges.into_iter() {
+        if out.len() >= MAX_TRACES {
+            break;
+        }
         // 1. Walk upstream toward true logic/port driver
         let mut upstream_rev: Vec<TraceHop> = Vec::new();
         let mut up_visited: HashSet<(String, String, String)> = HashSet::new();
@@ -155,6 +160,7 @@ pub fn build_cross_hier_traces(
         let mut cur_node = seed_e.source_node.as_str();
         let mut cur_port = seed_e.source_port.as_str();
         let mut cur_net = seed_e.net_name.as_str();
+        let mut cur_cdc = seed_e.is_cdc;
 
         for _ in 0..MAX_HOPS {
             if !up_visited.insert((cur_sid.to_string(), cur_node.to_string(), cur_port.to_string())) {
@@ -172,6 +178,7 @@ pub fn build_cross_hier_traces(
                 net_name: cur_net.to_string(),
                 file_path: fp,
                 line: ln,
+                is_cdc: cur_cdc,
             });
 
             if cur_node == "__inputs__" {
@@ -187,6 +194,7 @@ pub fn build_cross_hier_traces(
                             cur_node = pe.source_node.as_str();
                             cur_port = pe.source_port.as_str();
                             cur_net = pe.net_name.as_str();
+                            cur_cdc = pe.is_cdc;
                             continue;
                         }
                     }
@@ -206,6 +214,7 @@ pub fn build_cross_hier_traces(
                         cur_node = ce.source_node.as_str();
                         cur_port = ce.source_port.as_str();
                         cur_net = ce.net_name.as_str();
+                        cur_cdc = ce.is_cdc;
                         continue;
                     }
                 }
@@ -219,6 +228,7 @@ pub fn build_cross_hier_traces(
                 cur_node = prev_e.source_node.as_str();
                 cur_port = prev_e.source_port.as_str();
                 cur_net = prev_e.net_name.as_str();
+                cur_cdc = prev_e.is_cdc;
                 continue;
             }
             break;
@@ -228,17 +238,18 @@ pub fn build_cross_hier_traces(
         // 2. Walk downstream BFS across module & port boundaries
         let mut downstream: Vec<TraceHop> = Vec::new();
         let mut down_visited: HashSet<(String, String, String)> = HashSet::new();
-        let mut dq: VecDeque<(&str, &str, &str, &str, usize)> = VecDeque::new();
+        let mut dq: VecDeque<(&str, &str, &str, &str, bool, usize)> = VecDeque::new();
         dq.push_back((
             start_sid,
             seed_e.target_node.as_str(),
             seed_e.target_port.as_str(),
             seed_e.net_name.as_str(),
+            seed_e.is_cdc,
             0,
         ));
 
-        while let Some((sid, nid, pid, nname, depth)) = dq.pop_front() {
-            if depth >= MAX_HOPS || downstream.len() >= 16 {
+        while let Some((sid, nid, pid, nname, is_cdc, depth)) = dq.pop_front() {
+            if depth >= MAX_HOPS || downstream.len() >= 12 {
                 break;
             }
             if !down_visited.insert((sid.to_string(), nid.to_string(), pid.to_string())) {
@@ -256,6 +267,7 @@ pub fn build_cross_hier_traces(
                 net_name: nname.to_string(),
                 file_path: fp,
                 line: ln,
+                is_cdc,
             });
 
             if nid == "__outputs__" {
@@ -264,7 +276,7 @@ pub fn build_cross_hier_traces(
                         let parent_out_port = format!("out_{pin_clean}");
                         if let Some(list) = pidx.out_edges_by_source.get(&(p_cell_id.as_str(), parent_out_port.as_str())) {
                             for pe in list.iter().take(4) {
-                                dq.push_back((psid, pe.target_node.as_str(), pe.target_port.as_str(), pe.net_name.as_str(), depth + 1));
+                                dq.push_back((psid, pe.target_node.as_str(), pe.target_port.as_str(), pe.net_name.as_str(), pe.is_cdc, depth + 1));
                             }
                         }
                     }
@@ -277,7 +289,7 @@ pub fn build_cross_hier_traces(
                     let child_in_port = format!("pin_in_{pin_clean}");
                     if let Some(list) = cidx.out_edges_by_source.get(&("__inputs__", child_in_port.as_str())) {
                         for ce in list.iter().take(4) {
-                            dq.push_back((target_child_sid, ce.target_node.as_str(), ce.target_port.as_str(), ce.net_name.as_str(), depth + 1));
+                            dq.push_back((target_child_sid, ce.target_node.as_str(), ce.target_port.as_str(), ce.net_name.as_str(), ce.is_cdc, depth + 1));
                         }
                     }
                 }
@@ -287,10 +299,19 @@ pub fn build_cross_hier_traces(
             if let Some(nexts) = sidx.out_edges_by_node.get(nid) {
                 for ne in nexts.iter().take(3) {
                     if ne.kind != "clock" && ne.kind != "reset" {
-                        dq.push_back((sid, ne.target_node.as_str(), ne.target_port.as_str(), ne.net_name.as_str(), depth + 1));
+                        dq.push_back((sid, ne.target_node.as_str(), ne.target_port.as_str(), ne.net_name.as_str(), ne.is_cdc, depth + 1));
                     }
                 }
             }
+        }
+
+        let crosses_scope = upstream_rev.iter().any(|h| h.scope_id != start_sid)
+            || downstream.iter().any(|h| h.scope_id != start_sid);
+        let has_cdc = seed_e.is_cdc
+            || upstream_rev.iter().any(|h| h.is_cdc)
+            || downstream.iter().any(|h| h.is_cdc);
+        if !crosses_scope && !has_cdc && upstream_rev.len() + downstream.len() < 3 {
+            continue;
         }
 
         out.insert(

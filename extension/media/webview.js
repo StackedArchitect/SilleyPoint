@@ -40,6 +40,9 @@
     currentSelection: null,
     pendingFocusQuery: "",
     pinnedWatchlist: [],
+    netsPageLimit: 500,
+    autoCollapsedKey: "",
+    memInspectorState: { idx: 0, values: {}, loading: false, queriedKey: "", hasWaveform: true },
     collapsedRtlNodes: new Set(),
     collapsedSchemNodes: new Set(),
     doctorDismissed: false,
@@ -237,6 +240,9 @@
   $("btnRescan")?.addEventListener("click", () => {
     vscode.postMessage({ type: "rescan" });
   });
+  $("btnUploadData")?.addEventListener("click", () => {
+    vscode.postMessage({ type: "uploadDataFiles" });
+  });
   $("btnUploadTb")?.addEventListener("click", () => {
     vscode.postMessage({ type: "uploadTestbenches" });
   });
@@ -293,7 +299,7 @@
     });
   }
 
-  wireFileDropzone($("dropzone"), new Set([".v", ".sv", ".svh", ".vh", ".vlt", ".f", ".py"]), "uploadFiles");
+  wireFileDropzone($("dropzone"), new Set([".v", ".sv", ".svh", ".vh", ".vlt", ".f", ".py", ".hex", ".mem", ".bin", ".dat"]), "uploadFiles");
   wireFileDropzone($("tbDropzone"), new Set([".py", ".sv", ".v", ".svh", ".vh"]), "uploadTestbenches");
 
   function splitCsv(val) {
@@ -371,10 +377,11 @@
         parameterSets: paramSets,
         seeds: splitCsv($("inputRegSeeds")?.value || ""),
         concurrency: Number.isFinite(conc) ? Math.max(1, Math.min(4, conc)) : 2,
+        traceOnFailOnly: Boolean($("chkRegTraceFailOnly") && $("chkRegTraceFailOnly").checked),
       },
     });
   };
-  ["inputRegTargets", "inputRegParams", "inputRegSeeds", "inputRegConcurrency"].forEach((id) => {
+  ["inputRegTargets", "inputRegParams", "inputRegSeeds", "inputRegConcurrency", "chkRegTraceFailOnly"].forEach((id) => {
     $(id)?.addEventListener("change", pushRegressionSpec);
   });
   $("btnRunRegression")?.addEventListener("click", () => {
@@ -485,6 +492,13 @@
   });
   $("inputExtraArgs")?.addEventListener("change", (ev) => {
     pushConfigUpdate({ extraVerilatorArgs: splitSpace(ev.target.value) });
+  });
+  $("inputPlusargs")?.addEventListener("change", (ev) => {
+    pushConfigUpdate({ plusargs: splitSpace(ev.target.value) });
+  });
+  $("inputThreads")?.addEventListener("change", (ev) => {
+    const n = parseInt(ev.target.value, 10);
+    if (Number.isFinite(n)) pushConfigUpdate({ verilatorThreads: Math.max(0, Math.min(32, n)) });
   });
 
   // ---------- Schematic Controls ----------
@@ -738,6 +752,15 @@
   $("btnZoomIn")?.addEventListener("click", () => schematicCtrl?.zoomIn());
   $("btnZoomOut")?.addEventListener("click", () => schematicCtrl?.zoomOut());
   $("btnZoomFit")?.addEventListener("click", () => schematicCtrl?.fitView());
+  $("btnWaveGroup")?.addEventListener("click", () => {
+    const scopeId = state.activeScopeId || schematicCtrl?.getActiveScopeId() || "";
+    if (scopeId) {
+      vscode.postMessage({ type: "pushScopeToVaporView", scopeId });
+    }
+  });
+  $("btnMemInspect")?.addEventListener("click", () => {
+    openSchemDetailModal("memory", { label: "Memory & Register Arrays" });
+  });
 
   $("btnExportSchem")?.addEventListener("click", async (ev) => {
     ev.stopPropagation();
@@ -1431,6 +1454,92 @@
         list.appendChild(row);
       }
       bodyEl.appendChild(list);
+    } else if (kind === "memory") {
+      const arrays = (state.analysis && state.analysis.memory_arrays) || [];
+      titleEl.textContent = `Register Files & Memory Arrays (${arrays.length})`;
+      if (arrays.length === 0) {
+        bodyEl.innerHTML = `<div class="val-detail">No register files or memory arrays (>= 8 entries) detected in the current design.</div>`;
+        dm.style.display = "flex";
+        return;
+      }
+      const idx = Math.max(0, Math.min(arrays.length - 1, state.memInspectorState.idx || 0));
+      state.memInspectorState.idx = idx;
+      const activeArr = arrays[idx];
+      const tabsRow = document.createElement("div");
+      tabsRow.className = "mem-tabs-row";
+      arrays.forEach((arr, aIdx) => {
+        const b = document.createElement("button");
+        b.className = `btn-ghost${aIdx === idx ? " active-toggle" : ""}`;
+        b.textContent = `${arr.name} (${arr.depth}x${arr.width}b)`;
+        b.addEventListener("click", () => {
+          state.memInspectorState.idx = aIdx;
+          state.memInspectorState.values = {};
+          state.memInspectorState.loading = true;
+          vscode.postMessage({ type: "queryMemoryArray", array: arr, time: state.currentTimeNs });
+          openSchemDetailModal("memory", { label: "Memory & Register Arrays" });
+        });
+        tabsRow.appendChild(b);
+      });
+      bodyEl.appendChild(tabsRow);
+
+      const metaBar = document.createElement("div");
+      metaBar.className = "toolbar-inline";
+      metaBar.style.marginBottom = "8px";
+      metaBar.style.justifyContent = "space-between";
+      metaBar.innerHTML = `
+        <span class="val-detail">${escapeHtml(activeArr.scope_id)}.<strong>${escapeHtml(activeArr.name)}</strong> • ${activeArr.depth}×${activeArr.width}b (${activeArr.active_elements || 0} active)</span>
+        <div class="toolbar-inline">
+          ${activeArr.file_path && activeArr.line ? `<button class="btn-ghost" id="btnMemOpenLoc">L${activeArr.line}</button>` : ""}
+          <button class="btn-ghost" id="btnMemFocusScope">Scope</button>
+          <button class="btn-secondary" id="btnMemRefresh">Refresh @cursor</button>
+        </div>`;
+      bodyEl.appendChild(metaBar);
+      metaBar.querySelector("#btnMemOpenLoc")?.addEventListener("click", () => {
+        vscode.postMessage({ type: "openLocation", filePath: activeArr.file_path, line: activeArr.line });
+      });
+      metaBar.querySelector("#btnMemFocusScope")?.addEventListener("click", () => {
+        dm.style.display = "none";
+        setScope(activeArr.scope_id, true);
+      });
+      metaBar.querySelector("#btnMemRefresh")?.addEventListener("click", () => {
+        state.memInspectorState.loading = true;
+        state.memInspectorState.queriedKey = `${activeArr.instance_path}@${state.currentTimeNs}`;
+        vscode.postMessage({ type: "queryMemoryArray", array: activeArr, time: state.currentTimeNs });
+        openSchemDetailModal("memory", { label: "Memory & Register Arrays" });
+      });
+
+      const curQueryKey = `${activeArr.instance_path}@${state.currentTimeNs}`;
+      if (state.memInspectorState.queriedKey !== curQueryKey && !state.memInspectorState.loading) {
+        state.memInspectorState.loading = true;
+        state.memInspectorState.queriedKey = curQueryKey;
+        vscode.postMessage({ type: "queryMemoryArray", array: activeArr, time: state.currentTimeNs });
+      }
+
+      const rvAbi = ["zero","ra","sp","gp","tp","t0","t1","t2","s0","s1","a0","a1","a2","a3","a4","a5","a6","a7","s2","s3","s4","s5","s6","s7","s8","s9","s10","s11","t3","t4","t5","t6"];
+      const isRv32 = activeArr.depth === 32 && activeArr.width === 32;
+      const showLimit = Math.min(32, activeArr.depth || 32);
+      const grid = document.createElement("div");
+      grid.className = "mem-grid";
+      const tmpl = activeArr.elem_template || `${activeArr.instance_path}[{i}]`;
+      for (let i = 0; i < showLimit; i++) {
+        const ep = tmpl.replace("{i}", String(i));
+        const val = (state.memInspectorState.values && state.memInspectorState.values[ep]) ||
+          (activeArr.elem_template ? "—" : "(not dumped to FST)");
+        const nonZero = val && val !== "—" && val !== "(not dumped to FST)" && !/^[0-9]+'h0+$|^[0-9]+'b0+$/.test(val);
+        const cell = document.createElement("div");
+        cell.className = `mem-cell${nonZero ? " is-nonzero" : ""}`;
+        const label = isRv32 ? `x${i} ${rvAbi[i]}` : `[${i}]`;
+        cell.innerHTML = `<span class="mem-addr">${escapeHtml(label)}</span><span class="mem-val">${escapeHtml(val)}</span>`;
+        grid.appendChild(cell);
+      }
+      bodyEl.appendChild(grid);
+      if (activeArr.depth > showLimit) {
+        const note = document.createElement("div");
+        note.className = "val-detail";
+        note.style.marginTop = "6px";
+        note.textContent = `Showing first ${showLimit} of ${activeArr.depth} words (use VaporView wave search for deep indices).`;
+        bodyEl.appendChild(note);
+      }
     } else {
       titleEl.textContent = node.label || "Block Details";
       bodyEl.innerHTML = `<div class="val-detail">${escapeHtml(node.subtitle || "")}</div>`;
@@ -1505,6 +1614,7 @@
   // ---------- Nets Filter & Clear Log ----------
   $("netSearchInput")?.addEventListener("input", (ev) => {
     state.netSearch = ev.target.value.trim().toLowerCase();
+    state.netsPageLimit = Number(state.meta?.maxRenderedSignals || 500) || 500;
     renderNetsList();
   });
 
@@ -1513,6 +1623,7 @@
       document.querySelectorAll(".cat-pill").forEach((p) => p.classList.remove("active"));
       pill.classList.add("active");
       state.netFilterCat = pill.getAttribute("data-cat") || "all";
+      state.netsPageLimit = Number(state.meta?.maxRenderedSignals || 500) || 500;
       renderNetsList();
     });
   });
@@ -1920,6 +2031,33 @@
 
     checkedFiles.forEach((fp, idx) => addRow(fp, idx, true));
     uncheckedFiles.forEach((fp, idx) => addRow(fp, idx, false));
+    renderDataFilesList();
+  }
+
+  function renderDataFilesList() {
+    const meta = state.meta;
+    const listEl = $("dataFileList");
+    if (!meta || !listEl || mode === "schematic-only") return;
+    const dataFiles = (meta.config && meta.config.dataFiles) || [];
+    if (dataFiles.length === 0) {
+      listEl.innerHTML = `<div class="val-detail" style="padding:3px 4px;">No .hex / .mem stimulus images staged.</div>`;
+      return;
+    }
+    listEl.innerHTML = "";
+    for (const df of dataFiles) {
+      const row = document.createElement("div");
+      row.className = "file-item";
+      row.innerHTML = `
+        <span class="file-role pkg">MEM</span>
+        <span class="file-name" title="${escapeHtml(df)}">${escapeHtml(df)}</span>
+        <div class="file-actions">
+          <button class="mini-icon-btn btn-data-rm" title="Remove staged data file">×</button>
+        </div>`;
+      row.querySelector(".btn-data-rm")?.addEventListener("click", () => {
+        vscode.postMessage({ type: "removeDataFile", filePath: df });
+      });
+      listEl.appendChild(row);
+    }
   }
 
   function renderRtlHierarchyTree() {
@@ -2281,12 +2419,15 @@
     setValIfIdle("inputDefines", (cfg.defines || []).join(", "));
     setValIfIdle("inputParams", (cfg.parameters || []).join(", "));
     setValIfIdle("inputExtraArgs", (cfg.extraVerilatorArgs || []).join(" "));
+    setValIfIdle("inputPlusargs", (cfg.plusargs || []).join(" "));
+    setValIfIdle("inputThreads", String(cfg.verilatorThreads ?? 0));
 
     const reg = cfg.regressionSpec || {};
     setValIfIdle("inputRegTargets", (reg.testTargets || []).join(", "));
     setValIfIdle("inputRegParams", (reg.parameterSets || []).join("\n"));
     setValIfIdle("inputRegSeeds", (reg.seeds || []).join(", "));
     setValIfIdle("inputRegConcurrency", String(reg.concurrency ?? 2));
+    setChk("chkRegTraceFailOnly", Boolean(reg.traceOnFailOnly));
 
     $("btnClkStubs")?.classList.toggle("active-toggle", state.clkRstStubs);
     $("btnBundles")?.classList.toggle("active-toggle", state.collapseBundles);
@@ -2352,6 +2493,16 @@
       return;
     }
 
+    const autoFoldKey = `${analysis.top_module}:${analysis.total_scopes || 0}`;
+    if ((analysis.total_scopes || 0) > 60 && state.autoCollapsedKey !== autoFoldKey) {
+      state.autoCollapsedKey = autoFoldKey;
+      const seedCollapse = (n, d) => {
+        if (d >= 2 && (n.children || []).length > 0) state.collapsedSchemNodes.add(n.scope_id);
+        for (const c of n.children || []) seedCollapse(c, d + 1);
+      };
+      seedCollapse(analysis.hierarchy, 0);
+    }
+
     content.innerHTML = "";
     const renderNode = (node, depth) => {
       const children = node.children || [];
@@ -2407,6 +2558,7 @@
       } else if (typeof node.signal_count === "number") {
         rightHtml += `<span class="tree-sig-count">${node.signal_count}s</span>`;
       }
+      rightHtml += `<button class="tree-wave-btn" title="Push ${escapeHtml(node.scope_id)} signals to VaporView">+W</button>`;
       const ndiff = analysis.netlist_diff;
       const scopeDiff = ndiff && ndiff.per_scope && ndiff.per_scope[node.scope_id];
       if (ndiff && Array.isArray(ndiff.added_scopes) && ndiff.added_scopes.includes(node.scope_id)) {
@@ -2420,6 +2572,10 @@
         rightHtml += `<span class="tree-diff-pill diff-mod">~Δ</span>`;
       }
       right.innerHTML = rightHtml;
+      right.querySelector(".tree-wave-btn")?.addEventListener("click", (ev) => {
+        ev.stopPropagation();
+        vscode.postMessage({ type: "pushScopeToVaporView", scopeId: node.scope_id });
+      });
 
       row.appendChild(leftWrap);
       row.appendChild(right);
@@ -2634,7 +2790,13 @@
       const traces = (state.analysis && state.analysis.cross_traces) || {};
       const strippedPath = sel.instancePath ? sel.instancePath.replace(/^TOP\./, "") : "";
       const trace = (sel.instancePath && traces[sel.instancePath]) || (strippedPath && traces[strippedPath]) || null;
-      if (trace && ((trace.upstream && trace.upstream.length > 0) || (trace.downstream && trace.downstream.length > 0))) {
+      if (!trace && state.analysis && state.analysis.cross_traces_rel_path && sel.instancePath) {
+        traceBar.style.display = "flex";
+        traceBar.innerHTML = `<span class="cross-trace-label">Cross-Hier Trace:</span><button class="cross-hop-chip" id="btnLoadLazyTrace">Load trace for ${escapeHtml(sel.label)}...</button>`;
+        $("btnLoadLazyTrace")?.addEventListener("click", () => {
+          vscode.postMessage({ type: "requestCrossTrace", instancePath: sel.instancePath });
+        });
+      } else if (trace && ((trace.upstream && trace.upstream.length > 0) || (trace.downstream && trace.downstream.length > 0))) {
         traceBar.style.display = "flex";
         traceBar.innerHTML = "";
         const title = document.createElement("span");
@@ -2646,10 +2808,12 @@
           hops.slice(0, 4).forEach((hop) => {
             const chip = document.createElement("button");
             chip.className = `cross-hop-chip${hop.is_cdc ? " is-cdc" : ""}`;
-            chip.title = `${dirLabel}: ${hop.instance_path} (${hop.module_name}${hop.block_label ? " / " + hop.block_label : ""})`;
-            chip.textContent = `${dirLabel} ${hop.scope_id}.${hop.signal_name}${hop.is_cdc ? " [CDC]" : ""}`;
+            const sigName = hop.pin_name || hop.net_name || "sig";
+            const blkName = hop.node_label || hop.node_id || "";
+            chip.title = `${dirLabel}: ${hop.scope_id}.${sigName}${blkName ? " (" + blkName + ")" : ""}`;
+            chip.textContent = `${dirLabel} ${hop.scope_id}.${sigName}${hop.is_cdc ? " [CDC]" : ""}`;
             chip.addEventListener("click", () => {
-              state.pendingFocusQuery = hop.block_label || hop.signal_name;
+              state.pendingFocusQuery = hop.node_id || hop.net_name || sigName;
               setScope(hop.scope_id, true);
               if (hop.file_path && hop.line) {
                 vscode.postMessage({ type: "openLocation", filePath: hop.file_path, line: hop.line });
@@ -2671,12 +2835,37 @@
     }
   }
 
+  function renderWatchStrip() {
+    const strip = $("watchStrip");
+    if (!strip || mode === "schematic-only") return;
+    const pinned = state.pinnedWatchlist || [];
+    if (pinned.length === 0) {
+      strip.style.display = "none";
+      strip.innerHTML = "";
+      return;
+    }
+    strip.style.display = "flex";
+    strip.innerHTML = `<div class="watch-strip-header"><span>★ Live @cursor Watch (${pinned.length})</span><span class="val-detail">${escapeHtml(state.liveCursorText || "scrub or click VaporView")}</span></div><div class="watch-chip-row"></div>`;
+    const row = strip.querySelector(".watch-chip-row");
+    for (const p of pinned.slice(0, 24)) {
+      const val = (state.liveValues && (state.liveValues[p] || state.liveValues[p.replace(/^TOP\./, "")])) || "—";
+      const chip = document.createElement("span");
+      chip.className = "watch-chip";
+      chip.title = p;
+      chip.innerHTML = `<span>${escapeHtml(p.split(".").slice(-2).join("."))}</span><span class="watch-chip-val">${escapeHtml(val)}</span>`;
+      row?.appendChild(chip);
+    }
+  }
+
   // ---------- Relevant Nets Panel ----------
   function renderNetsList() {
+    renderWatchStrip();
     const listEl = $("netsList");
+    const pagerEl = $("netsPager");
     if (!listEl || mode === "schematic-only") return;
     const nets = (state.analysis && state.analysis.relevant_nets) || [];
     if (nets.length === 0) {
+      if (pagerEl) pagerEl.style.display = "none";
       listEl.innerHTML = `<div class="val-detail" style="padding:6px;">Run Elaborate &amp; Lint or Run Simulation to analyze relevant nets.</div>`;
       return;
     }
@@ -2701,13 +2890,17 @@
     });
 
     if (filtered.length === 0) {
+      if (pagerEl) pagerEl.style.display = "none";
       listEl.innerHTML = `<div class="val-detail" style="padding:6px;">No nets match the active filter.</div>`;
       return;
     }
 
+    const pageLimit = Math.max(50, state.netsPageLimit || Number(state.meta?.maxRenderedSignals || 500) || 500);
+    const paged = filtered.slice(0, pageLimit);
+
     // Group by role_group preserving score order
     const groups = new Map();
-    for (const n of filtered) {
+    for (const n of paged) {
       const gName = n.role_group || "Relevant Internals";
       const arr = groups.get(gName) || [];
       arr.push(n);
@@ -2790,6 +2983,19 @@
         listEl.appendChild(row);
       }
     }
+
+    if (pagerEl) {
+      if (filtered.length > paged.length) {
+        pagerEl.style.display = "flex";
+        pagerEl.innerHTML = `<span>Showing ${paged.length} of ${filtered.length} signals</span><button id="btnLoadMoreNets" class="btn-secondary">Load More (+500)</button>`;
+        $("btnLoadMoreNets")?.addEventListener("click", () => {
+          state.netsPageLimit = pageLimit + 500;
+          renderNetsList();
+        });
+      } else {
+        pagerEl.style.display = "none";
+      }
+    }
   }
 
   // ---------- Console: Test Results, Diagnostics, Run Diff, History ----------
@@ -2848,9 +3054,34 @@
         for (const d of diags) {
           const row = document.createElement("div");
           row.className = `diag-row ${d.severity}`;
+          const fBase = basename(d.filePath);
           row.innerHTML = `
-            <div><strong>${escapeHtml(d.code || d.severity)}</strong> • ${escapeHtml(basename(d.filePath))}:${d.line}:${d.column || 1}</div>
+            <div style="display:flex;justify-content:space-between;align-items:center;gap:6px;">
+              <div><strong>${escapeHtml(d.code || d.severity)}</strong> • ${escapeHtml(fBase)}:${d.line}:${d.column || 1}</div>
+              ${state.analysis ? `<button class="btn-ghost btn-diag-schem" style="padding:1px 6px;font-size:10px;" title="Locate block in Schematic">Block</button>` : ""}
+            </div>
             <div class="val-detail">${escapeHtml(d.message)}</div>`;
+          row.querySelector(".btn-diag-schem")?.addEventListener("click", (ev) => {
+            ev.stopPropagation();
+            const q = state.analysis?.quick_index || [];
+            const scopes = state.analysis?.schematics || {};
+            let bestScope = "";
+            let bestNode = "";
+            for (const [sid, sc] of Object.entries(scopes)) {
+              for (const n of sc.nodes || []) {
+                if (basename(n.file_path) === fBase && (!bestScope || Math.abs((n.line || 0) - d.line) < 25)) {
+                  bestScope = sid;
+                  bestNode = n.id;
+                }
+              }
+            }
+            if (!bestScope && q.length > 0) bestScope = state.analysis.top_module || "";
+            if (bestScope) {
+              setActiveTab("schematic");
+              state.pendingFocusQuery = bestNode;
+              setScope(bestScope, true);
+            }
+          });
           row.addEventListener("click", () => {
             vscode.postMessage({ type: "openLocation", filePath: d.filePath, line: d.line });
           });
@@ -3109,16 +3340,45 @@
         state.analysis = msg.analysis || null;
         if (nextVer !== state.renderedAnalysisVersion) {
           state.renderedAnalysisVersion = nextVer;
+          state.netsPageLimit = Number(state.meta?.maxRenderedSignals || 500) || 500;
+          state.memInspectorState.values = {};
+          state.memInspectorState.queriedKey = "";
           populateScopeSelect();
           renderBreadcrumbs();
           renderHierarchyTree();
           renderActiveSchematic(false);
           renderNetsList();
         }
+        const memBtn = $("btnMemInspect");
+        if (memBtn) {
+          const arrCnt = (state.analysis && Array.isArray(state.analysis.memory_arrays)) ? state.analysis.memory_arrays.length : 0;
+          memBtn.style.display = arrCnt > 0 ? "inline-block" : "none";
+          memBtn.textContent = arrCnt > 0 ? `Arrays (${arrCnt})` : "Arrays";
+        }
         syncScrubberBounds();
         syncSettingsInputs();
         renderConsoleExtras();
         renderStatusAndChrome();
+        break;
+      }
+      case "crossTraceData": {
+        if (state.analysis && msg.crossTraces) {
+          state.analysis.cross_traces = msg.crossTraces;
+          state.analysis.cross_traces_rel_path = undefined;
+          if (state.currentSelection) {
+            updateInspector(state.currentSelection);
+          }
+        }
+        break;
+      }
+      case "memoryArrayValues": {
+        state.memInspectorState.loading = false;
+        state.memInspectorState.values = msg.values || {};
+        state.memInspectorState.hasWaveform = msg.hasWaveform !== false;
+        const dm = $("schemDetailModal");
+        if (dm && dm.style.display !== "none" && $("schemDetailTitle")?.textContent?.includes("Register Files")) {
+          openSchemDetailModal("memory", { label: "Memory & Register Arrays" });
+        }
         break;
       }
       case "regressionUpdate": {
@@ -3172,6 +3432,7 @@
           const msgNsScale = unitToNsFactor(msg.units || tsInfo.unit);
           const ticks = tsInfo.nsScale > 0 ? (msg.time * msgNsScale) / tsInfo.nsScale : msg.time;
           updateScrubberDisplay(ticks);
+          state.liveCursorText = `@ ${msg.time}${msg.units || ""}`;
         }
         const badge = $("liveCursorBadge");
         if (badge) {
@@ -3182,6 +3443,7 @@
             badge.style.display = "none";
           }
         }
+        renderWatchStrip();
         if (schematicCtrl) {
           schematicCtrl.setLiveValues(state.liveValues, state.showLiveValues);
         }

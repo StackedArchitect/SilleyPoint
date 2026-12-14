@@ -148,6 +148,54 @@ jobs:
             test -s "$OUT/results.xml"
             test -s "$OUT/analysis.json"
             python3 -c "import json; d=json.load(open('$OUT/analysis.json')); assert d['coverage']['line_total'] > 0 and d['coverage']['user_total'] > 0; assert len(d['clock_edges']) > 0; print('CI SV E2E coverage:', d['coverage']['line_pct'], 'SVA:', d['coverage']['user_covered'], '/', d['coverage']['user_total'])"
+            # Also verify 6-stage RISC-V SoC + data_files staging + memory_arrays + cross_traces offload
+            RV_WORK="$(pwd)/examples/riscv_6stage_pipeline"
+            RV_OUT="/tmp/sp_ci_riscv_out"
+            mkdir -p "$RV_OUT"
+            cat > /tmp/ci_riscv_e2e.json <<EOF
+          {
+            "mode": "sim",
+            "sim_runner": "sv_binary",
+            "enable_coverage": true,
+            "enable_assertions": true,
+            "top_module": "riscv_soc_top",
+            "compile_top_module": "tb_riscv_6stage",
+            "sv_tb_top_module": "tb_riscv_6stage",
+            "project_root": "$RV_WORK",
+            "data_files": ["mem/hazard_suite.hex"],
+            "rtl_files": [
+              "$RV_WORK/rtl/riscv_pkg.sv",
+              "$RV_WORK/rtl/riscv_alu.sv",
+              "$RV_WORK/rtl/riscv_decoder.sv",
+              "$RV_WORK/rtl/riscv_regfile.sv",
+              "$RV_WORK/rtl/riscv_forwarding_unit.sv",
+              "$RV_WORK/rtl/riscv_hazard_unit.sv",
+              "$RV_WORK/rtl/riscv_imem.sv",
+              "$RV_WORK/rtl/riscv_dmem.sv",
+              "$RV_WORK/rtl/riscv_core_6stage.sv",
+              "$RV_WORK/rtl/riscv_soc_top.sv",
+              "$RV_WORK/tb/tb_riscv_6stage.sv"
+            ],
+            "include_dirs": [],
+            "lib_dirs": [],
+            "lib_exts": [".v", ".sv"],
+            "defines": [],
+            "parameters": [],
+            "trace_format": "fst",
+            "trace_structs": true,
+            "timing": true,
+            "timescale": "1ns/1ps",
+            "sim_build_dir": "$RV_OUT/sim_build",
+            "out_dir": "$RV_OUT",
+            "analyzer_bin": "$(pwd)/extension/rust/verif-analyzer/target/release/verif-analyzer",
+            "clean_build": true
+          }
+          EOF
+            /tmp/verif_venv/bin/python extension/resources/run_sim.py /tmp/ci_riscv_e2e.json
+            test -s "$RV_OUT/mem/hazard_suite.hex"
+            test -s "$RV_OUT/dump.fst"
+            test -s "$RV_OUT/analysis.json"
+            python3 -c "import json; d=json.load(open('$RV_OUT/analysis.json')); assert len(d.get('memory_arrays', [])) >= 1; assert d['coverage']['user_total'] == 4 and d['coverage']['user_covered'] == 4; print('CI RISC-V 6-stage E2E OK, cov:', d['coverage']['line_pct'])"
           else
             echo "Skipping --binary check on older apt Verilator"
           fi

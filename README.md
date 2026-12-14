@@ -4,7 +4,7 @@
   <p><strong>Zero-CLI RTL Simulation, Block Schematics, and Smart VaporView Waveforms inside VS Code</strong></p>
   <p>
     <a href="https://github.com/StackedArchitect/SilleyPoint/actions/workflows/ci.yml"><img src="https://img.shields.io/badge/CI-Rust%20%2B%20TypeScript-blue?style=flat-square" alt="CI Status" /></a>
-    <img src="https://img.shields.io/badge/version-0.4.0-teal?style=flat-square" alt="Version 0.4.0" />
+    <img src="https://img.shields.io/badge/version-0.5.0-teal?style=flat-square" alt="Version 0.5.0" />
     <img src="https://img.shields.io/badge/Verilator-%3E%3D5.020%20(5.054%20tested)-orange?style=flat-square" alt="Verilator" />
     <img src="https://img.shields.io/badge/cocotb%20%2B%20pyuvm%20%2B%20SV%20--binary-purple?style=flat-square" alt="cocotb pyuvm and SystemVerilog" />
     <img src="https://img.shields.io/badge/license-MIT-green?style=flat-square" alt="MIT License" />
@@ -157,6 +157,9 @@ Open VS Code Settings (`Ctrl+,`) and search for **`silleypoint`**:
 | `silleypoint.coverageGutter` | `true` | Highlight covered/uncovered RTL lines and coverpoints directly in VS Code editor gutters. |
 | `silleypoint.enableAssertions` | `true` | Enable SystemVerilog assertions (`--assert`) and SVA/covergroup tracking in Verilator builds. |
 | `silleypoint.playbackIntervalMs` | `350` | Clock-edge step delay (`80`–`3000` ms) when playing schematic live values across simulation time. |
+| `silleypoint.verilatorThreads` | `0` | Verilator simulation thread count (`--threads N` for Pure-SV builds; `0` = single-threaded default). |
+| `silleypoint.traceOnFailOnly` | `false` | Run regression sweeps without waveforms first, automatically re-running only failed cells with tracing enabled. |
+| `silleypoint.maxRenderedSignals` | `500` | Initial paginated row limit in the Nets & Watch panel before clicking **Load More**. |
 
 ---
 
@@ -171,6 +174,7 @@ SilleyPoint/
 │   ├── sample_fifo_uvm/               # Parameterized Sync FIFO + pyuvm scoreboard verification
 │   ├── sample_axi_router/             # Dual-lane AXI-Stream Router + package + SV interface + FSM arbiter
 │   ├── complex_soc_switch/            # Multi-lane SoC stress benchmark (generates, structs, non-ANSI .v, dense LUT)
+│   ├── riscv_6stage_pipeline/         # 6-stage RV32I CPU with forwarding, hazard stalling & .hex program image
 │   └── sample_sv_tb/                  # Pure SystemVerilog --binary + --coverage arbiter, FSM & Array Fold example
 ├── extension/
 │   ├── media/                         # Webview UI (HTML/JS/CSS), codicons, ELK bundle & PNG/SVG icons
@@ -189,10 +193,10 @@ SilleyPoint/
 
 ## Roadmap (Toward RTL-to-GDS)
 
-SilleyPoint `v0.4` adds **Multi-Run Regression Sweeps & Merged Coverage**, **Cross-Hierarchy Signal Tracing**, **CDC Crossing Highlighting**, **Structural Netlist Diffs with Pinned Baselines**, **Clock-Edge Schematic Time-Scrubbing**, **ELK-Routed FSM Diagrams**, and default-on **`--assert` SVA & Covergroup Coverage**. Planned milestones toward RTL-to-GDS include:
+SilleyPoint `v0.5` brings **Large-SoC Engine Scaling** (`verif-analyzer 0.5.0`, lazy `cross_traces.json`, deep-RAM sampling, bounded async scanning, Canvas LOD, paginated Nets/Trees), **`$readmemh` `.hex`/`.mem` Data Staging**, **Live `@cursor` Watch & Register-File / Memory Array Inspector**, **1-Click Scope Wave Groups**, **`--threads N` + Plusargs**, **Trace-on-Fail-Only Regressions**, and the **6-Stage Pipelined RV32I Core** benchmark. Planned next milestones toward RTL-to-GDS include:
 
-- **v0.5**: Yosys synthesis & pre-PnR gate-level schematic preview inside the Workbench tab.
-- **v0.6**: OpenLane / OpenROAD RTL-to-GDSII run profiles, PPA metrics tracking, and timing critical-path visualization.
+- **v0.6**: Yosys synthesis & pre-PnR gate-level schematic preview inside the Workbench tab.
+- **v0.7**: OpenLane / OpenROAD RTL-to-GDSII run profiles, PPA metrics tracking, and timing critical-path visualization.
 
 ---
 

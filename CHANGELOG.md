@@ -2,6 +2,28 @@
 
 All notable changes to **SilleyPoint** are documented in this file.
 
+## [0.5.0] - 2026-12-14
+
+Large-scale engine scaling (targeting 50k–100k+ signals & multi-hundred-scope SoCs) and verification-engineer productivity upgrades, validated end to end against a new 6-stage pipelined RV32I processor benchmark.
+
+### Added
+- **Data / Memory Image Staging & `$readmemh` Support (`run_sim.py`, `rtlParser.ts`, `preflight.ts`, `viewProvider.ts`)**: Added Setup UI (`+ Data`, drag-and-drop, `.silleypoint.json` `dataFiles`) and automatic staging of `.hex`, `.mem`, `.bin`, and `.dat` memory/stimulus images into `sim_out/` before Vtop execution, plus `.hex`/`.mem` extraction and `$(VAR)` / `${VAR}` / `$(PWD)` expansion in `.f` filelists and a `$readmemh` preflight Quick-Fix.
+- **Large-SoC Rust Engine Scaling (`verif-analyzer` `0.5.0`)**:
+  - Prevented sequential/reset combinational projection blow-ups in `build_structural_projection()` (cutting redundant structural edges drastically across pipelined cores while keeping pure-combinational inter-submodule connections intact).
+  - Offloaded large `cross_traces` maps (`>40` paths) into lazy-loaded `cross_traces.json` (`cross_traces_rel_path`), propagated `is_cdc` flags on `TraceHop`, raised exported net/index limits (`5,000` nets / `10,000` `Ctrl+K` entries), added deep-RAM boundary-sampled decoding (`depth > 64`), and switched `analysis.json` to compact serialization (reducing RISC-V `analysis.json` size by ~6x).
+  - Added AST + waveform `MemoryArraySummary` extraction (`memory_arrays`) with FST naming templates (`elem_template`).
+- **Pro Verification DX & Webview Scalability (`schematicRenderer.ts`, `viewProvider.ts`, `webview.js`)**:
+  - **Schematic Zoom/Density LOD**: Automatically hides redundant wire labels when edges exceed `180` or zoom drops below `45%`, revealing labels cleanly on hover/selection with a compact viewport LOD indicator.
+  - **Live `@cursor` Watch & Register-File / Memory Inspector**: Added a sticky Live `@cursor` Watch strip inside the Nets tab plus an interactive **Arrays (`N`)** inspector modal decoding register files (`x0 zero`..`x31 t6` for 32×32 RV32I files) and memory words directly at the active VaporView cursor.
+  - **1-Click Scope Wave Group & Nets Pagination**: Added `+W` / `+ Wave Group` batch signal push (`addNetsBatchToVaporView`), paginated Nets rendering (`silleypoint.maxRenderedSignals` + **Load More**), auto-collapsed deep Hierarchy Trees (`>60` scopes), and Diagnostic **Block** jump links.
+  - **Multithreaded Simulation & Trace-on-Fail-Only Sweeps**: Added `--threads N` (`silleypoint.verilatorThreads`, matched in `sp_sv_main.cpp`), editable runtime **Plusargs** in Setup, and two-phase **Trace failed cells only** (`silleypoint.traceOnFailOnly`) regressions that sweep fast with tracing disabled and automatically re-trace only failing cells.
+- **6-Stage Pipelined RISC-V SoC Benchmark (`examples/riscv_6stage_pipeline/`)**: Added a modular RV32I core (`IF1 → IF2 → ID → EX → MEM → WB`) with EX/MEM/WB forwarding, load-use hazard stalling, branch-mispredict flushing, self-checking RV32I machine program (`mem/hazard_suite.hex`), SVA assertions/cover properties, Pure-SV `--binary` bench (Verilator `5.020+` and `5.054` tested), and `cocotb` bench, plus added `test/v05_suite.test.ts` and CI validation.
+
+### Fixed
+- Fixed `crossHierTraceBar` hop labels in `webview.js` to read `hop.node_label` / `hop.pin_name || hop.net_name` and added `requestCrossTrace` RPC for lazy-loaded `cross_traces.json` files.
+- Fixed bounded async RTL directory scanning chunks and `8,000`-entry LRU eviction in `rtlParser.ts`.
+- Normalized leading `.` prefixes on Verilator `5.020` waveform array scopes in `waveform.rs`.
+
 ## [0.4.0] - 2026-12-13
 
 Regression sweep automation with merged coverage, cross-hierarchy signal tracing, clock-domain crossing (CDC) highlighting, structural netlist diffing, schematic time-scrubbing synced to VaporView, ELK-routed FSM diagrams, and default-on SystemVerilog SVA & coverpoint tracking.

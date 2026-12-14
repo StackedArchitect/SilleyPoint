@@ -2325,3 +2325,161 @@ body.vscode-light .fsm-edge-label {
   gap: 4px;
   margin-top: 4px;
 }
+
+/* ---------- v0.5 Schematic LOD, Watchlist, Pagination & Memory Inspector ---------- */
+.schematic-svg.is-lod-compact .schem-wire-label-group {
+  opacity: 0;
+  pointer-events: none;
+  transition: opacity 90ms ease;
+}
+
+.schematic-svg.is-lod-compact .schem-wire-label-group.is-hover-hl,
+.schematic-svg.is-lod-compact .schem-wire-label-group.is-selected {
+  opacity: 1;
+  pointer-events: auto;
+}
+
+.schem-lod-badge {
+  position: absolute;
+  top: 10px;
+  right: 10px;
+  z-index: 13;
+  padding: 3px 8px;
+  border-radius: 999px;
+  border: 1px solid rgba(148, 163, 184, 0.35);
+  background: rgba(15, 23, 42, 0.85);
+  color: #cbd5e1;
+  font-size: 10px;
+  pointer-events: none;
+}
+
+body.vscode-light .schem-lod-badge {
+  background: rgba(248, 250, 252, 0.92);
+  color: #334155;
+}
+
+.nets-pager {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  padding: 6px 8px;
+  margin-top: 6px;
+  border-radius: var(--vr-radius-sm);
+  border: 1px solid var(--vr-border);
+  background: rgba(128, 128, 128, 0.08);
+  font-size: 11px;
+}
+
+.watch-strip {
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+  padding: 6px 8px;
+  margin-bottom: 6px;
+  border-radius: var(--vr-radius-sm);
+  border: 1px solid rgba(56, 189, 248, 0.35);
+  background: rgba(56, 189, 248, 0.06);
+}
+
+.watch-strip-header {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  font-size: 10.5px;
+  font-weight: 600;
+  color: #7dd3fc;
+}
+
+.watch-chip-row {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 4px;
+}
+
+.watch-chip {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  padding: 2px 6px;
+  border-radius: var(--vr-radius-sm);
+  border: 1px solid rgba(128, 128, 128, 0.28);
+  background: rgba(15, 23, 42, 0.5);
+  font-size: 10.5px;
+  font-family: var(--vscode-editor-font-family, monospace);
+}
+
+body.vscode-light .watch-chip {
+  background: rgba(241, 245, 249, 0.9);
+}
+
+.watch-chip-val {
+  color: #4ade80;
+  font-weight: 600;
+}
+
+.mem-tabs-row {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 5px;
+  margin-bottom: 8px;
+}
+
+.mem-grid {
+  display: grid;
+  grid-template-columns: repeat(auto-fill, minmax(175px, 1fr));
+  gap: 5px;
+}
+
+.mem-cell {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 6px;
+  padding: 4px 7px;
+  border-radius: var(--vr-radius-sm);
+  border: 1px solid rgba(128, 128, 128, 0.22);
+  font-family: var(--vscode-editor-font-family, monospace);
+  font-size: 10.8px;
+}
+
+.mem-cell.is-nonzero {
+  border-color: rgba(56, 189, 248, 0.45);
+  background: rgba(56, 189, 248, 0.08);
+}
+
+.mem-addr {
+  color: var(--vscode-descriptionForeground);
+}
+
+.mem-val {
+  font-weight: 600;
+  color: var(--vscode-editor-foreground);
+}
+
+.data-files-box {
+  margin-top: 6px;
+  padding-top: 6px;
+  border-top: 1px dashed rgba(128, 128, 128, 0.25);
+}
+
+.tree-wave-btn {
+  border: none;
+  background: transparent;
+  color: var(--vscode-descriptionForeground);
+  cursor: pointer;
+  padding: 0 3px;
+  font-size: 10.5px;
+  border-radius: 3px;
+}
+
+.tree-wave-btn:hover {
+  color: var(--vscode-editor-foreground);
+  background: rgba(56, 189, 248, 0.2);
+}
+
+.schem-node.node-diag-error .schem-node-rect {
+  stroke: #f85149 !important;
+  stroke-width: 2.3px !important;
+  filter: drop-shadow(0 0 6px rgba(248, 81, 73, 0.55));
+}

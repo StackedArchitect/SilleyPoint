@@ -9,12 +9,12 @@ mod waveform;
 
 use clap::Parser;
 use serde::Serialize;
-use std::collections::{BTreeMap, HashMap};
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::fs;
 use std::path::PathBuf;
 use std::time::Instant;
 
-use ast::parse_verilator_json;
+use ast::{parse_verilator_json, AstModule, ParsedDesignAst};
 use coverage::{parse_coverage_file, CoverageReport};
 use diff::{compute_netlist_diff, compute_run_diff, NetlistDiffSummary, RunDiffSummary};
 use relevance::{rank_relevant_nets, RelevantNet};
@@ -24,7 +24,7 @@ use schematic::{
 };
 use trace::{build_cross_hier_traces, CrossHierTrace};
 use vaporview_session::build_vaporview_session;
-use waveform::analyze_waveform_with_extras;
+use waveform::{analyze_waveform_with_extras, MemoryArraySummary};
 
 #[derive(Parser, Debug)]
 #[command(name = "verif-analyzer", version, about = "Verilator AST + wellen waveform analyzer")]
@@ -80,9 +80,134 @@ struct AnalysisOutput {
     relevant_nets: Vec<RelevantNet>,
     quick_index: Vec<QuickSearchEntry>,
     cross_traces: BTreeMap<String, CrossHierTrace>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    cross_traces_rel_path: Option<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    memory_arrays: Vec<MemoryArraySummary>,
     coverage: Option<CoverageReport>,
     run_diff: Option<RunDiffSummary>,
     netlist_diff: Option<NetlistDiffSummary>,
+}
+
+fn collect_memory_arrays(
+    ast: Option<&ParsedDesignAst>,
+    wf_arrays: &[MemoryArraySummary],
+) -> Vec<MemoryArraySummary> {
+    let mut out: Vec<MemoryArraySummary> = Vec::new();
+    let mut matched_wf: HashSet<usize> = HashSet::new();
+
+    if let Some(design) = ast {
+        if let Some(top_addr) = design.modules_by_name.get(&design.top_module) {
+            if let Some(top_mod) = design.modules_by_addr.get(top_addr) {
+                let mut active: HashSet<String> = HashSet::new();
+                fn walk(
+                    scope_id: &str,
+                    m: &AstModule,
+                    design: &ParsedDesignAst,
+                    wf_arrays: &[MemoryArraySummary],
+                    matched_wf: &mut HashSet<usize>,
+                    active: &mut HashSet<String>,
+                    out: &mut Vec<MemoryArraySummary>,
+                    depth: usize,
+                ) {
+                    if out.len() >= 200 {
+                        return;
+                    }
+                    let mut vars_sorted: Vec<_> = m.vars.values().collect();
+                    vars_sorted.sort_by(|a, b| a.orig_name.cmp(&b.orig_name));
+                    for v in vars_sorted {
+                        if !(v.is_memory || (v.is_unpacked_array && v.array_len >= 8)) {
+                            continue;
+                        }
+                        let scope_suffix = format!(".{scope_id}");
+                        let wf_hit = wf_arrays.iter().enumerate().find(|(_, w)| {
+                            (w.name == v.orig_name || w.name == v.name)
+                                && (w.scope_id == scope_id || w.scope_id.ends_with(&scope_suffix))
+                        });
+                        if let Some((idx, w)) = wf_hit {
+                            matched_wf.insert(idx);
+                            out.push(MemoryArraySummary {
+                                instance_path: w.instance_path.clone(),
+                                scope_id: scope_id.to_string(),
+                                name: v.orig_name.clone(),
+                                depth: w.depth.max(v.array_len as usize),
+                                width: if w.width > 0 { w.width } else { v.width },
+                                active_elements: w.active_elements,
+                                file_path: v.file_path.clone(),
+                                line: v.line,
+                                elem_template: w.elem_template.clone(),
+                            });
+                        } else {
+                            out.push(MemoryArraySummary {
+                                instance_path: format!("{scope_id}.{}", v.orig_name),
+                                scope_id: scope_id.to_string(),
+                                name: v.orig_name.clone(),
+                                depth: v.array_len as usize,
+                                width: v.width,
+                                active_elements: 0,
+                                file_path: v.file_path.clone(),
+                                line: v.line,
+                                elem_template: String::new(),
+                            });
+                        }
+                    }
+                    if depth < 64 && active.insert(m.addr.clone()) {
+                        for cell in &m.cells {
+                            let child = design.modules_by_addr.get(&cell.mod_addr).or_else(|| {
+                                design
+                                    .modules_by_name
+                                    .get(&cell.mod_name)
+                                    .and_then(|a| design.modules_by_addr.get(a))
+                            });
+                            if let Some(cm) = child {
+                                let c_scope = format!("{scope_id}.{}", cell.inst_name);
+                                walk(&c_scope, cm, design, wf_arrays, matched_wf, active, out, depth + 1);
+                            }
+                        }
+                        active.remove(&m.addr);
+                    }
+                }
+                walk(
+                    &top_mod.orig_name,
+                    top_mod,
+                    design,
+                    wf_arrays,
+                    &mut matched_wf,
+                    &mut active,
+                    &mut out,
+                    0,
+                );
+            }
+        }
+    }
+
+    for (idx, w) in wf_arrays.iter().enumerate() {
+        if out.len() >= 200 {
+            break;
+        }
+        if !matched_wf.contains(&idx) {
+            out.push(w.clone());
+        }
+    }
+    out
+}
+
+fn package_cross_traces_for_output(
+    out_path: &std::path::Path,
+    cross_traces: BTreeMap<String, CrossHierTrace>,
+) -> Result<(Option<String>, BTreeMap<String, CrossHierTrace>), String> {
+    if cross_traces.len() <= 40 {
+        return Ok((None, cross_traces));
+    }
+    let out_dir = out_path
+        .parent()
+        .unwrap_or_else(|| std::path::Path::new("."));
+    fs::create_dir_all(out_dir).map_err(|e| format!("Failed creating output dir: {e}"))?;
+    let json_text = serde_json::to_string(&cross_traces)
+        .map_err(|e| format!("Cross-trace JSON serialize error: {e}"))?;
+    fs::write(out_dir.join("cross_traces.json"), json_text)
+        .map_err(|e| format!("Failed writing cross_traces.json: {e}"))?;
+    Ok((Some("cross_traces.json".to_string()), BTreeMap::new()))
 }
 
 fn package_scopes_for_output(
@@ -307,9 +432,15 @@ fn main() -> Result<(), String> {
     }
     .to_string();
 
+    let wf_arrays = wf_extras
+        .as_ref()
+        .map(|e| e.memory_arrays.as_slice())
+        .unwrap_or(&[]);
+    let memory_arrays = collect_memory_arrays(parsed_ast.as_ref(), wf_arrays);
+
     let total_scopes = schematics.len();
     let mut quick_index = Vec::new();
-    const MAX_QUICK_INDEX: usize = 2500;
+    const MAX_QUICK_INDEX: usize = 10000;
     for (sid, sc) in &schematics {
         if quick_index.len() >= MAX_QUICK_INDEX {
             break;
@@ -337,8 +468,22 @@ fn main() -> Result<(), String> {
             });
         }
     }
+    for m in &memory_arrays {
+        if quick_index.len() >= MAX_QUICK_INDEX {
+            break;
+        }
+        quick_index.push(QuickSearchEntry {
+            kind: "MEM".to_string(),
+            label: m.name.clone(),
+            detail: format!("{}x{}b in {} ({} active)", m.depth, m.width, m.scope_id, m.active_elements),
+            scope_id: m.scope_id.clone(),
+            focus_query: m.name.clone(),
+        });
+    }
     let (scope_manifest, inlined_schematics) =
         package_scopes_for_output(&args.out, &top_module, schematics)?;
+    let (cross_traces_rel_path, inlined_cross_traces) =
+        package_cross_traces_for_output(&args.out, cross_traces)?;
 
     let analyze_ms = t0.elapsed().as_secs_f64() * 1000.0;
 
@@ -359,7 +504,9 @@ fn main() -> Result<(), String> {
         schematics: inlined_schematics,
         relevant_nets,
         quick_index,
-        cross_traces,
+        cross_traces: inlined_cross_traces,
+        cross_traces_rel_path,
+        memory_arrays,
         coverage: parsed_cov.map(|c| c.report),
         run_diff,
         netlist_diff,
@@ -368,7 +515,7 @@ fn main() -> Result<(), String> {
     if let Some(parent) = args.out.parent() {
         fs::create_dir_all(parent).map_err(|e| format!("Failed creating output dir: {e}"))?;
     }
-    let json_text = serde_json::to_string_pretty(&out_payload)
+    let json_text = serde_json::to_string(&out_payload)
         .map_err(|e| format!("JSON serialize error: {e}"))?;
     fs::write(&args.out, json_text).map_err(|e| format!("Failed writing output: {e}"))?;
 
@@ -811,5 +958,120 @@ mod tests {
         assert_eq!(ndiff.removed_blocks_count, 1);
 
         let _ = fs::remove_dir_all(&prev_dir);
+    }
+
+    #[test]
+    fn test_v05_structural_projection_and_offload() {
+        use crate::trace::TraceHop;
+        use crate::waveform::parse_indexed_array_element;
+
+        assert_eq!(
+            parse_indexed_array_element(&["TOP".into(), "u_rf".into(), "regs".into()], "[5]"),
+            Some(("TOP.u_rf".into(), "regs".into(), 5, ".[{i}]"))
+        );
+        assert_eq!(
+            parse_indexed_array_element(&["TOP".into(), "u_rf".into()], "regs[12]"),
+            Some(("TOP.u_rf".into(), "regs".into(), 12, "[{i}]"))
+        );
+
+        let mut dir = std::env::temp_dir();
+        let stamp = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
+        dir.push(format!("sp_v05_rust_test_{stamp}"));
+        let _ = fs::create_dir_all(&dir);
+        let meta_path = dir.join("m.json");
+        let tree_path = dir.join("t.json");
+        fs::write(&meta_path, r#"{"files":{"f1":{"filename":"pipe.sv","realpath":"pipe.sv"}}}"#).unwrap();
+
+        let tree_json = serde_json::json!({
+            "miscsp": [{"type":"TYPETABLE","typesp":[
+                {"type":"BASICDTYPE","addr":"d1","name":"logic"},
+                {"type":"UNPACKARRAYDTYPE","addr":"arr32","refDTypep":"d1","declRange":"[31:0]"}
+            ]}],
+            "modulesp": [
+                {
+                    "type":"MODULE","addr":"m_sub","name":"stage_a","origName":"stage_a","level":2,"loc":"f1,20:1",
+                    "stmtsp":[
+                        {"type":"VAR","addr":"sa_clk","name":"clk","dtypep":"d1","direction":"INPUT","isPrimaryIO":true,"loc":"f1,20:1"},
+                        {"type":"VAR","addr":"sa_rst","name":"rst_n","dtypep":"d1","direction":"INPUT","isPrimaryIO":true,"loc":"f1,20:1"},
+                        {"type":"VAR","addr":"sa_o","name":"dout","dtypep":"d1","direction":"OUTPUT","isPrimaryIO":true,"loc":"f1,20:1"}
+                    ]
+                },
+                {
+                    "type":"MODULE","addr":"m_top","name":"pipe_top","origName":"pipe_top","level":1,"loc":"f1,1:1",
+                    "stmtsp":[
+                        {"type":"VAR","addr":"p_clk","name":"clk","dtypep":"d1","direction":"INPUT","isPrimaryIO":true,"loc":"f1,1:1"},
+                        {"type":"VAR","addr":"p_rst","name":"rst_n","dtypep":"d1","direction":"INPUT","isPrimaryIO":true,"loc":"f1,1:1"},
+                        {"type":"VAR","addr":"p_in","name":"din","dtypep":"d1","direction":"INPUT","isPrimaryIO":true,"loc":"f1,1:1"},
+                        {"type":"VAR","addr":"p_q1","name":"q1","dtypep":"d1","direction":"NONE","loc":"f1,2:1"},
+                        {"type":"VAR","addr":"p_q2","name":"q2","dtypep":"d1","direction":"NONE","loc":"f1,2:1"},
+                        {"type":"VAR","addr":"p_out","name":"dout","dtypep":"d1","direction":"OUTPUT","isPrimaryIO":true,"loc":"f1,1:1"},
+                        {"type":"VAR","addr":"p_mem","name":"regs","dtypep":"arr32","direction":"NONE","loc":"f1,3:1"},
+                        {"type":"ALWAYS","keyword":"always_ff","loc":"f1,4:1",
+                         "sentreep":[{"type":"SENTREE","sensesp":[{"type":"SENITEM","edgeType":"POS","sensp":[{"type":"VARREF","name":"clk","varp":"p_clk","access":"RD"}]}]}],
+                         "stmtsp":[
+                            {"type":"ASSIGNDLY","loc":"f1,5:1","lhsp":[{"type":"VARREF","name":"q1","varp":"p_q1","access":"WR"}],"rhsp":[{"type":"VARREF","name":"din","varp":"p_in","access":"RD"}]},
+                            {"type":"ASSIGNDLY","loc":"f1,6:1","lhsp":[{"type":"VARREF","name":"q2","varp":"p_q2","access":"WR"}],"rhsp":[{"type":"VARREF","name":"rst_n","varp":"p_rst","access":"RD"}]}
+                         ]},
+                        {"type":"ALWAYS","keyword":"always_ff","loc":"f1,8:1",
+                         "sentreep":[{"type":"SENTREE","sensesp":[{"type":"SENITEM","edgeType":"POS","sensp":[{"type":"VARREF","name":"clk","varp":"p_clk","access":"RD"}]}]}],
+                         "stmtsp":[
+                            {"type":"ASSIGNDLY","loc":"f1,9:1","lhsp":[{"type":"VARREF","name":"dout","varp":"p_out","access":"WR"}],"rhsp":[{"type":"VARREF","name":"q2","varp":"p_q2","access":"RD"}]}
+                         ]},
+                        {"type":"CELL","name":"u_sub","modName":"stage_a","modp":"m_sub","loc":"f1,11:1",
+                         "pinsp":[
+                            {"name":"clk","exprp":[{"type":"VARREF","name":"clk","varp":"p_clk","access":"RD"}]},
+                            {"name":"rst_n","exprp":[{"type":"VARREF","name":"rst_n","varp":"p_rst","access":"RD"}]}
+                         ]}
+                    ]
+                }
+            ]
+        });
+        fs::write(&tree_path, serde_json::to_string(&tree_json).unwrap()).unwrap();
+        let ast = parse_verilator_json(&tree_path, &meta_path, "pipe_top").unwrap();
+        let (_hier, scopes) = build_schematic_bundle(&ast, &[], None);
+        let top_sc = scopes.get("pipe_top").unwrap();
+        // Ensure structural projection never creates fake rst_n/clk -> dout edges across always_ff!
+        assert!(
+            !top_sc.structural_edges.iter().any(|e| {
+                (e.net_name == "clk" || e.net_name == "rst_n") && e.target_node == "__outputs__"
+            }),
+            "structural projection leaked clock/reset across always_ff to outputs: {:?}",
+            top_sc.structural_edges
+        );
+
+        let arrays = collect_memory_arrays(Some(&ast), &[]);
+        assert!(arrays.iter().any(|m| m.name == "regs" && m.depth == 32 && m.scope_id == "pipe_top"));
+
+        let mut big_traces = BTreeMap::new();
+        for i in 0..45 {
+            big_traces.insert(
+                format!("pipe_top.sig_{i}"),
+                CrossHierTrace {
+                    instance_path: format!("pipe_top.sig_{i}"),
+                    net_name: format!("sig_{i}"),
+                    upstream: vec![TraceHop {
+                        scope_id: "pipe_top".into(),
+                        node_id: "n1".into(),
+                        node_label: "blk".into(),
+                        pin_name: "p".into(),
+                        net_name: format!("sig_{i}"),
+                        file_path: String::new(),
+                        line: 1,
+                        is_cdc: false,
+                    }],
+                    downstream: vec![],
+                },
+            );
+        }
+        let out_file = dir.join("analysis.json");
+        let (rel, inlined) = package_cross_traces_for_output(&out_file, big_traces).unwrap();
+        assert_eq!(rel.as_deref(), Some("cross_traces.json"));
+        assert!(inlined.is_empty());
+        assert!(dir.join("cross_traces.json").exists());
+
+        let _ = fs::remove_dir_all(&dir);
     }
 }

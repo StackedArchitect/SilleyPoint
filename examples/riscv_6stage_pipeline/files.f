@@ -1,0 +1,11 @@
+rtl/riscv_pkg.sv
+rtl/riscv_alu.sv
+rtl/riscv_decoder.sv
+rtl/riscv_regfile.sv
+rtl/riscv_forwarding_unit.sv
+rtl/riscv_hazard_unit.sv
+rtl/riscv_imem.sv
+rtl/riscv_dmem.sv
+rtl/riscv_core_6stage.sv
+rtl/riscv_soc_top.sv
+tb/tb_riscv_6stage.sv

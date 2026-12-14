@@ -399,10 +399,22 @@ pub fn rank_relevant_nets(
                 || ast_var.map(|v| v.is_port).unwrap_or(false)
                 || is_iface_scope;
 
+            let parsed_arr = crate::waveform::parse_indexed_array_element(&ws.scope_path, &ws.name);
+            let is_deep_array_tail = parsed_arr
+                .as_ref()
+                .map(|(_, arr_name, idx, _)| {
+                    *idx >= 32
+                        || (arr_name.contains("mem") || arr_name.contains("ram") || arr_name.contains("rom"))
+                })
+                .unwrap_or(false);
             let is_large_memory_elem = parent_array_var
-                .map(|v| v.is_memory)
-                .unwrap_or_else(|| ws.name.starts_with('[') && ws.scope_path.last().map(|s| s == "mem" || s.contains("ram")).unwrap_or(false));
-            let is_small_array_elem = ws.name.starts_with('[') && !is_large_memory_elem;
+                .map(|v| v.is_memory && (v.array_len > 64 || is_deep_array_tail))
+                .unwrap_or_else(|| {
+                    is_deep_array_tail
+                        || (ws.name.starts_with('[')
+                            && ws.scope_path.last().map(|s| s == "mem" || s.contains("ram")).unwrap_or(false))
+                });
+            let is_small_array_elem = parsed_arr.is_some() && !is_large_memory_elem;
 
             let dir = ast_var
                 .map(|v| match v.dir {
@@ -614,7 +626,7 @@ pub fn rank_relevant_nets(
     }
 
     // Cap list serialized over IPC while keeping all selected and highest-ranked items
-    const MAX_EXPORTED_NETS: usize = 1500;
+    const MAX_EXPORTED_NETS: usize = 5000;
     if ranked.len() > MAX_EXPORTED_NETS {
         ranked.truncate(MAX_EXPORTED_NETS);
     }

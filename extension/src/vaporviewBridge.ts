@@ -707,6 +707,51 @@ export async function addNetToVaporView(
   }
 }
 
+export async function addNetsBatchToVaporView(
+  waveformPath: string,
+  instancePaths: string[],
+  groupName?: string
+): Promise<number> {
+  const uniquePaths = Array.from(new Set(instancePaths.filter(Boolean))).slice(0, 128);
+  if (!fs.existsSync(waveformPath) || uniquePaths.length === 0) {
+    return 0;
+  }
+  const uri = vscode.Uri.file(waveformPath);
+  let endpoint: WcpEndpoint | undefined;
+  try {
+    endpoint = await vscode.commands.executeCommand<WcpEndpoint>("vaporview.wcp.openWaveform", uri);
+  } catch {
+    endpoint = undefined;
+  }
+  if (endpoint?.port) {
+    const client = new WcpClient();
+    try {
+      await client.connect(endpoint.host || "127.0.0.1", endpoint.port);
+      const addResp = await client.command("add_items", { items: uniquePaths }, 12000);
+      const ids = addResp.ids || [];
+      if (ids.length > 0) {
+        if (groupName) {
+          await client
+            .command("set_item_color", { id: ids[0], color: "blue" })
+            .catch(() => undefined);
+        }
+        await client.command("focus_item", { id: ids[0] }).catch(() => undefined);
+        return ids.length;
+      }
+    } catch {
+      // fall through to API command loop
+    } finally {
+      client.close();
+    }
+  }
+  let added = 0;
+  for (const p of uniquePaths.slice(0, 32)) {
+    const ok = await addNetToVaporView(waveformPath, p);
+    if (ok) added++;
+  }
+  return added;
+}
+
 export async function setVaporViewCursorTime(
   waveformPath: string,
   timeVal: number,

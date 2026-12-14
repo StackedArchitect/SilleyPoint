@@ -550,6 +550,8 @@ export class SchematicController {
   private minimapVpRect: SVGRectElement | null = null;
   private contextMenuEl: HTMLElement | null = null;
   private coneBannerEl: HTMLElement | null = null;
+  private lodIndicatorEl: HTMLElement | null = null;
+  private currentEdgeCount = 0;
 
   private currentScope: SchematicScope | null = null;
   private currentOptions: RenderOptions = {
@@ -698,6 +700,8 @@ export class SchematicController {
     this.viewportG = null;
     this.minimapContainer = null;
     this.minimapVpRect = null;
+    this.lodIndicatorEl = null;
+    this.currentEdgeCount = 0;
     this.hideContextMenu();
     this.container.innerHTML = `<div class="schematic-empty">${this.escapeHtml(message)}</div>`;
     this.callbacks.onConeChange?.(null);
@@ -1342,6 +1346,8 @@ export class SchematicController {
     this.minimapContainer = null;
     this.minimapVpRect = null;
     this.coneBannerEl = null;
+    this.lodIndicatorEl = null;
+    this.currentEdgeCount = edges.length;
 
     this.graphWidth = Math.max(200, layout.width || 600);
     this.graphHeight = Math.max(160, layout.height || 400);
@@ -1537,6 +1543,35 @@ export class SchematicController {
       this.mountConeBanner();
     }
     this.mountMinimap(palette);
+    this.mountLodIndicator();
+    this.updateLodState();
+  }
+
+  private mountLodIndicator(): void {
+    const el = document.createElement("div");
+    el.className = "schem-lod-badge";
+    el.style.display = "none";
+    this.container.appendChild(el);
+    this.lodIndicatorEl = el;
+  }
+
+  private updateLodState(): void {
+    if (!this.svg) return;
+    const denseEdges = this.currentEdgeCount > 180;
+    const zoomedOut = this.scale < 0.45;
+    const compact = denseEdges || zoomedOut;
+    this.svg.classList.toggle("is-lod-compact", compact);
+    this.svg.classList.toggle("is-lod-far", this.scale < 0.34);
+    if (this.lodIndicatorEl) {
+      if (compact) {
+        this.lodIndicatorEl.style.display = "inline-block";
+        this.lodIndicatorEl.textContent = denseEdges
+          ? `Compact LOD (${this.currentEdgeCount} wires — hover for labels)`
+          : `Zoom LOD (${Math.round(this.scale * 100)}% — hover for labels)`;
+      } else {
+        this.lodIndicatorEl.style.display = "none";
+      }
+    }
   }
 
   private buildDefs(palette: ThemePalette): SVGDefsElement {
@@ -2641,6 +2676,7 @@ export class SchematicController {
       "transform",
       `translate(${this.tx.toFixed(1)}, ${this.ty.toFixed(1)}) scale(${this.scale.toFixed(3)})`
     );
+    this.updateLodState();
     this.updateMinimapViewport();
   }
 

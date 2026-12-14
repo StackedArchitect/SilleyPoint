@@ -29,6 +29,7 @@ const IGNORED_DIRS = new Set([
 
 const RTL_EXTS = new Set([".v", ".sv"]);
 const HEADER_EXTS = new Set([".vh", ".svh"]);
+const DATA_EXTS = new Set([".hex", ".mem", ".bin", ".dat"]);
 
 interface CachedRtlFileEntry {
   sig: string;
@@ -40,7 +41,7 @@ interface CachedRtlFileEntry {
 }
 
 const rtlParseCache = new Map<string, CachedRtlFileEntry>();
-const MAX_PARSE_CACHE = 4000;
+const MAX_PARSE_CACHE = 8000;
 
 export function clearRtlParseCache(): void {
   rtlParseCache.clear();
@@ -64,7 +65,13 @@ function buildRtlMetaFromContent(
   const modules = parseRtlSource(content, filePath);
   const entry: CachedRtlFileEntry = { sig, pkgDecl, hasModule, hasInterface, imports, modules };
   if (sig) {
-    if (rtlParseCache.size >= MAX_PARSE_CACHE) rtlParseCache.clear();
+    if (rtlParseCache.size >= MAX_PARSE_CACHE) {
+      let evictCount = 1000;
+      for (const k of rtlParseCache.keys()) {
+        rtlParseCache.delete(k);
+        if (--evictCount <= 0) break;
+      }
+    }
     rtlParseCache.set(`${path.normalize(filePath)}|${definesKey}`, entry);
   }
   return entry;
@@ -337,6 +344,7 @@ export function scanWorkspaceDirectory(
 ): WorkspaceScanResult {
   const rtlFilesRaw: string[] = [];
   const headerFiles: string[] = [];
+  const dataFiles: string[] = [];
   const pythonFiles: string[] = [];
   const filelistFiles: string[] = [];
   const resolvedRoot = rootDir ? path.resolve(rootDir) : "";
@@ -369,6 +377,8 @@ export function scanWorkspaceDirectory(
           rtlFilesRaw.push(fullPath);
         } else if (HEADER_EXTS.has(ext)) {
           headerFiles.push(fullPath);
+        } else if (DATA_EXTS.has(ext)) {
+          dataFiles.push(fullPath);
         } else if (ext === ".py") {
           pythonFiles.push(fullPath);
         } else if (ext === ".f") {
@@ -387,6 +397,7 @@ export function scanWorkspaceDirectory(
       const ext = path.extname(fp).toLowerCase();
       if (RTL_EXTS.has(ext) && !rtlFilesRaw.includes(fp)) rtlFilesRaw.push(fp);
       else if (HEADER_EXTS.has(ext) && !headerFiles.includes(fp)) headerFiles.push(fp);
+      else if (DATA_EXTS.has(ext) && !dataFiles.includes(fp)) dataFiles.push(fp);
       else if (ext === ".py" && !pythonFiles.includes(fp)) pythonFiles.push(fp);
       else if (ext === ".f" && !filelistFiles.includes(fp)) filelistFiles.push(fp);
     }
@@ -395,6 +406,7 @@ export function scanWorkspaceDirectory(
   rtlFilesRaw.sort();
   const rtlFiles = orderSystemVerilogFiles(rtlFilesRaw, defines);
   headerFiles.sort();
+  dataFiles.sort();
   pythonFiles.sort();
   filelistFiles.sort();
 
@@ -414,6 +426,7 @@ export function scanWorkspaceDirectory(
     workspaceRoot: rootDir,
     rtlFiles,
     headerFiles,
+    dataFiles,
     pythonFiles,
     filelistFiles,
     modules,
@@ -429,6 +442,7 @@ export async function scanWorkspaceDirectoryAsync(
 ): Promise<WorkspaceScanResult> {
   const rtlFilesRaw: string[] = [];
   const headerFiles: string[] = [];
+  const dataFiles: string[] = [];
   const pythonFiles: string[] = [];
   const filelistFiles: string[] = [];
   const resolvedRoot = rootDir ? path.resolve(rootDir) : "";
@@ -456,6 +470,7 @@ export async function scanWorkspaceDirectoryAsync(
         const ext = path.extname(entry.name).toLowerCase();
         if (RTL_EXTS.has(ext)) rtlFilesRaw.push(fullPath);
         else if (HEADER_EXTS.has(ext)) headerFiles.push(fullPath);
+        else if (DATA_EXTS.has(ext)) dataFiles.push(fullPath);
         else if (ext === ".py") pythonFiles.push(fullPath);
         else if (ext === ".f") filelistFiles.push(fullPath);
       }
@@ -471,6 +486,7 @@ export async function scanWorkspaceDirectoryAsync(
       const ext = path.extname(fp).toLowerCase();
       if (RTL_EXTS.has(ext) && !rtlFilesRaw.includes(fp)) rtlFilesRaw.push(fp);
       else if (HEADER_EXTS.has(ext) && !headerFiles.includes(fp)) headerFiles.push(fp);
+      else if (DATA_EXTS.has(ext) && !dataFiles.includes(fp)) dataFiles.push(fp);
       else if (ext === ".py" && !pythonFiles.includes(fp)) pythonFiles.push(fp);
       else if (ext === ".f" && !filelistFiles.includes(fp)) filelistFiles.push(fp);
     }
@@ -478,12 +494,17 @@ export async function scanWorkspaceDirectoryAsync(
 
   rtlFilesRaw.sort();
   headerFiles.sort();
+  dataFiles.sort();
   pythonFiles.sort();
   filelistFiles.sort();
 
-  const metaEntries = await Promise.all(
-    rtlFilesRaw.map(async (fp) => getRtlFileMetaAsync(fp, defines))
-  );
+  const metaEntries: CachedRtlFileEntry[] = [];
+  const PARSE_CHUNK = 48;
+  for (let i = 0; i < rtlFilesRaw.length; i += PARSE_CHUNK) {
+    const slice = rtlFilesRaw.slice(i, i + PARSE_CHUNK);
+    const chunkRes = await Promise.all(slice.map((fp) => getRtlFileMetaAsync(fp, defines)));
+    metaEntries.push(...chunkRes);
+  }
   const items = rtlFilesRaw.map((fp, i) => ({ filePath: fp, entry: metaEntries[i] }));
   const rtlFiles = orderSystemVerilogFromEntries(items);
   const modulesByFile = new Map(items.map((it) => [it.filePath, it.entry.modules]));
@@ -495,6 +516,7 @@ export async function scanWorkspaceDirectoryAsync(
     workspaceRoot: rootDir,
     rtlFiles,
     headerFiles,
+    dataFiles,
     pythonFiles,
     filelistFiles,
     modules,
@@ -1484,6 +1506,7 @@ export function parsePythonTestFile(filePath: string): TestFileInfo {
 
 export interface ParsedFilelist {
   rtlFiles: string[];
+  dataFiles: string[];
   includeDirs: string[];
   libDirs: string[];
   libExts: string[];
@@ -1526,6 +1549,7 @@ export function parseFilelist(
 ): ParsedFilelist {
   const empty: ParsedFilelist = {
     rtlFiles: [],
+    dataFiles: [],
     includeDirs: [],
     libDirs: [],
     libExts: [],
@@ -1552,6 +1576,7 @@ export function parseFilelist(
   }
 
   const rtlFiles: string[] = [];
+  const dataFiles: string[] = [];
   const includeDirs: string[] = [];
   const libDirs: string[] = [];
   const libExts: string[] = [];
@@ -1561,8 +1586,19 @@ export function parseFilelist(
   const cleaned = stripVerilogCommentsPreserveLines(content);
   const tokens = tokenizeFilelist(cleaned);
 
-  const resolveEnvPath = (raw: string) =>
-    path.resolve(baseDir, raw.replace(/\$\{?([A-Za-z_]\w*)\}?/g, (_, v) => process.env[v] || ""));
+  const resolveEnvPath = (raw: string) => {
+    const expanded = raw
+      .replace(/\$\(([A-Za-z_]\w*)\)/g, (_, v) =>
+        process.env[v] || (v === "PWD" || v === "PROJ_ROOT" || v === "TOP_DIR" ? baseDir : "")
+      )
+      .replace(/\$\{([A-Za-z_]\w*)\}/g, (_, v) =>
+        process.env[v] || (v === "PWD" || v === "PROJ_ROOT" || v === "TOP_DIR" ? baseDir : "")
+      )
+      .replace(/\$([A-Za-z_]\w*)/g, (_, v) =>
+        process.env[v] || (v === "PWD" || v === "PROJ_ROOT" || v === "TOP_DIR" ? baseDir : "")
+      );
+    return path.resolve(baseDir, expanded);
+  };
 
   for (let i = 0; i < tokens.length; i++) {
     const tok = tokens[i];
@@ -1593,6 +1629,7 @@ export function parseFilelist(
     } else if ((tok === "-f" || tok === "-F") && i + 1 < tokens.length) {
       const nested = parseFilelist(resolveEnvPath(tokens[++i]), visited);
       rtlFiles.push(...nested.rtlFiles);
+      dataFiles.push(...nested.dataFiles);
       includeDirs.push(...nested.includeDirs);
       libDirs.push(...nested.libDirs);
       libExts.push(...nested.libExts);
@@ -1608,9 +1645,12 @@ export function parseFilelist(
         const fp = resolveEnvPath(tok);
         if (fs.existsSync(fp)) rtlFiles.push(fp);
         else warnings.push(`RTL file in .f does not exist: ${fp}`);
+      } else if (DATA_EXTS.has(ext)) {
+        const fp = resolveEnvPath(tok);
+        if (fs.existsSync(fp)) dataFiles.push(fp);
       }
     }
   }
 
-  return { rtlFiles, includeDirs, libDirs, libExts, defines, warnings };
+  return { rtlFiles, dataFiles, includeDirs, libDirs, libExts, defines, warnings };
 }

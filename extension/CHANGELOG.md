@@ -2,6 +2,12 @@
 
 All notable changes to **SilleyPoint** are documented in this file.
 
+## [0.5.0] - 2026-12-14
+
+- **Large-SoC Scaling & Engine Speedups (`verif-analyzer` `0.5.0`)**: Fixed sequential/reset `structural_edges` explosion, offloaded >40 `cross_traces` to lazy `cross_traces.json`, added deep-RAM (`>64` words) boundary sampling, raised caps (`5,000` nets / `10,000` `Ctrl+K` entries), compact JSON serialization (~6x smaller `analysis.json`), bounded async scanning & LRU parse cache, and `--threads N` Verilator support (`silleypoint.verilatorThreads`).
+- **Data Files (`$readmemh`), Plusargs & Trace-on-Fail Sweeps**: Stage `.hex`/`.mem`/`.bin`/`.dat` images via Setup **+ Data**, drag-and-drop, `.f` filelists (`$(VAR)`/`${VAR}` expansion), or `$readmemh` Quick-Fix; set runtime **Plusargs** in Setup; run ultra-fast **Trace failed cells only** (`silleypoint.traceOnFailOnly`) regressions.
+- **Schematic LOD, Pagination, Watch & Array Inspector**: Added zoom/edge-count Canvas LOD, paginated Nets (`silleypoint.maxRenderedSignals`), auto-collapsed deep Hierarchy Trees, **1-click `+ Wave Group`**, Live `@cursor` Watch strip, and **Register-File / Memory Array Inspector** (`x0`..`x31` ABI decoding), plus `examples/riscv_6stage_pipeline/` benchmark.
+
 ## [0.4.0] - 2026-12-13
 
 - **Multi-Run Regression Matrix & Merged Coverage**: Sweep cartesian `Testcases x -G Parameters x Seeds` matrices from Setup (reusing compiled Verilator binaries per parameter set), merge `coverage.dat` across cells (`verilator_coverage --write`), and load any cell's schematic & waveform with one click.

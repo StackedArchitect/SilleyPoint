@@ -254,6 +254,34 @@ export function validateProjectConfig(
     });
   }
 
+  // Check missing runtime data files (.hex / .mem / .bin) when RTL calls $readmemh/$readmemb
+  if ((config.dataFiles || []).length === 0 && activeCompileFiles.length > 0) {
+    let readmemRef: string | null = null;
+    for (const fp of activeCompileFiles) {
+      if (!fs.existsSync(fp)) continue;
+      try {
+        const txt = fs.readFileSync(fp, "utf-8");
+        const m = txt.match(/\$readmem[bh]\s*\(\s*"([^"]+)"/i);
+        if (m) {
+          readmemRef = `${m[1]} (in ${path.basename(fp)})`;
+          break;
+        }
+      } catch {
+        // ignore read error
+      }
+    }
+    if (readmemRef) {
+      issues.push({
+        id: "missing-data-files",
+        severity: "warning",
+        message: `RTL references runtime memory image ${readmemRef}, but no Data files are staged.`,
+        detail: "Upload or link .hex/.mem files under RTL & Data Files so Vtop can read them from sim_out/.",
+        quickFixId: "uploadDataFiles",
+        quickFixLabel: "+ Data (.hex/.mem)",
+      });
+    }
+  }
+
   // Check invalid includeDirs / libDirs
   const missingDirs = [...(config.includeDirs || []), ...(config.libDirs || [])].filter(
     (d) => d && !fs.existsSync(d)
@@ -473,6 +501,7 @@ export function loadProfileFile(profileDir: string): Partial<SimulationConfig> |
       rtlFiles: Array.isArray(raw.rtlFiles) ? raw.rtlFiles.map(resolveRel) : undefined,
       includeDirs: Array.isArray(raw.includeDirs) ? raw.includeDirs.map(resolveRel) : undefined,
       libDirs: Array.isArray(raw.libDirs) ? raw.libDirs.map(resolveRel) : undefined,
+      dataFiles: Array.isArray(raw.dataFiles) ? raw.dataFiles.map(resolveRel) : undefined,
       testFilePath: raw.testFilePath ? resolveRel(raw.testFilePath) : undefined,
     };
   } catch {
@@ -497,10 +526,13 @@ export function saveProfileFile(profileDir: string, config: SimulationConfig): s
     svTbTopModule: config.svTbTopModule,
     enableCoverage: config.enableCoverage,
     enableAssertions: config.enableAssertions,
+    verilatorThreads: config.verilatorThreads,
+    traceOnFailOnly: config.traceOnFailOnly,
     regressionSpec: config.regressionSpec,
     rtlFiles: config.rtlFiles.map(toRel),
     includeDirs: config.includeDirs.map(toRel),
     libDirs: (config.libDirs || []).map(toRel),
+    dataFiles: (config.dataFiles || []).map(toRel),
     libExts: config.libExts,
     defines: config.defines,
     parameters: config.parameters,
