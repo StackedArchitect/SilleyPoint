@@ -2,6 +2,13 @@
 
 All notable changes to **SilleyPoint** are documented in this file.
 
+## [0.6.0] - 2026-12-17
+
+- **Streamlined Studio UI**: Replaced stacked toolbar/stepper clutter with a sleek single-row Studio header, 2px progress bar, collapsible **Tools OK** health chip, segmented **`Auto | SV | Python`** runner switcher, separated **RTL Design** vs **Verification & Testbench** lists, and clean Build & Regression accordions.
+- **Rust Parallel Workspace Pre-Scan & AST Caching (`verif-analyzer 0.6.0`, `run_sim.py`)**: Added multi-threaded `--scan <DIR>` RTL/TB/filelist indexing (`scanner.rs`) and `.verif_elab_sig` caching to skip unchanged Verilator AST elaborations.
+- **Fixed Testbench Upload, Explorer Drag-Drop & Preset Isolation**: Scoped external/hidden/custom-TB files and saved configs cleanly per project preset, staged uploaded SV testbenches to `tb/` with automatic runner switching (including non-`tb_` custom module names), fixed `×` file unlinking across rescans, and added `vnd.code.uri-list` / `text/uri-list` VS Code Explorer drop support.
+- **Fixed Cold-WSL Doctor & Auto-Venv Re-exec**: Raised WSL probe timeouts with fast venv detection, stopped caching failed Doctor reports, added `_ensure_venv_python()` automatic venv re-execution in `run_sim.py`, fixed unclosed card HTML around Regression Sweep Matrix, and fixed Console structural-wrapper coverage pills (`Tgl %` / `N/A`).
+
 ## [0.5.0] - 2026-12-14
 
 - **Large-SoC Scaling & Engine Speedups (`verif-analyzer` `0.5.0`)**: Fixed sequential/reset `structural_edges` explosion, offloaded >40 `cross_traces` to lazy `cross_traces.json`, added deep-RAM (`>64` words) boundary sampling, raised caps (`5,000` nets / `10,000` `Ctrl+K` entries), compact JSON serialization (~6x smaller `analysis.json`), bounded async scanning & LRU parse cache, and `--threads N` Verilator support (`silleypoint.verilatorThreads`).

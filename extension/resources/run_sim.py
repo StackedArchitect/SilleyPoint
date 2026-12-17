@@ -946,6 +946,50 @@ def _export_verilator_ast(
     return 0
 
 
+def _elab_signature(cfg: dict, top_module: str, common_flags: list[str]) -> str:
+    ver_bin = str(cfg.get("verilator_bin", "verilator") or "verilator")
+    return f"{ver_bin}|{top_module}|{' '.join(common_flags)}|{compute_build_signature(cfg)}"
+
+
+def _ensure_venv_python(cfg: dict) -> None:
+    if os.environ.get("SP_AUTO_VENV_TRIED") == "1" or cfg.get("skip_auto_venv"):
+        return
+    if getattr(sys, "prefix", "") != getattr(sys, "base_prefix", ""):
+        return
+    cands: list[pathlib.Path] = []
+    cfg_py = str(cfg.get("python_bin", "") or "").strip()
+    if cfg_py and cfg_py not in ("python", "python3") and pathlib.Path(cfg_py).is_file():
+        cands.append(pathlib.Path(cfg_py))
+    proj_raw = str(cfg.get("project_dir") or cfg.get("cwd") or "").strip()
+    if proj_raw:
+        proj = pathlib.Path(proj_raw)
+        for sub in (".venv", "venv", ".verif_venv"):
+            cands.append(proj / sub / "bin" / "python")
+    venv_env = os.environ.get("VIRTUAL_ENV", "").strip()
+    if venv_env:
+        cands.append(pathlib.Path(venv_env) / "bin" / "python")
+    home = pathlib.Path.home()
+    for sub in ("verif_venv", ".venv", "venv"):
+        cands.append(home / sub / "bin" / "python")
+    for base in pathlib.Path("/home").glob("*"):
+        for sub in ("verif_venv", ".venv", "venv"):
+            cands.append(base / sub / "bin" / "python")
+    cur_abs = os.path.abspath(sys.executable)
+    for cand in cands:
+        if not cand.is_file() or not os.access(cand, os.X_OK):
+            continue
+        if os.path.abspath(str(cand)) == cur_abs:
+            return
+        vroot = cand.parent.parent
+        has_cocotb = (vroot / "bin" / "cocotb-config").is_file() or any(
+            (vroot / "lib").glob("python*/site-packages/cocotb/__init__.py")
+        )
+        if has_cocotb:
+            env = os.environ.copy()
+            env["SP_AUTO_VENV_TRIED"] = "1"
+            os.execve(str(cand), [str(cand), __file__, *sys.argv[1:]], env)
+
+
 def run_elaborate(cfg: dict) -> int:
     rtl_files: list[str] = cfg.get("rtl_files", [])
     top_module: str = cfg.get("top_module", "").strip()
@@ -966,24 +1010,47 @@ def run_elaborate(cfg: dict) -> int:
 
     tree_json = sim_build / "design.tree.json"
     meta_json = sim_build / "design.tree.meta.json"
+    elab_sig_file = sim_build / ".verif_elab_sig"
     verilator_bin = cfg.get("verilator_bin", "verilator") or "verilator"
     common_flags = build_common_verilator_flags(cfg)
     base_env = os.environ.copy()
+    elab_sig = _elab_signature(cfg, top_module, common_flags)
 
-    emit_stage("elaborating", "Verilator quick lint & AST elaboration")
-    rc = _export_verilator_ast(
-        verilator_bin,
-        top_module,
-        common_flags,
-        rtl_files,
-        tree_json,
-        meta_json,
-        sim_build,
-        out_dir,
-        base_env,
-    )
-    if tree_json.exists() and meta_json.exists():
+    cached_ok = False
+    if tree_json.exists() and meta_json.exists() and elab_sig_file.exists():
+        try:
+            if elab_sig_file.read_text(encoding="utf-8").strip() == elab_sig:
+                cached_ok = True
+        except OSError:
+            cached_ok = False
+
+    rc = 0
+    if cached_ok:
+        emit_stage("elaborating", "Cached AST JSON verified — skipping unchanged Verilator lint")
+    else:
+        emit_stage("elaborating", "Verilator quick lint & AST elaboration")
+        rc = _export_verilator_ast(
+            verilator_bin,
+            top_module,
+            common_flags,
+            rtl_files,
+            tree_json,
+            meta_json,
+            sim_build,
+            out_dir,
+            base_env,
+        )
+        if rc == 0 and tree_json.exists() and meta_json.exists():
+            try:
+                elab_sig_file.write_text(elab_sig, encoding="utf-8")
+            except OSError:
+                pass
+    analysis_json = out_dir / "analysis.json"
+    need_analyze = not cached_ok or not analysis_json.exists()
+    if need_analyze and tree_json.exists() and meta_json.exists():
         run_verif_analyzer(cfg, out_dir, tree_json, meta_json, None, base_env)
+    elif analysis_json.exists():
+        print(f"[ANALYSIS] {analysis_json}", flush=True)
     if rc != 0:
         print(f"[ERROR] Verilator elaborate/lint reported errors (exit {rc}).", flush=True)
         return rc
@@ -1201,6 +1268,8 @@ def main() -> int:
         print(f"[ERROR] Failed to read run config JSON: {exc}", flush=True)
         return 2
 
+    _ensure_venv_python(cfg)
+
     mode = str(cfg.get("mode", "sim")).lower()
     if mode == "doctor":
         return run_doctor(cfg)
@@ -1389,23 +1458,41 @@ def main() -> int:
                 print(f"[ERROR] Verilator failed with exit code {rc}.", flush=True)
                 return rc
 
-            emit_stage("elaborating", "Extracting elaborated netlist AST for schematic")
-            j_rc = _export_verilator_ast(
-                verilator_bin,
-                compile_top,
-                common_flags,
-                rtl_files,
-                tree_json,
-                meta_json,
-                sim_build,
-                out_dir,
-                base_env,
-            )
-            if j_rc != 0:
-                print(
-                    f"[WARNING] Verilator AST export exited with {j_rc}; schematic detail may be limited.",
-                    flush=True,
+            elab_sig_file = sim_build / ".verif_elab_sig"
+            elab_sig = _elab_signature(cfg, compile_top, common_flags)
+            elab_cached = False
+            if tree_json.exists() and meta_json.exists() and elab_sig_file.exists():
+                try:
+                    if elab_sig_file.read_text(encoding="utf-8").strip() == elab_sig:
+                        elab_cached = True
+                except OSError:
+                    elab_cached = False
+
+            if elab_cached:
+                emit_stage("elaborating", "Reusing cached AST JSON for schematic")
+            else:
+                emit_stage("elaborating", "Extracting elaborated netlist AST for schematic")
+                j_rc = _export_verilator_ast(
+                    verilator_bin,
+                    compile_top,
+                    common_flags,
+                    rtl_files,
+                    tree_json,
+                    meta_json,
+                    sim_build,
+                    out_dir,
+                    base_env,
                 )
+                if j_rc != 0:
+                    print(
+                        f"[WARNING] Verilator AST export exited with {j_rc}; schematic detail may be limited.",
+                        flush=True,
+                    )
+                elif tree_json.exists() and meta_json.exists():
+                    try:
+                        elab_sig_file.write_text(elab_sig, encoding="utf-8")
+                    except OSError:
+                        pass
 
             ccache_bin = shutil.which("ccache")
             jobs = max(2, min(os.cpu_count() or 2, 16))

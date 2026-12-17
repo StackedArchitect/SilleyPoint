@@ -117,10 +117,10 @@ export function spawnWslOrLocal(
 const wslHomeCache = new Map<string, string>();
 const pythonExeCache = new Map<string, string>();
 
-function execCaptureAsync(
+export function execCaptureAsync(
   cmd: string,
   args: string[],
-  timeoutMs = 5000
+  timeoutMs = 20000
 ): Promise<{ code: number; stdout: string }> {
   return new Promise((resolve) => {
     let stdout = "";
@@ -230,6 +230,10 @@ export async function resolveWslPythonAndHomeAsync(
     'for py in "${cands[@]}"; do',
     '  if [ -n "$py" ] && [ -x "$py" ]; then',
     '    [ -z "$fallback" ] && fallback="$py"',
+    '    vroot="$(dirname "$(dirname "$py")")"',
+    '    if ls "$vroot"/lib/python*/site-packages/cocotb/__init__.py >/dev/null 2>&1 || [ -x "$vroot/bin/cocotb-config" ]; then',
+    '      found="$py"; break',
+    '    fi',
     '    if "$py" -c "import cocotb" >/dev/null 2>&1; then',
     '      found="$py"; break',
     '    fi',
@@ -241,8 +245,8 @@ export async function resolveWslPythonAndHomeAsync(
     .join("\n");
 
   const res = isWindowsHost()
-    ? await execCaptureAsync("wsl.exe", ["-d", distro, "-e", "bash", "-c", probeScript], 6000)
-    : await execCaptureAsync("bash", ["-c", probeScript], 4000);
+    ? await execCaptureAsync("wsl.exe", ["-d", distro, "-e", "bash", "-c", probeScript], 25000)
+    : await execCaptureAsync("bash", ["-c", probeScript], 8000);
 
   let homeDir = isWindowsHost() ? "/tmp" : process.env.HOME || "/tmp";
   let pythonExe = "";
@@ -258,7 +262,7 @@ export async function resolveWslPythonAndHomeAsync(
     }
   }
   const finalPy = pythonExe || "python3";
-  if (pythonExe) {
+  if (pythonExe && pythonExe !== "python3") {
     pythonExeCache.set(cacheKey, finalPy);
   }
   return { pythonExe: finalPy, homeDir };

@@ -1,8 +1,8 @@
 [package]
 name = "verif-analyzer"
-version = "0.5.0"
+version = "0.6.0"
 edition = "2021"
-description = "Fast Verilator JSON AST schematic extractor and wellen FST/VCD signal-relevance analyzer"
+description = "Fast parallel SV/Verilog workspace indexer, Verilator JSON AST schematic extractor, and wellen FST/VCD signal-relevance analyzer"
 
 [dependencies]
 clap = { version = "4.6", features = ["derive"] }

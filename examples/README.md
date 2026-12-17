@@ -59,8 +59,8 @@ Built to validate and benchmark **SilleyPoint v0.5** scaling and verification er
   - `rtl/riscv_regfile.sv`, `riscv_imem.sv`, `riscv_dmem.sv`, `riscv_decoder.sv`, `riscv_alu.sv` — 32×32 RV32I register file (live-inspectable via **Arrays**) and `$readmemh("mem/hazard_suite.hex")` instruction ROM staged automatically via `"dataFiles"`
   - `mem/hazard_suite.hex` — self-checking RV32I program verifying RAW/forwarding chains, load-use bubbles, branches, `JAL`, stores/loads, and `0xCAFEEBEF`/`0xCAFEBEEF` signature writes
 
-## Running the Examples
+## Running the Examples (`v0.6.0` Streamlined Studio)
 
-1. Open `SilleyPoint/examples/` in VS Code (or click **Load Demo** right inside the SilleyPoint Setup panel).
-2. Switch between `sample_axi_router`, `sample_fifo_uvm`, `complex_soc_switch`, `sample_sv_tb`, and `riscv_6stage_pipeline` using the **Project Profile** selector.
-3. Click **Elaborate & Lint** to inspect the schematic immediately, or **Run Simulation** to run `cocotb`, `pyuvm`, or `verilator --binary`, overlay toggle/coverage metrics, and open VaporView.
+1. Open `SilleyPoint/examples/` in VS Code (or drop any of the example folders directly onto the **RTL Design** dropzone).
+2. Switch cleanly between `sample_axi_router`, `sample_fifo_uvm`, `complex_soc_switch`, `sample_sv_tb`, and `riscv_6stage_pipeline` using the top **Project Profile** bar—each profile maintains isolated RTL files, Top Module, and SV/Python testbench selections.
+3. Toggle between **SV (`verilator --binary`)** and **Python (`cocotb` / `pyuvm`)** using the segmented switcher inside **Verification & Testbench** (`riscv_6stage_pipeline` includes both!), click **Elaborate** (`☑`) for sub-second AST schematic inspection, or click **Run** to execute verification and populate VaporView.

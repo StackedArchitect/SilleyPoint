@@ -2,6 +2,24 @@
 
 All notable changes to **SilleyPoint** are documented in this file.
 
+## [0.6.0] - 2026-12-17
+
+Reliability, speed, and UX overhaul featuring the **Streamlined Studio UI**, **Rust Parallel Workspace Pre-Scan**, **Strict Per-Preset Isolation**, **Seamless SV/Python Testbench Upload & Drag-Drop**, and **Cold-WSL Auto-Venv Doctor Fixes**.
+
+### Added
+- **Rust Parallel Workspace Pre-Scan (`verif-analyzer` `0.6.0`, `scanner.rs`)**: Added `--scan <DIR>` (with `--extra-file` and `--defines`) using `rayon` to traverse and parse `.sv`, `.v`, `.svh`, `.vh`, `.f`/`.vc` filelists, `.hex`/`.mem` data files, and Python `cocotb`/`pyuvm` testbenches in parallel (~80–145ms across multi-project trees), bridged into `WorkspaceScanResult` via `rustScanToWorkspaceResult` and `runRustWorkspaceScanAsync`.
+- **AST Elaboration Signature Caching (`run_sim.py`)**: Added `.verif_elab_sig` checks in `run_elaborate()` and `need_build` to reuse unchanged `design.tree.json` + `analysis.json` caches instantaneously on repeat Elaborate/Run cycles.
+- **Streamlined Studio UI (`viewProvider.ts`, `webview.js`, `webview.css`)**:
+  - Replaced stacked header chrome (`tooltipBar` + 6-box `pipelineStepper`) with a sleek single-row toolbar, inline **Tools OK** health chip, 2px progress bar, and crisp underline tabs.
+  - Added segmented **`Auto | SV | Python`** switcher showing only the active flow's testbench controls (`#svTbSection` vs `#pyTbSection`), separated SV TB files (`#svTbFileList`) cleanly from **RTL Design**, collapsed advanced build & regression settings into accordions, and added **Run as SV Testbench Top** to the Hierarchy Tree context menu.
+- **Test Coverage (`extension/test/v06_suite.test.ts` + Rust tests)**: Added `scanner.rs` multi-module/TB/filelist unit tests and `v06_suite.test.ts` checks for Rust scan conversion, `.vc` filelist scanning, dual-flow switching, and balanced Studio HTML structure, plus refreshed all README screenshots in `docs/images/`.
+
+### Fixed
+- **Cold-WSL Python / Health Doctor Failure**: Increased cold-boot WSL probe timeouts (`25s` / `20s`) in `wslBridge.ts` with fast `site-packages/cocotb` venv checks, prevented `globalState` from caching unhealthy Doctor failures, and added `_ensure_venv_python()` in `run_sim.py` (comparing `os.path.abspath` rather than symlink `realpath`) so bare `/usr/bin/python3` invocations automatically re-exec inside `~/verif_venv` / `.venv`.
+- **Cross-Project State Bleed & File Removal**: Isolated `externalFilesByPreset`, `hiddenFilesByPreset`, `customTbFilesByPreset`, and `presetConfigs` per preset cleanly inside `viewProvider.ts`, reset `svTbTopModule` / `testFilePath` / `analysis` across profile switches, and persisted `×` file removals across rescans until **Reset**.
+- **Testbench Upload & Explorer Drag-and-Drop**: Fixed `importLocalFiles` / `uploadTestbenchesFromPc` / `browseTestbench` to stage SV testbenches into `tb/`, track custom SV TB modules without requiring a `tb_` filename prefix, auto-switch `simMode` cleanly on `.py` or `.sv` upload, and support `application/vnd.code.uri-list` / `text/uri-list` drops from VS Code Explorer alongside file payloads.
+- **UI HTML & Coverage Display Bugs**: Closed the unclosed `<div class="card">` before `regressionSetupCard` in `viewProvider.ts`, and fixed Console per-file coverage pills using `line_hits.length + line_misses.length` (`Tgl N%` / `N/A` for zero-line structural wrappers instead of contradictory `0%` + `100% lines covered`).
+
 ## [0.5.0] - 2026-12-14
 
 Large-scale engine scaling (targeting 50k–100k+ signals & multi-hundred-scope SoCs) and verification-engineer productivity upgrades, validated end to end against a new 6-stage pipelined RV32I processor benchmark.

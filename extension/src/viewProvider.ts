@@ -25,6 +25,7 @@ import {
   loadAnalysisJsonAsync,
   loadCrossTracesAsync,
   loadScopeJson,
+  runRustWorkspaceScanAsync,
   SimulationRunner,
 } from "./simRunner";
 import { generateStarterTestbench } from "./tbGenerator";
@@ -62,11 +63,15 @@ const CONFIG_STATE_KEY = "silleypoint.projectConfig";
 const HISTORY_STATE_KEY = "silleypoint.runHistory";
 const PRESET_STATE_KEY = "silleypoint.activePresetId";
 const EXTERNAL_FILES_STATE_KEY = "silleypoint.externalFiles";
+const EXTERNAL_FILES_BY_PRESET_KEY = "silleypoint.externalFilesByPreset";
+const HIDDEN_FILES_BY_PRESET_KEY = "silleypoint.hiddenFilesByPreset";
+const CUSTOM_TB_FILES_BY_PRESET_KEY = "silleypoint.customTbFilesByPreset";
+const PRESET_CONFIGS_KEY = "silleypoint.presetConfigs";
 const WATCHLIST_STATE_KEY = "silleypoint.pinnedWatchlist";
 const DOCTOR_CACHE_STATE_KEY = "silleypoint.cachedDoctorReport";
 const DOCTOR_CACHE_TTL_MS = 24 * 60 * 60 * 1000;
 const STATE_SCHEMA_KEY = "silleypoint.stateSchemaVersion";
-const CURRENT_STATE_SCHEMA = 2;
+const CURRENT_STATE_SCHEMA = 3;
 
 export class SilleyPointController implements vscode.WebviewViewProvider, vscode.Disposable {
   public static readonly viewType = "silleypoint.panel";
@@ -129,6 +134,10 @@ export class SilleyPointController implements vscode.WebviewViewProvider, vscode
   private readonly gutterManager: CoverageGutterManager;
   private regressionSummary: RegressionSummary | null = null;
   private pinnedBaselineLabel = "";
+  private externalFilesByPreset: Record<string, string[]> = {};
+  private hiddenFilesByPreset: Record<string, string[]> = {};
+  private customTbFilesByPreset: Record<string, string[]> = {};
+  private presetConfigs: Record<string, Partial<SimulationConfig>> = {};
 
   constructor(private readonly context: vscode.ExtensionContext) {
     this.runner = new SimulationRunner(context.extensionPath);
@@ -176,24 +185,52 @@ export class SilleyPointController implements vscode.WebviewViewProvider, vscode
     if (prevSchema < CURRENT_STATE_SCHEMA) {
       void context.workspaceState.update(CONFIG_STATE_KEY, undefined);
       void context.workspaceState.update(PRESET_STATE_KEY, undefined);
+      void context.workspaceState.update(EXTERNAL_FILES_STATE_KEY, undefined);
+      void context.workspaceState.update(EXTERNAL_FILES_BY_PRESET_KEY, undefined);
+      void context.workspaceState.update(HIDDEN_FILES_BY_PRESET_KEY, undefined);
+      void context.workspaceState.update(CUSTOM_TB_FILES_BY_PRESET_KEY, undefined);
+      void context.workspaceState.update(PRESET_CONFIGS_KEY, undefined);
       void context.workspaceState.update(STATE_SCHEMA_KEY, CURRENT_STATE_SCHEMA);
+      void context.globalState.update(DOCTOR_CACHE_STATE_KEY, undefined);
     } else {
       const savedCfg = context.workspaceState.get<Partial<SimulationConfig>>(CONFIG_STATE_KEY);
       if (savedCfg) {
         this.applySanitizedConfig(savedCfg, false);
       }
       this.activePresetId = context.workspaceState.get<string>(PRESET_STATE_KEY, "");
+      this.externalFilesByPreset = context.workspaceState.get<Record<string, string[]>>(
+        EXTERNAL_FILES_BY_PRESET_KEY,
+        {}
+      );
+      this.hiddenFilesByPreset = context.workspaceState.get<Record<string, string[]>>(
+        HIDDEN_FILES_BY_PRESET_KEY,
+        {}
+      );
+      this.customTbFilesByPreset = context.workspaceState.get<Record<string, string[]>>(
+        CUSTOM_TB_FILES_BY_PRESET_KEY,
+        {}
+      );
+      this.presetConfigs = context.workspaceState.get<Record<string, Partial<SimulationConfig>>>(
+        PRESET_CONFIGS_KEY,
+        {}
+      );
     }
     this.history = context.workspaceState.get<RunHistoryEntry[]>(HISTORY_STATE_KEY, []);
-    this.externalFiles = context.workspaceState
-      .get<string[]>(EXTERNAL_FILES_STATE_KEY, [])
-      .filter((f) => typeof f === "string");
+    this.externalFiles = this.getExternalFiles();
     this.pinnedWatchlist = context.workspaceState
       .get<string[]>(WATCHLIST_STATE_KEY, [])
       .filter((s) => typeof s === "string" && s.length > 0);
 
     const cachedDoctor = context.globalState.get<{ ts: number; report: DoctorReport }>(DOCTOR_CACHE_STATE_KEY);
-    if (cachedDoctor?.report && Date.now() - cachedDoctor.ts < DOCTOR_CACHE_TTL_MS) {
+    if (
+      cachedDoctor?.report &&
+      cachedDoctor.report.verilator_ok &&
+      cachedDoctor.report.analyzer_ok &&
+      cachedDoctor.report.cocotb_ok &&
+      cachedDoctor.report.pyuvm_ok &&
+      cachedDoctor.report.libpython_ok &&
+      Date.now() - cachedDoctor.ts < DOCTOR_CACHE_TTL_MS
+    ) {
       this.doctorReport = cachedDoctor.report;
     }
 
@@ -343,6 +380,8 @@ export class SilleyPointController implements vscode.WebviewViewProvider, vscode
       cached.report.verilator_ok &&
       cached.report.analyzer_ok &&
       cached.report.cocotb_ok &&
+      cached.report.pyuvm_ok &&
+      cached.report.libpython_ok &&
       Date.now() - cached.ts < DOCTOR_CACHE_TTL_MS
     ) {
       return;
@@ -628,6 +667,99 @@ export class SilleyPointController implements vscode.WebviewViewProvider, vscode
     };
   }
 
+  private normPathKey(fp: string): string {
+    return fp ? path.normalize(path.resolve(fp)).toLowerCase() : "";
+  }
+
+  private getPresetKey(presetId = this.activePresetId): string {
+    return presetId || "__root__";
+  }
+
+  private getExternalFiles(presetId = this.activePresetId): string[] {
+    const key = this.getPresetKey(presetId);
+    const list = this.externalFilesByPreset[key] || [];
+    return list.filter((f) => typeof f === "string" && f.length > 0);
+  }
+
+  private setExternalFiles(files: string[], presetId = this.activePresetId): void {
+    const key = this.getPresetKey(presetId);
+    const dedup = Array.from(new Set(files.filter((f) => typeof f === "string" && f.length > 0)));
+    this.externalFilesByPreset[key] = dedup;
+    if (key === this.getPresetKey()) {
+      this.externalFiles = dedup;
+    }
+    void this.context.workspaceState.update(EXTERNAL_FILES_BY_PRESET_KEY, this.externalFilesByPreset);
+  }
+
+  private addExternalFile(fp: string): void {
+    this.removeHiddenFile(fp);
+    const cur = this.getExternalFiles();
+    const norm = this.normPathKey(fp);
+    if (!cur.some((x) => this.normPathKey(x) === norm)) {
+      this.setExternalFiles([...cur, fp]);
+    }
+  }
+
+  private getHiddenFilesSet(presetId = this.activePresetId): Set<string> {
+    const key = this.getPresetKey(presetId);
+    return new Set((this.hiddenFilesByPreset[key] || []).map((f) => this.normPathKey(f)));
+  }
+
+  private addHiddenFile(fp: string): void {
+    const key = this.getPresetKey();
+    const norm = this.normPathKey(fp);
+    const cur = this.hiddenFilesByPreset[key] || [];
+    if (!cur.some((x) => this.normPathKey(x) === norm)) {
+      this.hiddenFilesByPreset[key] = [...cur, fp];
+      void this.context.workspaceState.update(HIDDEN_FILES_BY_PRESET_KEY, this.hiddenFilesByPreset);
+    }
+  }
+
+  private removeHiddenFile(fp: string): void {
+    const key = this.getPresetKey();
+    const norm = this.normPathKey(fp);
+    const cur = this.hiddenFilesByPreset[key] || [];
+    const next = cur.filter((x) => this.normPathKey(x) !== norm);
+    if (next.length !== cur.length) {
+      this.hiddenFilesByPreset[key] = next;
+      void this.context.workspaceState.update(HIDDEN_FILES_BY_PRESET_KEY, this.hiddenFilesByPreset);
+    }
+  }
+
+  private getCustomTbFilesSet(presetId = this.activePresetId): Set<string> {
+    const key = this.getPresetKey(presetId);
+    return new Set((this.customTbFilesByPreset[key] || []).map((f) => this.normPathKey(f)));
+  }
+
+  private addCustomTbFile(fp: string): void {
+    const key = this.getPresetKey();
+    const norm = this.normPathKey(fp);
+    const cur = this.customTbFilesByPreset[key] || [];
+    if (!cur.some((x) => this.normPathKey(x) === norm)) {
+      this.customTbFilesByPreset[key] = [...cur, fp];
+      void this.context.workspaceState.update(CUSTOM_TB_FILES_BY_PRESET_KEY, this.customTbFilesByPreset);
+    }
+  }
+
+  private saveCurrentPresetSnapshot(): void {
+    const key = this.getPresetKey();
+    this.presetConfigs[key] = {
+      rtlFiles: [...(this.config.rtlFiles || [])],
+      includeDirs: [...(this.config.includeDirs || [])],
+      libDirs: [...(this.config.libDirs || [])],
+      defines: [...(this.config.defines || [])],
+      parameters: [...(this.config.parameters || [])],
+      dataFiles: [...(this.config.dataFiles || [])],
+      topModule: this.config.topModule,
+      topModuleAuto: this.config.topModuleAuto,
+      simMode: this.config.simMode,
+      svTbTopModule: this.config.svTbTopModule,
+      testFilePath: this.config.testFilePath,
+      testcase: this.config.testcase,
+    };
+    void this.context.workspaceState.update(PRESET_CONFIGS_KEY, this.presetConfigs);
+  }
+
   public refreshWorkspaceScan(): void {
     void this.refreshWorkspaceScanAsync();
   }
@@ -639,11 +771,24 @@ export class SilleyPointController implements vscode.WebviewViewProvider, vscode
     }
     const runPass = async () => {
       const wsRoot = this.getWorkspaceRoot();
-      const globalScan = await scanWorkspaceDirectoryAsync(
-        wsRoot,
-        this.externalFiles,
-        this.config.defines || []
-      );
+      const presetExternal = this.getExternalFiles();
+      this.externalFiles = presetExternal;
+      const defs = this.config.defines || [];
+
+      let globalScan: WorkspaceScanResult | null = null;
+      if (!isWindowsHost() && wsRoot) {
+        globalScan = await runRustWorkspaceScanAsync(this.context.extensionPath, wsRoot, presetExternal, defs);
+      }
+      if (!globalScan) {
+        globalScan = await scanWorkspaceDirectoryAsync(wsRoot, presetExternal, defs);
+        // For larger Windows workspaces, automatically leverage Rust parallel scanner if built
+        if (globalScan.rtlFiles.length >= 40 && wsRoot) {
+          const rustFast = await runRustWorkspaceScanAsync(this.context.extensionPath, wsRoot, presetExternal, defs);
+          if (rustFast && rustFast.rtlFiles.length >= globalScan.rtlFiles.length) {
+            globalScan = rustFast;
+          }
+        }
+      }
 
       if (globalScan.presets.length > 0) {
         if (!this.activePresetId || !globalScan.presets.some((p) => p.id === this.activePresetId)) {
@@ -657,6 +802,11 @@ export class SilleyPointController implements vscode.WebviewViewProvider, vscode
 
       const activePreset = globalScan.presets.find((p) => p.id === this.activePresetId);
       const effectiveRoot = activePreset ? activePreset.rootDir : wsRoot;
+      const activeExternal = this.getExternalFiles();
+      this.externalFiles = activeExternal;
+      const hiddenSet = this.getHiddenFilesSet();
+      const customTbSet = this.getCustomTbFilesSet();
+
       let scopedScan: WorkspaceScanResult;
       if (
         activePreset &&
@@ -664,16 +814,17 @@ export class SilleyPointController implements vscode.WebviewViewProvider, vscode
         path.resolve(effectiveRoot) !== path.resolve(wsRoot)
       ) {
         const prefixNorm = path.normalize(path.resolve(effectiveRoot)).toLowerCase() + path.sep;
-        const extSet = new Set(this.externalFiles.map((f) => path.normalize(f).toLowerCase()));
+        const extSet = new Set(activeExternal.map((f) => this.normPathKey(f)));
         const inScope = (fp: string) => {
-          const n = path.normalize(path.resolve(fp)).toLowerCase();
-          return n.startsWith(prefixNorm) || extSet.has(n);
+          const n = this.normPathKey(fp);
+          return !hiddenSet.has(n) && (n.startsWith(prefixNorm) || extSet.has(n));
         };
         if (prefixNorm.startsWith(path.normalize(path.resolve(wsRoot)).toLowerCase() + path.sep)) {
           scopedScan = {
             workspaceRoot: effectiveRoot,
             rtlFiles: globalScan.rtlFiles.filter(inScope),
             headerFiles: globalScan.headerFiles.filter(inScope),
+            dataFiles: (globalScan.dataFiles || []).filter(inScope),
             pythonFiles: globalScan.pythonFiles.filter(inScope),
             filelistFiles: globalScan.filelistFiles.filter(inScope),
             modules: globalScan.modules.filter((m) => inScope(m.filePath)),
@@ -681,24 +832,62 @@ export class SilleyPointController implements vscode.WebviewViewProvider, vscode
             presets: globalScan.presets,
           };
         } else {
-          scopedScan = await scanWorkspaceDirectoryAsync(effectiveRoot, this.externalFiles, this.config.defines || []);
+          scopedScan = await scanWorkspaceDirectoryAsync(effectiveRoot, activeExternal, defs);
         }
       } else {
         scopedScan = globalScan;
       }
 
-      const existingRtl = (this.config.rtlFiles || []).filter((f) => fs.existsSync(f));
+      // Enforce hidden-file exclusions and custom SV TB overrides uniformly
+      scopedScan = {
+        ...scopedScan,
+        rtlFiles: scopedScan.rtlFiles.filter((f) => !hiddenSet.has(this.normPathKey(f))),
+        headerFiles: scopedScan.headerFiles.filter((f) => !hiddenSet.has(this.normPathKey(f))),
+        dataFiles: (scopedScan.dataFiles || []).filter((f) => !hiddenSet.has(this.normPathKey(f))),
+        pythonFiles: scopedScan.pythonFiles.filter((f) => !hiddenSet.has(this.normPathKey(f))),
+        filelistFiles: scopedScan.filelistFiles.filter((f) => !hiddenSet.has(this.normPathKey(f))),
+        modules: scopedScan.modules
+          .filter((m) => !hiddenSet.has(this.normPathKey(m.filePath)))
+          .map((m) => ({ ...m })),
+        testFiles: scopedScan.testFiles.filter((t) => !hiddenSet.has(this.normPathKey(t.filePath))),
+      };
+
+      for (const tbNorm of customTbSet) {
+        const modsInFile = scopedScan.modules.filter(
+          (m) => this.normPathKey(m.filePath) === tbNorm && m.kind !== "package" && m.kind !== "interface"
+        );
+        if (modsInFile.length > 0 && !modsInFile.some((m) => m.isTestbench)) {
+          modsInFile[modsInFile.length - 1].isTestbench = true;
+        }
+      }
+
+      // Filter current rtlFiles to exclude hidden or foreign-preset files
+      const allowedScopeSet = new Set(
+        [...scopedScan.rtlFiles, ...activeExternal].map((f) => this.normPathKey(f))
+      );
+      const isIsolatedPreset = Boolean(activePreset && activePreset.id !== "__root__");
+      this.config.rtlFiles = (this.config.rtlFiles || []).filter((f) => {
+        if (!f || !fs.existsSync(f)) return false;
+        const n = this.normPathKey(f);
+        if (hiddenSet.has(n)) return false;
+        return !isIsolatedPreset || allowedScopeSet.has(n);
+      });
+
+      const existingRtl = this.config.rtlFiles;
       if (existingRtl.length === 0 && !this.userClearedRtl) {
         const profile = effectiveRoot ? loadProfileFile(effectiveRoot) : null;
         if (profile) {
           this.applySanitizedConfig(profile, false);
         } else if (activePreset?.filelistPath) {
           const parsed = parseFilelist(activePreset.filelistPath);
-          this.config.rtlFiles = orderSystemVerilogFiles(parsed.rtlFiles, parsed.defines);
+          this.config.rtlFiles = orderSystemVerilogFiles(
+            parsed.rtlFiles.filter((f) => !hiddenSet.has(this.normPathKey(f))),
+            parsed.defines
+          );
           this.config.includeDirs = parsed.includeDirs;
           this.config.libDirs = parsed.libDirs;
           this.config.defines = parsed.defines;
-          this.config.dataFiles = parsed.dataFiles || [];
+          this.config.dataFiles = (parsed.dataFiles || []).filter((f) => !hiddenSet.has(this.normPathKey(f)));
           this.config.topModuleAuto = true;
         } else {
           this.config.rtlFiles = [...scopedScan.rtlFiles];
@@ -706,11 +895,17 @@ export class SilleyPointController implements vscode.WebviewViewProvider, vscode
       }
 
       if ((this.config.defines || []).length > 0 && activePreset?.filelistPath) {
-        scopedScan = await scanWorkspaceDirectoryAsync(
+        const rescanWithDefs = await scanWorkspaceDirectoryAsync(
           effectiveRoot,
-          this.externalFiles,
+          activeExternal,
           this.config.defines || []
         );
+        scopedScan = {
+          ...rescanWithDefs,
+          rtlFiles: rescanWithDefs.rtlFiles.filter((f) => !hiddenSet.has(this.normPathKey(f))),
+          modules: rescanWithDefs.modules.filter((m) => !hiddenSet.has(this.normPathKey(m.filePath))),
+          testFiles: rescanWithDefs.testFiles.filter((t) => !hiddenSet.has(this.normPathKey(t.filePath))),
+        };
       }
 
       this.scanResult = {
@@ -729,18 +924,33 @@ export class SilleyPointController implements vscode.WebviewViewProvider, vscode
 
       this.syncCheckedModulesAndTop();
 
-      if (!this.config.testFilePath || !fs.existsSync(this.config.testFilePath)) {
+      // Strictly keep svTbTopModule within active preset modules
+      if (this.config.svTbTopModule) {
+        const validSvTb = this.scanResult.modules.some(
+          (m) => m.kind !== "package" && m.name === this.config.svTbTopModule
+        );
+        if (!validSvTb) {
+          this.config.svTbTopModule = "";
+        }
+      }
+
+      // Strictly keep testFilePath within current preset's discovered testFiles
+      const validPyTests = this.scanResult.testFiles;
+      const curPyNorm = this.normPathKey(this.config.testFilePath);
+      const curPyValid = Boolean(
+        curPyNorm &&
+          fs.existsSync(this.config.testFilePath) &&
+          validPyTests.some((t) => this.normPathKey(t.filePath) === curPyNorm)
+      );
+      if (!curPyValid) {
         const topName = this.config.topModule;
         const topMatched = topName
-          ? this.scanResult.testFiles.find(
-              (t) => t.moduleName.toLowerCase() === `test_${topName}`.toLowerCase()
-            )
+          ? validPyTests.find((t) => t.moduleName.toLowerCase() === `test_${topName}`.toLowerCase())
           : undefined;
         const preferred =
-          topMatched ||
-          this.scanResult.testFiles.find((t) => t.tests.length > 0) ||
-          this.scanResult.testFiles[0];
+          topMatched || validPyTests.find((t) => t.tests.length > 0) || validPyTests[0];
         this.config.testFilePath = preferred?.filePath || "";
+        this.config.testcase = "";
       }
 
       this.saveConfig();
@@ -762,10 +972,15 @@ export class SilleyPointController implements vscode.WebviewViewProvider, vscode
   private async selectPreset(presetId: string): Promise<void> {
     const preset = this.scanResult.presets.find((p) => p.id === presetId);
     if (!preset) return;
+    if (this.activePresetId && this.activePresetId !== presetId) {
+      this.saveCurrentPresetSnapshot();
+    }
     this.activePresetId = presetId;
     this.userClearedRtl = false;
     void this.context.workspaceState.update(PRESET_STATE_KEY, presetId);
+    this.externalFiles = this.getExternalFiles(presetId);
 
+    const vsCfg = vscode.workspace.getConfiguration("silleypoint");
     this.config.rtlFiles = [];
     this.config.includeDirs = [];
     this.config.libDirs = [];
@@ -774,13 +989,22 @@ export class SilleyPointController implements vscode.WebviewViewProvider, vscode
     this.config.dataFiles = [];
     this.config.topModule = "";
     this.config.topModuleAuto = true;
-    this.config.timing = false;
+    this.config.simMode = vsCfg.get<SimRunnerMode>("defaultSimMode", "auto");
+    this.config.svTbTopModule = "";
+    this.config.timing = vsCfg.get<boolean>("enableTiming", false);
     this.config.noFatal = false;
     this.config.testFilePath = "";
     this.config.testcase = "";
+    this.lastResult = null;
+    this.diagnostics = [];
+    this.regressionSummary = null;
+    publishDiagnostics(this.diagCollection, []);
 
+    const snap = this.presetConfigs[this.getPresetKey(presetId)];
     const prof = loadProfileFile(preset.rootDir);
-    if (prof) {
+    if (snap && ((snap.rtlFiles && snap.rtlFiles.length > 0) || snap.testFilePath || snap.svTbTopModule)) {
+      this.applySanitizedConfig(snap, false);
+    } else if (prof) {
       this.applySanitizedConfig(prof, false);
     } else if (preset.filelistPath) {
       const parsed = parseFilelist(preset.filelistPath);
@@ -791,14 +1015,28 @@ export class SilleyPointController implements vscode.WebviewViewProvider, vscode
       this.config.dataFiles = parsed.dataFiles || [];
     }
 
-    await this.refreshWorkspaceScanAsync();
     this.analysis = null;
+    this.analysisVersion++;
+    await this.refreshWorkspaceScanAsync();
     await this.loadExistingAnalysisAsync();
+    this.applyCoverageDecorations();
     this.postMetaState();
     this.postAnalysisState();
   }
 
   private async resetSetup(): Promise<void> {
+    const key = this.getPresetKey();
+    delete this.externalFilesByPreset[key];
+    delete this.hiddenFilesByPreset[key];
+    delete this.customTbFilesByPreset[key];
+    delete this.presetConfigs[key];
+    this.externalFiles = [];
+    void this.context.workspaceState.update(EXTERNAL_FILES_BY_PRESET_KEY, this.externalFilesByPreset);
+    void this.context.workspaceState.update(HIDDEN_FILES_BY_PRESET_KEY, this.hiddenFilesByPreset);
+    void this.context.workspaceState.update(CUSTOM_TB_FILES_BY_PRESET_KEY, this.customTbFilesByPreset);
+    void this.context.workspaceState.update(PRESET_CONFIGS_KEY, this.presetConfigs);
+
+    const vsCfg = vscode.workspace.getConfiguration("silleypoint");
     this.userClearedRtl = false;
     this.config.rtlFiles = [];
     this.config.includeDirs = [];
@@ -811,10 +1049,14 @@ export class SilleyPointController implements vscode.WebviewViewProvider, vscode
     this.config.topModule = "";
     this.config.topModuleAuto = true;
     this.config.pruneUninstantiated = true;
-    this.config.timing = false;
+    this.config.simMode = vsCfg.get<SimRunnerMode>("defaultSimMode", "auto");
+    this.config.svTbTopModule = "";
+    this.config.timing = vsCfg.get<boolean>("enableTiming", false);
     this.config.noFatal = false;
     this.config.testFilePath = "";
     this.config.testcase = "";
+    this.diagnostics = [];
+    publishDiagnostics(this.diagCollection, []);
 
     if (this.activePresetId && this.scanResult.presets.some((p) => p.id === this.activePresetId)) {
       await this.selectPreset(this.activePresetId);
@@ -822,6 +1064,8 @@ export class SilleyPointController implements vscode.WebviewViewProvider, vscode
     }
     await this.refreshWorkspaceScanAsync();
     this.analysis = null;
+    this.analysisVersion++;
+    this.applyCoverageDecorations();
     this.postAnalysisState();
   }
 
@@ -834,7 +1078,17 @@ export class SilleyPointController implements vscode.WebviewViewProvider, vscode
     const projectRoot = this.getActiveProjectRoot() || this.getWorkspaceRoot() || undefined;
     const report = await this.runner.runDoctor(tmpRoot, projectRoot);
     this.doctorReport = report;
-    void this.context.globalState.update(DOCTOR_CACHE_STATE_KEY, { ts: Date.now(), report });
+    if (
+      report.verilator_ok &&
+      report.analyzer_ok &&
+      report.cocotb_ok &&
+      report.pyuvm_ok &&
+      report.libpython_ok
+    ) {
+      void this.context.globalState.update(DOCTOR_CACHE_STATE_KEY, { ts: Date.now(), report });
+    } else {
+      void this.context.globalState.update(DOCTOR_CACHE_STATE_KEY, undefined);
+    }
     this.broadcast({ type: "doctorReport", report });
 
     if (showToast) {
@@ -1525,7 +1779,8 @@ export class SilleyPointController implements vscode.WebviewViewProvider, vscode
 
   private async importLocalFiles(
     items: Array<{ name: string; srcPath?: string; content?: string }>,
-    fromDialog: boolean
+    fromDialog: boolean,
+    intent: "auto" | "rtl" | "tb" | "data" = "auto"
   ): Promise<void> {
     if (!items || items.length === 0) return;
 
@@ -1565,23 +1820,36 @@ export class SilleyPointController implements vscode.WebviewViewProvider, vscode
     const nextRtl = new Set(this.config.rtlFiles);
     const nextData = new Set(this.config.dataFiles || []);
     const uploadedPy: string[] = [];
+    const uploadedSvTb: string[] = [];
     const filelistWarnings: string[] = [];
 
-    const resolveTargetDest = (fileName: string, ext: string) => {
+    const resolveTargetDest = (fileName: string, ext: string, itemText?: string, itemSrc?: string) => {
       const safe = sanitizeUploadFilename(fileName);
+      let isSvTbHint = intent === "tb";
+      if (!isSvTbHint && intent === "auto" && (ext === ".sv" || ext === ".v")) {
+        const lower = fileName.toLowerCase();
+        if (lower.startsWith("tb_") || lower.endsWith("_tb.sv") || lower.endsWith("_tb.v") || lower.includes("testbench")) {
+          isSvTbHint = true;
+        } else if (itemText && (itemText.includes("$finish") || itemText.includes("$dumpfile"))) {
+          isSvTbHint = true;
+        } else if (itemSrc && fs.existsSync(itemSrc)) {
+          const parsed = parseRtlFile(itemSrc, this.config.defines || []);
+          isSvTbHint = parsed.some((m) => m.isTestbench);
+        }
+      }
       const subDir =
-        ext === ".py"
+        ext === ".py" || ((ext === ".sv" || ext === ".v") && isSvTbHint)
           ? "tb"
           : ext === ".svh" || ext === ".vh"
           ? "inc"
           : ext === ".hex" || ext === ".mem" || ext === ".bin" || ext === ".dat"
           ? "mem"
-          : ext === ".f"
+          : ext === ".f" || ext === ".vc"
           ? "."
           : "rtl";
       const destDir = path.join(baseRoot, subDir);
       fs.mkdirSync(destDir, { recursive: true });
-      return { destDir, candidate: path.join(destDir, safe), safe };
+      return { destDir, candidate: path.join(destDir, safe), safe, isSvTbHint };
     };
 
     const uniqueRenamed = (dir: string, filename: string): string => {
@@ -1596,29 +1864,39 @@ export class SilleyPointController implements vscode.WebviewViewProvider, vscode
       return cand;
     };
 
+    const allowedExts = new Set([".v", ".sv", ".svh", ".vh", ".vlt", ".py", ".f", ".vc", ".hex", ".mem", ".bin", ".dat"]);
     const dataExts = new Set([".hex", ".mem", ".bin", ".dat"]);
     for (const item of items) {
       const ext = path.extname(item.name).toLowerCase();
-      if (![".v", ".sv", ".svh", ".vh", ".vlt", ".py", ".f", ".hex", ".mem", ".bin", ".dat"].includes(ext)) {
+      if (!allowedExts.has(ext)) {
         vscode.window.showWarningMessage(
-          `Skipped unsupported file '${item.name}'. Allowed: .v, .sv, .svh, .vh, .vlt, .py, .f, .hex, .mem, .bin, .dat`
+          `Skipped unsupported file '${item.name}'. Allowed: .v, .sv, .svh, .vh, .vlt, .py, .f, .vc, .hex, .mem, .bin, .dat`
         );
         continue;
       }
 
       let finalPath = "";
-      const existsOnDisk = item.srcPath && fs.existsSync(item.srcPath);
+      let isSvTbFile = intent === "tb" && (ext === ".sv" || ext === ".v");
+      const existsOnDisk = Boolean(item.srcPath && fs.existsSync(item.srcPath));
       const alreadyInsideRoot =
         existsOnDisk &&
         path.normalize(path.resolve(item.srcPath!)).toLowerCase().startsWith(rootNorm);
 
       if (alreadyInsideRoot || (!copyIntoProject && existsOnDisk)) {
         finalPath = item.srcPath!;
-        if (!alreadyInsideRoot && !this.externalFiles.includes(finalPath)) {
-          this.externalFiles.push(finalPath);
+        if (!alreadyInsideRoot) {
+          this.addExternalFile(finalPath);
+        } else {
+          this.removeHiddenFile(finalPath);
         }
       } else {
-        const { destDir, candidate, safe } = resolveTargetDest(item.name, ext);
+        const { destDir, candidate, safe, isSvTbHint } = resolveTargetDest(
+          item.name,
+          ext,
+          item.content,
+          item.srcPath
+        );
+        if (isSvTbHint) isSvTbFile = true;
         let targetPath = candidate;
         if (fs.existsSync(targetPath)) {
           if (conflictPolicy === "ask") {
@@ -1651,10 +1929,19 @@ export class SilleyPointController implements vscode.WebviewViewProvider, vscode
           fs.writeFileSync(targetPath, item.content || "", "utf-8");
         }
         finalPath = targetPath;
+        this.removeHiddenFile(finalPath);
       }
 
       if (ext === ".v" || ext === ".sv" || ext === ".vlt") {
         nextRtl.add(finalPath);
+        this.userClearedRtl = false;
+        if (ext !== ".vlt") {
+          const parsedMods = parseRtlFile(finalPath, this.config.defines || []);
+          if (isSvTbFile || parsedMods.some((m) => m.isTestbench)) {
+            this.addCustomTbFile(finalPath);
+            uploadedSvTb.push(finalPath);
+          }
+        }
       } else if (ext === ".svh" || ext === ".vh") {
         const incDir = path.dirname(finalPath);
         if (!this.config.includeDirs.includes(incDir)) {
@@ -1662,19 +1949,25 @@ export class SilleyPointController implements vscode.WebviewViewProvider, vscode
         }
       } else if (ext === ".py") {
         uploadedPy.push(finalPath);
+        this.addCustomTbFile(finalPath);
+        if (!alreadyInsideRoot) {
+          this.addExternalFile(finalPath);
+        }
       } else if (dataExts.has(ext)) {
         const rel = path.relative(baseRoot, finalPath);
         const storedPath = !rel.startsWith("..") && !path.isAbsolute(rel)
           ? rel.replace(/\\/g, "/")
           : finalPath;
         nextData.add(storedPath);
-      } else if (ext === ".f") {
+      } else if (ext === ".f" || ext === ".vc") {
         const parsed = parseFilelist(finalPath);
         filelistWarnings.push(...parsed.warnings);
         for (const r of parsed.rtlFiles) {
           nextRtl.add(r);
           if (!path.normalize(path.resolve(r)).toLowerCase().startsWith(rootNorm)) {
-            if (!this.externalFiles.includes(r)) this.externalFiles.push(r);
+            this.addExternalFile(r);
+          } else {
+            this.removeHiddenFile(r);
           }
         }
         for (const df of parsed.dataFiles || []) {
@@ -1690,21 +1983,47 @@ export class SilleyPointController implements vscode.WebviewViewProvider, vscode
       }
     }
 
-    await this.context.workspaceState.update(EXTERNAL_FILES_STATE_KEY, this.externalFiles);
     this.config.rtlFiles = orderSystemVerilogFiles(Array.from(nextRtl), this.config.defines || []);
     this.config.dataFiles = Array.from(nextData);
-    if (uploadedPy.length > 0) {
+
+    // Auto-select uploaded testbench and switch active verification runner seamlessly
+    if (uploadedSvTb.length > 0 && (intent === "tb" || uploadedPy.length === 0)) {
+      const svMods = uploadedSvTb.flatMap((fp) => parseRtlFile(fp, this.config.defines || []));
+      const svTop =
+        svMods.find((m) => m.isTestbench)?.name ||
+        [...svMods].reverse().find((m) => m.kind === "module")?.name;
+      if (svTop) {
+        this.config.simMode = "sv_binary";
+        this.config.svTbTopModule = svTop;
+        this.config.timing = true;
+      }
+    } else if (uploadedPy.length > 0) {
       const preferredPy =
         uploadedPy.find((fp) => parsePythonTestFile(fp).tests.length > 0) ||
         uploadedPy[uploadedPy.length - 1];
       this.config.testFilePath = preferredPy;
       this.config.testcase = "";
+      if (intent === "tb" || this.config.simMode === "sv_binary" || !this.config.svTbTopModule) {
+        this.config.simMode = "python";
+      }
     }
+
+    this.saveCurrentPresetSnapshot();
     this.saveConfig();
     await this.refreshWorkspaceScanAsync();
 
     if (filelistWarnings.length > 0) {
       vscode.window.showWarningMessage(`Filelist warnings: ${filelistWarnings[0]}`);
+    } else if (uploadedPy.length > 0) {
+      vscode.window.setStatusBarMessage(
+        `Loaded Python testbench: ${path.basename(this.config.testFilePath)} (cocotb/pyuvm)`,
+        3500
+      );
+    } else if (uploadedSvTb.length > 0 && this.config.svTbTopModule) {
+      vscode.window.setStatusBarMessage(
+        `Loaded SystemVerilog testbench: ${this.config.svTbTopModule} (--binary)`,
+        3500
+      );
     }
   }
 
@@ -1719,23 +2038,11 @@ export class SilleyPointController implements vscode.WebviewViewProvider, vscode
     });
     if (!picked || picked.length === 0) return;
 
-    const svUploaded = picked.filter((u) => /\.(sv|v)$/i.test(u.fsPath));
     await this.importLocalFiles(
       picked.map((u) => ({ name: path.basename(u.fsPath), srcPath: u.fsPath })),
-      true
+      true,
+      "tb"
     );
-    if (svUploaded.length > 0 && picked.every((u) => /\.(sv|v)$/i.test(u.fsPath))) {
-      const svMods = svUploaded.flatMap((u) => parseRtlFile(u.fsPath, this.config.defines || []));
-      const svTop = svMods.find((m) => m.isTestbench)?.name || svMods.find((m) => m.kind === "module")?.name;
-      if (svTop) {
-        this.config.simMode = "sv_binary";
-        this.config.svTbTopModule = svTop;
-        this.syncCheckedModulesAndTop();
-        this.saveConfig();
-        this.recomputeValidation();
-        this.postMetaState();
-      }
-    }
   }
 
   private async uploadFilesFromPc(): Promise<void> {
@@ -1922,11 +2229,12 @@ export class SilleyPointController implements vscode.WebviewViewProvider, vscode
         case "updateConfig": {
           const prevDefs = JSON.stringify(this.config.defines || []);
           this.applySanitizedConfig(msg.config, true);
+          this.saveCurrentPresetSnapshot();
           if (JSON.stringify(this.config.defines || []) !== prevDefs) {
             this.refreshWorkspaceScan();
           } else {
             this.recomputeValidation();
-            this.broadcast({ type: "validation", issues: this.validationIssues });
+            this.postMetaState();
           }
           break;
         }
@@ -2097,6 +2405,7 @@ export class SilleyPointController implements vscode.WebviewViewProvider, vscode
               this.config.topModule = msg.topModule.trim();
             }
             this.syncCheckedModulesAndTop();
+            this.saveCurrentPresetSnapshot();
             this.saveConfig();
             this.recomputeValidation();
             if (prevTop && prevTop !== this.config.topModule && this.analysis) {
@@ -2113,6 +2422,7 @@ export class SilleyPointController implements vscode.WebviewViewProvider, vscode
           this.config.topModuleAuto =
             msg.auto !== undefined ? Boolean(msg.auto) : !(this.config.topModuleAuto !== false);
           this.syncCheckedModulesAndTop();
+          this.saveCurrentPresetSnapshot();
           this.saveConfig();
           this.recomputeValidation();
           if (prevTop && prevTop !== this.config.topModule && this.analysis) {
@@ -2128,6 +2438,7 @@ export class SilleyPointController implements vscode.WebviewViewProvider, vscode
           if (msg.simMode === "auto" || msg.simMode === "python" || msg.simMode === "sv_binary") {
             this.config.simMode = msg.simMode;
             this.syncCheckedModulesAndTop();
+            this.saveCurrentPresetSnapshot();
             this.saveConfig();
             this.recomputeValidation();
             this.postMetaState();
@@ -2136,10 +2447,15 @@ export class SilleyPointController implements vscode.WebviewViewProvider, vscode
         case "setSvTbTop":
           if (typeof msg.svTbTopModule === "string") {
             this.config.svTbTopModule = msg.svTbTopModule.trim();
-            if (this.config.simMode === "auto" && this.config.svTbTopModule) {
-              this.config.simMode = "sv_binary";
+            if (this.config.svTbTopModule) {
+              const mod = (this.scanResult.modules || []).find((m) => m.name === this.config.svTbTopModule);
+              if (mod?.filePath) this.addCustomTbFile(mod.filePath);
+              if (this.config.simMode === "auto") {
+                this.config.simMode = "sv_binary";
+              }
             }
             this.syncCheckedModulesAndTop();
+            this.saveCurrentPresetSnapshot();
             this.saveConfig();
             this.recomputeValidation();
             this.postMetaState();
@@ -2363,11 +2679,23 @@ export class SilleyPointController implements vscode.WebviewViewProvider, vscode
           }
           break;
         case "removeRtl":
-          if (typeof msg.filePath === "string") {
-            this.config.rtlFiles = this.config.rtlFiles.filter((f) => f !== msg.filePath);
-            this.externalFiles = this.externalFiles.filter((f) => f !== msg.filePath);
+          if (typeof msg.filePath === "string" && msg.filePath) {
+            const normRemove = this.normPathKey(msg.filePath);
+            this.config.rtlFiles = this.config.rtlFiles.filter((f) => this.normPathKey(f) !== normRemove);
+            this.setExternalFiles(
+              this.getExternalFiles().filter((f) => this.normPathKey(f) !== normRemove)
+            );
+            this.addHiddenFile(msg.filePath);
+            if (this.config.svTbTopModule) {
+              const removedSvTb = (this.scanResult.modules || []).some(
+                (m) => this.normPathKey(m.filePath) === normRemove && m.name === this.config.svTbTopModule
+              );
+              if (removedSvTb) {
+                this.config.svTbTopModule = "";
+              }
+            }
             this.userClearedRtl = this.config.rtlFiles.length === 0;
-            await this.context.workspaceState.update(EXTERNAL_FILES_STATE_KEY, this.externalFiles);
+            this.saveCurrentPresetSnapshot();
             this.saveConfig();
             this.refreshWorkspaceScan();
           }
@@ -2453,13 +2781,28 @@ export class SilleyPointController implements vscode.WebviewViewProvider, vscode
           await this.uploadTestbenchesFromPc();
           break;
         case "removeTestbench":
-          if (typeof msg.filePath === "string") {
-            this.externalFiles = this.externalFiles.filter((f) => f !== msg.filePath);
-            await this.context.workspaceState.update(EXTERNAL_FILES_STATE_KEY, this.externalFiles);
-            if (this.config.testFilePath === msg.filePath) {
+          if (typeof msg.filePath === "string" && msg.filePath) {
+            const normRemove = this.normPathKey(msg.filePath);
+            this.setExternalFiles(
+              this.getExternalFiles().filter((f) => this.normPathKey(f) !== normRemove)
+            );
+            this.addHiddenFile(msg.filePath);
+            if (this.normPathKey(this.config.testFilePath) === normRemove) {
               this.config.testFilePath = "";
               this.config.testcase = "";
             }
+            if (/\.sv$|\.v$/i.test(msg.filePath)) {
+              this.config.rtlFiles = this.config.rtlFiles.filter(
+                (f) => this.normPathKey(f) !== normRemove
+              );
+              if (this.config.svTbTopModule) {
+                const matchMod = (this.scanResult.modules || []).some(
+                  (m) => this.normPathKey(m.filePath) === normRemove && m.name === this.config.svTbTopModule
+                );
+                if (matchMod) this.config.svTbTopModule = "";
+              }
+            }
+            this.saveCurrentPresetSnapshot();
             this.saveConfig();
             this.refreshWorkspaceScan();
           }
@@ -2467,18 +2810,31 @@ export class SilleyPointController implements vscode.WebviewViewProvider, vscode
         case "browseTestbench": {
           const picked = await vscode.window.showOpenDialog({
             canSelectMany: false,
-            filters: { "Python Testbench": ["py"] },
-            openLabel: "Select Testbench (.py)",
+            filters: { "Testbenches (.py, .sv, .v)": ["py", "sv", "v"], "All Files": ["*"] },
+            openLabel: "Select Testbench (.py / .sv)",
           });
           if (picked && picked.length > 0) {
-            this.config.testFilePath = picked[0].fsPath;
-            this.config.testcase = "";
-            if (!this.externalFiles.includes(picked[0].fsPath)) {
-              this.externalFiles.push(picked[0].fsPath);
-              await this.context.workspaceState.update(EXTERNAL_FILES_STATE_KEY, this.externalFiles);
+            await this.importLocalFiles(
+              [{ name: path.basename(picked[0].fsPath), srcPath: picked[0].fsPath }],
+              false,
+              "tb"
+            );
+          }
+          break;
+        }
+        case "markAsSvTb": {
+          if (typeof msg.moduleName === "string" && msg.moduleName.trim()) {
+            const modName = msg.moduleName.trim();
+            const mod = (this.scanResult.modules || []).find((m) => m.name === modName);
+            if (mod?.filePath) {
+              this.addCustomTbFile(mod.filePath);
             }
+            this.config.simMode = "sv_binary";
+            this.config.svTbTopModule = modName;
+            this.config.timing = true;
+            this.saveCurrentPresetSnapshot();
             this.saveConfig();
-            this.refreshWorkspaceScan();
+            await this.refreshWorkspaceScanAsync();
           }
           break;
         }
@@ -2494,18 +2850,42 @@ export class SilleyPointController implements vscode.WebviewViewProvider, vscode
           }
           break;
         case "dropFiles": {
-          const files = Array.isArray(msg.files) ? msg.files : [];
+          const targetIntent =
+            msg.target === "tb" || msg.target === "rtl" || msg.target === "data" ? msg.target : "auto";
           const normalized: Array<{ name: string; srcPath?: string; content?: string }> = [];
+          const seenSrc = new Set<string>();
+          if (Array.isArray(msg.uris)) {
+            for (const rawUri of msg.uris.slice(0, 64)) {
+              if (typeof rawUri !== "string" || !rawUri.trim()) continue;
+              try {
+                const parsed = vscode.Uri.parse(rawUri.trim());
+                if (parsed.fsPath && fs.existsSync(parsed.fsPath)) {
+                  const key = this.normPathKey(parsed.fsPath);
+                  if (!seenSrc.has(key)) {
+                    seenSrc.add(key);
+                    normalized.push({ name: path.basename(parsed.fsPath), srcPath: parsed.fsPath });
+                  }
+                }
+              } catch {
+                // ignore unparseable URI
+              }
+            }
+          }
+          const files = Array.isArray(msg.files) ? msg.files : [];
           for (const f of files.slice(0, 64)) {
             if (f && typeof f.name === "string") {
+              const sp = typeof f.path === "string" && f.path ? f.path : undefined;
+              if (sp && seenSrc.has(this.normPathKey(sp))) continue;
               normalized.push({
                 name: f.name,
-                srcPath: typeof f.path === "string" ? f.path : undefined,
+                srcPath: sp,
                 content: typeof f.content === "string" && f.content.length <= 5_000_000 ? f.content : "",
               });
             }
           }
-          await this.importLocalFiles(normalized, false);
+          if (normalized.length > 0) {
+            await this.importLocalFiles(normalized, false, targetIntent);
+          }
           break;
         }
       }
@@ -2752,50 +3132,42 @@ export class SilleyPointController implements vscode.WebviewViewProvider, vscode
   <title>SilleyPoint Verification Studio</title>
 </head>
 <body data-mode="${mode}" data-elk-worker="${elkWorkerUri}">
-  <div class="top-chrome">
+  <header class="top-chrome">
     <div class="toolbar-row">
       <div class="icon-toolbar">
-        <button id="btnRun" class="icon-btn primary" title="Run Simulation" data-tooltip="Run Simulation: Compile RTL with Verilator, run cocotb/pyuvm or Pure SV (--binary) tests, build schematic & sync VaporView">
-          <i class="codicon codicon-play"></i>
+        <button id="btnRun" class="icon-btn primary cta-run" title="Run Simulation (Elaborate, Simulate, Schematic &amp; Waveforms)">
+          <i class="codicon codicon-play"></i><span>Run</span>
         </button>
-        <button id="btnElaborate" class="icon-btn" title="Elaborate & Lint (<200ms)" data-tooltip="Elaborate & Lint: Fast pre-sim Verilator check and block schematic extraction without running tests">
+        <button id="btnElaborate" class="icon-btn" title="Elaborate &amp; Lint Design (Fast Pre-Sim AST Schematic)">
           <i class="codicon codicon-checklist"></i>
         </button>
-        <button id="btnStop" class="icon-btn danger" disabled title="Stop Simulation" data-tooltip="Stop: Terminate running Verilator or simulation process tree">
+        <button id="btnStop" class="icon-btn danger" disabled title="Stop Active Job">
           <i class="codicon codicon-debug-stop"></i>
         </button>
-        <button id="btnCleanRun" class="icon-btn" title="Clean Rebuild" data-tooltip="Clean Rebuild: Clear cached Verilator objects and rebuild from scratch">
+        <button id="btnCleanRun" class="icon-btn" title="Clean Rebuild">
           <i class="codicon codicon-refresh"></i>
         </button>
-        <button id="btnQuickGenTb" class="icon-btn" title="Generate Starter Testbench" data-tooltip="Generate Starter Testbench: Create a runnable pyuvm, cocotb, or Pure SV (--binary) testbench from module ports">
+        <span class="tb-sep" aria-hidden="true"></span>
+        <button id="btnQuickGenTb" class="icon-btn" title="Generate Starter Testbench">
           <i class="codicon codicon-sparkle"></i>
         </button>
-        <button id="btnPopSchematic" class="icon-btn" disabled title="Pop-Out Schematic Tab" data-tooltip="Pop-Out Schematic: Open interactive schematic + hierarchy tree in an Editor Tab">
+        <button id="btnPopSchematic" class="icon-btn" disabled title="Pop-Out Schematic Tab">
           <i class="codicon codicon-circuit-board"></i>
         </button>
-        <button id="btnOpenWave" class="icon-btn" disabled title="Open &amp; Sync VaporView" data-tooltip="Open &amp; Sync VaporView: Reveal waveform viewer and load grouped DUT nets">
+        <button id="btnOpenWave" class="icon-btn" disabled title="Open &amp; Sync VaporView">
           <i class="codicon codicon-pulse"></i>
         </button>
-        ${mode === "full" ? `<button id="btnOpenWorkbench" class="icon-btn" title="Open Split Workbench" data-tooltip="Split Workbench: Open full-width Runner + Hierarchy Tree + Schematic in Editor Tab"><i class="codicon codicon-split-horizontal"></i></button>` : ""}
-        <button id="btnDoctor" class="icon-btn" title="Toolchain Health Doctor" data-tooltip="Health Doctor: Verify WSL2, Verilator, cocotb, pyuvm, Rust analyzer & VaporView status">
-          <i class="codicon codicon-heart"></i>
-        </button>
-        <button id="btnOpenSettings" class="icon-btn" title="Settings" data-tooltip="Settings: Configure WSL2 distro, Python venv, signal cap & timeout">
+        ${mode === "full" ? `<button id="btnOpenWorkbench" class="icon-btn" title="Open Split Workbench Tab"><i class="codicon codicon-split-horizontal"></i></button>` : ""}
+        <button id="btnOpenSettings" class="icon-btn" title="Extension Settings">
           <i class="codicon codicon-gear"></i>
         </button>
       </div>
-      <span id="statusPill" class="status-pill">Idle</span>
-    </div>
-
-    <div id="tooltipBar" class="tooltip-bar">Hover any toolbar button to see its action.</div>
-
-    <div id="pipelineStepper" class="pipeline-stepper" aria-label="Verification pipeline progress">
-      <div class="pipe-step" data-stage="verilating"><span>1.Verilate</span></div>
-      <div class="pipe-step" data-stage="elaborating"><span>2.AST</span></div>
-      <div class="pipe-step" data-stage="compiling"><span>3.Build</span></div>
-      <div class="pipe-step" data-stage="simulating"><span>4.Sim</span></div>
-      <div class="pipe-step" data-stage="analyzing"><span>5.Analyze</span></div>
-      <div class="pipe-step" data-stage="vaporview"><span>6.Wave</span></div>
+      <div class="chrome-right">
+        <button id="btnDoctor" class="doctor-chip" title="Toolchain Health — click to inspect or re-check">
+          <span class="doc-dot"></span><span id="doctorChipLabel">Tools</span>
+        </button>
+        <span id="statusPill" class="status-pill">Idle</span>
+      </div>
     </div>
 
     <div class="status-strip">
@@ -2806,63 +3178,49 @@ export class SilleyPointController implements vscode.WebviewViewProvider, vscode
       <button id="btnReapplyChip" class="btn-ghost" style="display:none; padding: 1px 6px; font-size: 10px;" title="Re-sync grouped relevant nets into VaporView">Sync Nets</button>
     </div>
 
+    <div id="progressTrack" class="progress-track" aria-hidden="true">
+      <div id="progressFill" class="progress-fill"></div>
+    </div>
+
     <div class="tab-bar">
       <button class="tab-btn active" data-tab="setup">Setup</button>
       <button class="tab-btn" data-tab="schematic">Schematic <span id="schemCountBadge" class="tab-badge">0</span></button>
       <button class="tab-btn" data-tab="nets">Nets <span id="netsCountBadge" class="tab-badge">0</span></button>
       <button class="tab-btn" data-tab="console">Console <span id="diagCountBadge" class="tab-badge" style="display:none;">0</span></button>
     </div>
-  </div>
+  </header>
 
   <div class="tab-panels" id="tabPanelsRoot">
     ${mode === "workbench" ? `<div id="workbenchSplitter" class="workbench-splitter" title="Drag to resize left/right panels"></div>` : ""}
     <div class="tab-panel active" data-panel="setup">
-      <div id="presetCard" class="card preset-card" style="display: none;">
-        <div class="card-header">
-          <span class="card-title">Project Profile</span>
-          <div class="toolbar-inline">
-            <button id="btnResetSetup" class="btn-ghost" title="Reset file selection &amp; re-detect Top Module from workspace/profile">Reset</button>
-            <button id="btnSaveProfile" class="btn-ghost" title="Save current files &amp; flags to .silleypoint.json">Save Profile</button>
-          </div>
-        </div>
-        <div class="field-row">
-          <select id="presetSelect"></select>
-        </div>
+      <div id="presetCard" class="preset-bar" style="display: none;">
+        <select id="presetSelect" title="Switch Project Profile"></select>
+        <button id="btnSaveProfile" class="btn-ghost" title="Save current files &amp; flags to .silleypoint.json">Save</button>
+        <button id="btnResetSetup" class="btn-ghost" title="Reset file selections &amp; re-detect Top Module">Reset</button>
       </div>
 
-      <div id="validationBanner" class="validation-banner" style="display: none;"></div>
       <div id="doctorBanner" class="doctor-banner" style="display: none;"></div>
+      <div id="validationBanner" class="validation-banner" style="display: none;"></div>
 
-      <div class="card">
+      <section class="card studio-card" id="rtlCard">
         <div class="card-header">
-          <span class="card-title">RTL Sources &amp; Upload</span>
+          <div class="title-cluster">
+            <span class="card-title">RTL Design</span>
+            <span id="rtlCountPill" class="muted-pill">0 files</span>
+          </div>
           <div class="toolbar-inline">
-            <button id="btnUploadFiles" class="btn-secondary" title="Browse and upload .v / .sv / .svh / .vh / .f files from your PC">Upload RTL</button>
-            <button id="btnUploadFolder" class="btn-ghost" title="Import an entire local RTL/TB folder from your PC">+ Folder</button>
-            <button id="btnImportF" class="btn-ghost" title="Import a .f filelist">+ .f</button>
-            <button id="btnAddInc" class="btn-ghost" title="Add an include search directory (+incdir+)">+ Inc</button>
-            <button id="btnRescan" class="btn-ghost" title="Rescan project directory">⟳</button>
+            <button id="btnUploadFiles" class="btn-secondary" title="Add .v / .sv / .svh / .f files">Upload</button>
+            <button id="btnUploadFolder" class="btn-ghost" title="Import an entire RTL folder">+ Folder</button>
+            <button id="btnImportF" class="btn-ghost" title="Import a .f / .vc filelist">+ .f</button>
+            <button id="btnAddInc" class="btn-ghost" title="Add include directory (+incdir+)">+ Inc</button>
+            <button id="btnRescan" class="btn-ghost" title="Rescan workspace">⟳</button>
           </div>
         </div>
-        <div id="dropzone" class="dropzone">Drag &amp; drop local .v / .sv / .svh / .vh / .f files here, or click Upload RTL</div>
-        <div id="rtlFileList" class="file-list"></div>
-        <div class="data-files-box">
-          <div class="card-header" style="margin-bottom:4px;">
-            <span class="card-title" style="font-size:11px;">Data / Memory Images (.hex / .mem)</span>
-            <button id="btnUploadData" class="btn-ghost" title="Stage .hex, .mem, .bin, or .dat files for $readmemh / $fopen">+ Data</button>
-          </div>
-          <div id="dataFileList" class="file-list"></div>
-        </div>
-        <label class="checkbox-row" style="margin-top:5px;" title="Automatically exclude checked files whose modules are not instantiated under Top Module when Verilator elaborates/compiles">
-          <input id="chkPruneUninstantiated" type="checkbox" checked />
-          <span>Exclude uninstantiated / unused modules when compiling</span>
-        </label>
+        <div id="dropzone" class="dropzone dropzone-compact">Drop .sv / .v / .svh / .f from Explorer or Desktop, or click Upload</div>
         <div class="rtl-top-tree-box">
-          <div class="card-header" style="margin-bottom:4px;">
-            <span class="card-title">Top Module &amp; Module Tree</span>
-            <div class="toolbar-inline">
-              <button id="btnAutoTop" class="btn-ghost active-toggle" title="Automatically detect the deepest root Top Module from checked &amp; uploaded RTL">Auto</button>
-            </div>
+          <div class="top-row-header">
+            <span class="sub-label">DUT Top &amp; Hierarchy</span>
+            <button id="btnAutoTop" class="btn-ghost active-toggle" title="Auto-detect root Top Module from checked RTL">Auto</button>
           </div>
           <div class="field-row" style="margin-bottom:6px;">
             <select id="topModuleSelect"></select>
@@ -2870,145 +3228,179 @@ export class SilleyPointController implements vscode.WebviewViewProvider, vscode
           </div>
           <div id="rtlHierarchyTree" class="rtl-hier-tree"></div>
         </div>
-      </div>
-
-      <div class="card">
-        <div class="card-header">
-          <span class="card-title">Testbenches &amp; Runner</span>
-          <div class="toolbar-inline">
-            <button id="btnUploadTb" class="btn-secondary" title="Upload .py or .sv/.v testbench files from your PC">Upload TB</button>
-            <button id="btnBrowseTb" class="btn-ghost" title="Link an existing .py or .sv testbench file on disk">Browse</button>
-            <button id="btnOpenTb" class="btn-ghost" title="Open active testbench in Editor">Open</button>
+        <details id="rtlFilesAccordion" class="sub-accordion" open>
+          <summary><span>Source &amp; Data Files</span><span id="dataCountBadge" class="muted-pill" style="display:none;"></span></summary>
+          <div id="rtlFileList" class="file-list"></div>
+          <div class="data-files-box">
+            <div class="top-row-header" style="margin-bottom:4px;">
+              <span class="sub-label">Memory / Stimulus Images (.hex / .mem)</span>
+              <button id="btnUploadData" class="btn-ghost" title="Stage .hex, .mem, .bin, or .dat files">+ Data</button>
+            </div>
+            <div id="dataFileList" class="file-list"></div>
           </div>
-        </div>
-        <div class="field">
-          <label for="simModeSelect">Runner Mode</label>
-          <select id="simModeSelect">
-            <option value="auto">Auto (detect .py vs Pure SV --binary)</option>
+          <label class="checkbox-row" style="margin-top:6px;" title="Automatically exclude files outside active hierarchy during Verilator compile">
+            <input id="chkPruneUninstantiated" type="checkbox" checked />
+            <span>Compile reachable hierarchy only</span>
+          </label>
+        </details>
+      </section>
+
+      <section class="card studio-card" id="tbCard">
+        <div class="card-header">
+          <span class="card-title">Verification &amp; Testbench</span>
+          <div id="flowSegmented" class="segmented-control" role="tablist" aria-label="Verification Runner Mode">
+            <button type="button" class="seg-btn active" data-sim-mode="auto" title="Auto-detect Python vs SystemVerilog TB">Auto</button>
+            <button type="button" class="seg-btn" data-sim-mode="sv_binary" title="Pure SystemVerilog (verilator --binary --assert)">SV</button>
+            <button type="button" class="seg-btn" data-sim-mode="python" title="Python (cocotb / pyuvm)">Python</button>
+          </div>
+          <select id="simModeSelect" style="display:none;">
+            <option value="auto">Auto</option>
             <option value="python">Python (cocotb / pyuvm)</option>
             <option value="sv_binary">Pure SystemVerilog (verilator --binary)</option>
           </select>
         </div>
-        <div id="tbDropzone" class="dropzone dropzone-compact">Drag &amp; drop .py or .sv/.v testbench / helper files here, or click Upload TB</div>
-        <div id="svTbSection" class="sv-tb-section" style="display:none;">
+        <div class="tb-action-bar">
+          <div id="tbDropzone" class="dropzone dropzone-compact" style="flex:1; margin:0;">Drop .py or .sv/.v testbench here, or click</div>
+          <div class="toolbar-inline">
+            <button id="btnUploadTb" class="btn-secondary" title="Upload .py or .sv/.v testbench">Upload TB</button>
+            <button id="btnBrowseTb" class="btn-ghost" title="Link existing .py or .sv testbench on disk">Browse</button>
+            <button id="btnOpenTb" class="btn-ghost" title="Open active testbench in editor">Open</button>
+          </div>
+        </div>
+        <div id="svTbSection" class="flow-body" style="display:none;">
           <div class="field">
             <label for="svTbTopSelect">SV Testbench Top Module</label>
             <select id="svTbTopSelect"></select>
           </div>
-          <div class="hint" id="svTbHint">Pure SystemVerilog mode (--binary --assert). Waveform dump attaches automatically if $dumpfile is omitted.</div>
+          <div id="svTbFileList" class="file-list tb-file-list"></div>
+          <div class="hint" id="svTbHint">Pure SystemVerilog (<code>verilator --binary --assert</code>). Waveforms capture automatically.</div>
         </div>
-        <div id="pyTbSection">
-          <div class="field">
-            <label for="testFileSelect">Active Testbench (.py)</label>
-            <select id="testFileSelect"></select>
-          </div>
+        <div id="pyTbSection" class="flow-body">
           <div id="tbFileList" class="file-list tb-file-list"></div>
-          <div class="field">
-            <label for="testcaseSelect">Testcase Filter</label>
-            <select id="testcaseSelect"></select>
+          <div class="grid-2">
+            <div class="field">
+              <label for="testFileSelect">Active Testbench (.py)</label>
+              <select id="testFileSelect"></select>
+            </div>
+            <div class="field">
+              <label for="testcaseSelect">Testcase Filter</label>
+              <select id="testcaseSelect"></select>
+            </div>
           </div>
         </div>
-        <div class="field">
-          <label for="inputPlusargs">Runtime Plusargs (space-separated)</label>
-          <input id="inputPlusargs" type="text" placeholder="+MAX_CYCLES=500 +VERBOSE" />
-        </div>
-        <div class="tb-gen-box">
-          <div class="tb-gen-title">Generate starter testbench from detected top ports:</div>
-          <div class="field-row">
-            <select id="tbFrameworkSelect">
-              <option value="pyuvm">pyuvm (UVM 5.0)</option>
-              <option value="cocotb">cocotb (Coroutine)</option>
-              <option value="sv">SystemVerilog (--binary)</option>
-            </select>
-            <button id="btnGenTb" class="btn-secondary">Generate</button>
+        <div class="grid-2" style="margin-top:6px; align-items:end;">
+          <div class="field" style="margin:0;">
+            <label for="inputPlusargs">Runtime Plusargs</label>
+            <input id="inputPlusargs" type="text" placeholder="+MAX_CYCLES=500" />
+          </div>
+          <div class="field" style="margin:0;">
+            <label for="tbFrameworkSelect">Quick Starter TB</label>
+            <div class="field-row">
+              <select id="tbFrameworkSelect">
+                <option value="pyuvm">pyuvm (UVM)</option>
+                <option value="cocotb">cocotb</option>
+                <option value="sv">SystemVerilog</option>
+              </select>
+              <button id="btnGenTb" class="btn-secondary">New</button>
+            </div>
           </div>
         </div>
-      </div>
+      </section>
 
-      <div class="card">
-        <div class="card-header"><span class="card-title">Waveform &amp; Analyzer</span></div>
-        <div class="grid-2">
-          <div class="field">
-            <label for="traceFormatSelect">Waveform</label>
-            <select id="traceFormatSelect">
-              <option value="fst">FST (VaporView)</option>
-              <option value="vcd">VCD (VaporView)</option>
-              <option value="none">Disabled</option>
-            </select>
+      <details class="card studio-card accordion-card" id="waveSettingsCard">
+        <summary class="accordion-summary">
+          <span class="card-title">Build &amp; Waveform Options</span>
+          <span id="buildSummaryPill" class="muted-pill">FST · Coverage OFF</span>
+        </summary>
+        <div class="accordion-body">
+          <div class="grid-2">
+            <div class="field">
+              <label for="traceFormatSelect">Waveform</label>
+              <select id="traceFormatSelect">
+                <option value="fst">FST (VaporView)</option>
+                <option value="vcd">VCD (VaporView)</option>
+                <option value="none">Disabled</option>
+              </select>
+            </div>
+            <div class="field">
+              <label for="inputTimescale">Timescale</label>
+              <input id="inputTimescale" type="text" value="1ns/1ps" />
+            </div>
           </div>
-          <div class="field">
-            <label for="inputTimescale">Timescale</label>
-            <input id="inputTimescale" type="text" value="1ns/1ps" />
+          <label class="checkbox-row"><input id="chkAutoVapor" type="checkbox" checked /><span>Auto-open VaporView after simulation</span></label>
+          <label class="checkbox-row"><input id="chkAutoPopulate" type="checkbox" checked /><span>Import structured DUT groups (clocks, ports, FSM, interfaces)</span></label>
+          <label class="checkbox-row"><input id="chkPreserveNets" type="checkbox" checked /><span>Preserve manually pinned VaporView watchlist signals</span></label>
+          <label class="checkbox-row"><input id="chkTraceStructs" type="checkbox" checked /><span>Trace structs &amp; enums (--trace-structs)</span></label>
+          <div class="cov-toggle-row">
+            <label class="checkbox-row" style="margin-top:0;"><input id="chkEnableCoverage" type="checkbox" /><span>Collect Verilator coverage (--coverage)</span></label>
+            <button id="btnToggleCovGutter" class="btn-ghost" title="Toggle inline green/red coverage highlights in RTL editors">Gutters: ON</button>
           </div>
-        </div>
-        <label class="checkbox-row"><input id="chkAutoVapor" type="checkbox" checked /><span>Auto-open VaporView after simulation</span></label>
-        <label class="checkbox-row"><input id="chkAutoPopulate" type="checkbox" checked /><span>Import structured DUT groups (clocks, top ports, FSM, interfaces)</span></label>
-        <label class="checkbox-row"><input id="chkPreserveNets" type="checkbox" checked /><span>Preserve manually added signals in a Pinned/Manual group</span></label>
-        <label class="checkbox-row"><input id="chkTraceStructs" type="checkbox" checked /><span>Trace structs &amp; enums (--trace-structs)</span></label>
-        <div class="cov-toggle-row">
-          <label class="checkbox-row" style="margin-top:0;"><input id="chkEnableCoverage" type="checkbox" /><span>Collect Verilator coverage (--coverage)</span></label>
-          <button id="btnToggleCovGutter" class="btn-ghost" title="Toggle inline green/red coverage highlights in RTL editors">Gutters: ON</button>
-        </div>
-        <label class="checkbox-row"><input id="chkEnableAssertions" type="checkbox" checked /><span>Enable SVA assertions &amp; cover properties (--assert)</span></label>
+          <label class="checkbox-row"><input id="chkEnableAssertions" type="checkbox" checked /><span>Enable SVA assertions &amp; cover properties (--assert)</span></label>
 
-        <details style="margin-top: 8px;">
-          <summary>Advanced Flags &amp; Complex Design Options</summary>
-          <div class="grid-2" style="margin-bottom: 7px;">
-            <div class="field">
-              <label for="inputMaxSignals">Max Auto Signals</label>
-              <input id="inputMaxSignals" type="number" min="5" max="300" value="40" />
+          <details style="margin-top: 8px;">
+            <summary>Advanced Verilator Flags &amp; Defines</summary>
+            <div class="grid-2" style="margin-bottom: 7px;">
+              <div class="field">
+                <label for="inputMaxSignals">Max Auto Signals</label>
+                <input id="inputMaxSignals" type="number" min="5" max="300" value="40" />
+              </div>
+              <div class="field">
+                <label for="inputTimeoutSec">Timeout (sec, 0=off)</label>
+                <input id="inputTimeoutSec" type="number" min="0" max="3600" value="120" />
+              </div>
+            </div>
+            <div class="grid-2" style="margin-bottom: 7px;">
+              <div class="field">
+                <label for="inputTraceDepth">Trace Depth (0=full)</label>
+                <input id="inputTraceDepth" type="number" min="0" max="64" value="0" />
+              </div>
+              <div class="field">
+                <label for="inputTraceMaxArray">Max Array (0=full)</label>
+                <input id="inputTraceMaxArray" type="number" min="0" max="4096" value="0" />
+              </div>
+            </div>
+            <label class="checkbox-row"><input id="chkTiming" type="checkbox" /><span>Enable Verilator --timing</span></label>
+            <label class="checkbox-row"><input id="chkNoFatal" type="checkbox" /><span>Treat lint warnings as non-fatal (-Wno-fatal)</span></label>
+            <div class="grid-2" style="margin-top: 7px;">
+              <div class="field">
+                <label for="inputSeed">Random Seed</label>
+                <input id="inputSeed" type="text" placeholder="Auto" />
+              </div>
+              <div class="field">
+                <label for="inputThreads">Verilator Threads (0=1)</label>
+                <input id="inputThreads" type="number" min="0" max="32" value="0" />
+              </div>
             </div>
             <div class="field">
-              <label for="inputTimeoutSec">Timeout (sec, 0=off)</label>
-              <input id="inputTimeoutSec" type="number" min="0" max="3600" value="120" />
-            </div>
-          </div>
-          <div class="grid-2" style="margin-bottom: 7px;">
-            <div class="field">
-              <label for="inputTraceDepth">Trace Depth (0=full)</label>
-              <input id="inputTraceDepth" type="number" min="0" max="64" value="0" />
+              <label for="inputIncludes">Include Dirs (+incdir+, comma-separated)</label>
+              <input id="inputIncludes" type="text" placeholder="rtl/include, ..." />
             </div>
             <div class="field">
-              <label for="inputTraceMaxArray">Max Array (0=full)</label>
-              <input id="inputTraceMaxArray" type="number" min="0" max="4096" value="0" />
-            </div>
-          </div>
-          <label class="checkbox-row"><input id="chkTiming" type="checkbox" /><span>Enable Verilator --timing</span></label>
-          <label class="checkbox-row"><input id="chkNoFatal" type="checkbox" /><span>Treat lint warnings as non-fatal (-Wno-fatal)</span></label>
-          <div class="grid-2" style="margin-top: 7px;">
-            <div class="field">
-              <label for="inputSeed">Random Seed</label>
-              <input id="inputSeed" type="text" placeholder="Auto" />
+              <label for="inputLibDirs">Library Search Dirs (-y, comma-separated)</label>
+              <input id="inputLibDirs" type="text" placeholder="rtl/lib, ..." />
             </div>
             <div class="field">
-              <label for="inputThreads">Verilator Threads (0=1)</label>
-              <input id="inputThreads" type="number" min="0" max="32" value="0" />
+              <label for="inputDefines">Defines (-D, comma-separated)</label>
+              <input id="inputDefines" type="text" placeholder="SIM=1, DEBUG" />
             </div>
-          </div>
-          <div class="field">
-            <label for="inputIncludes">Include Dirs (+incdir+, comma-separated)</label>
-            <input id="inputIncludes" type="text" placeholder="rtl/include, ..." />
-          </div>
-          <div class="field">
-            <label for="inputLibDirs">Library Search Dirs (-y, comma-separated)</label>
-            <input id="inputLibDirs" type="text" placeholder="rtl/lib, ..." />
-          </div>
-          <div class="field">
-            <label for="inputDefines">Defines (-D, comma-separated)</label>
-            <input id="inputDefines" type="text" placeholder="SIM=1, DEBUG" />
-          </div>
-          <div class="field">
-            <label for="inputParams">Parameters (-G, comma-separated)</label>
-            <input id="inputParams" type="text" placeholder="DATA_WIDTH=8, DEPTH=16" />
-          </div>
-          <div class="field">
-            <label for="inputExtraArgs">Extra Verilator Args (space-separated)</label>
-            <input id="inputExtraArgs" type="text" placeholder="-Wall" />
-          </div>
-        </details>
-      <div class="card">
-        <details id="regressionSetupCard">
-          <summary>Multi-Seed &amp; Parameter Regression Sweep</summary>
+            <div class="field">
+              <label for="inputParams">Parameters (-G, comma-separated)</label>
+              <input id="inputParams" type="text" placeholder="DATA_WIDTH=8, DEPTH=16" />
+            </div>
+            <div class="field">
+              <label for="inputExtraArgs">Extra Verilator Args (space-separated)</label>
+              <input id="inputExtraArgs" type="text" placeholder="-Wall" />
+            </div>
+          </details>
+        </div>
+      </details>
+
+      <details class="card studio-card accordion-card" id="regressionSetupCard">
+        <summary class="accordion-summary">
+          <span class="card-title">Regression Sweep Matrix</span>
+          <span class="muted-pill">Multi-Seed / Params</span>
+        </summary>
+        <div class="accordion-body">
           <div class="field" style="margin-top:7px;">
             <label for="inputRegTargets">Testcases / Files (comma-separated, blank = active TB)</label>
             <input id="inputRegTargets" type="text" placeholder="test_smoke, test_stress" />
@@ -3034,8 +3426,8 @@ export class SilleyPointController implements vscode.WebviewViewProvider, vscode
             </label>
             <button id="btnRunRegression" class="btn-secondary" title="Run cartesian regression sweep, cache shared parameter builds &amp; merge coverage">Run Regression Matrix</button>
           </div>
-        </details>
-      </div>
+        </div>
+      </details>
     </div>
 
     <div class="tab-panel schematic-panel" data-panel="schematic">

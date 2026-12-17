@@ -108,6 +108,7 @@ jobs:
           EOF
           /tmp/verif_venv/bin/python extension/resources/run_sim.py /tmp/ci_doctor.json
           ./extension/rust/verif-analyzer/target/release/verif-analyzer --version
+          ./extension/rust/verif-analyzer/target/release/verif-analyzer --scan examples | python3 -c "import sys,json; d=json.load(sys.stdin); assert len(d['rtl_files']) >= 20 and len(d['modules']) >= 20; print('CI Rust --scan OK:', len(d['modules']), 'modules in', round(d['scan_ms'],1), 'ms')"
       - name: Verify Pure-SV (--binary + --coverage) E2E Smoke Check
         run: |
           if verilator --help | grep -q -- '--binary'; then

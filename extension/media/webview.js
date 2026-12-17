@@ -133,32 +133,20 @@
     });
   });
 
-  // ---------- Toolbar Buttons & Tooltips ----------
-  const tooltipBar = $("tooltipBar");
-  const defaultTooltip = "Hover any toolbar button to see its action.";
-  document.querySelectorAll(".icon-btn[data-tooltip]").forEach((btn) => {
-    const tip = btn.getAttribute("data-tooltip") || defaultTooltip;
-    btn.addEventListener("mouseenter", () => {
-      if (tooltipBar) {
-        tooltipBar.textContent = tip;
-        tooltipBar.classList.add("is-active");
+  // ---------- Toolbar Buttons & Flow Switcher ----------
+  document.querySelectorAll("#flowSegmented .seg-btn[data-sim-mode]").forEach((btn) => {
+    btn.addEventListener("click", () => {
+      const m = btn.getAttribute("data-sim-mode");
+      if (!m) return;
+      document.querySelectorAll("#flowSegmented .seg-btn").forEach((b) => {
+        b.classList.toggle("active", b === btn);
+      });
+      if ($("simModeSelect")) $("simModeSelect").value = m;
+      if (state.meta && state.meta.config) {
+        state.meta.config.simMode = m;
       }
+      vscode.postMessage({ type: "setSimMode", simMode: m });
     });
-    btn.addEventListener("focus", () => {
-      if (tooltipBar) {
-        tooltipBar.textContent = tip;
-        tooltipBar.classList.add("is-active");
-      }
-    });
-    const resetTip = () => {
-      if (tooltipBar) {
-        tooltipBar.textContent =
-          (state.meta && state.meta.running && state.meta.stageDetail) || defaultTooltip;
-        tooltipBar.classList.remove("is-active");
-      }
-    };
-    btn.addEventListener("mouseleave", resetTip);
-    btn.addEventListener("blur", resetTip);
   });
 
   $("btnRun")?.addEventListener("click", () => {
@@ -200,8 +188,16 @@
     vscode.postMessage({ type: "reapplyNets" });
   });
   $("btnDoctor")?.addEventListener("click", () => {
+    const docBanner = $("doctorBanner");
+    if (docBanner && docBanner.style.display === "block" && state.doctorExplicit) {
+      state.doctorExplicit = false;
+      state.doctorDismissed = true;
+      docBanner.style.display = "none";
+      return;
+    }
     state.doctorExplicit = true;
     state.doctorDismissed = false;
+    renderPresetAndBanners();
     vscode.postMessage({ type: "runDoctor" });
   });
   $("btnOpenSettings")?.addEventListener("click", () => {
@@ -250,10 +246,17 @@
     vscode.postMessage({ type: "browseTestbench" });
   });
   $("btnOpenTb")?.addEventListener("click", () => {
-    const fp =
-      ($("testFileSelect") && $("testFileSelect").value) ||
-      (state.meta && state.meta.config && state.meta.config.testFilePath) ||
-      "";
+    const meta = state.meta;
+    const cfg = (meta && meta.config) || {};
+    let fp = "";
+    if (meta && meta.effectiveRunnerMode === "sv_binary") {
+      const svTop = ($("svTbTopSelect") && $("svTbTopSelect").value) || cfg.svTbTopModule || "";
+      const mod = ((meta.scan && meta.scan.modules) || []).find((m) => m.name === svTop);
+      fp = (mod && mod.filePath) || "";
+    }
+    if (!fp) {
+      fp = ($("testFileSelect") && $("testFileSelect").value) || cfg.testFilePath || "";
+    }
     if (fp) vscode.postMessage({ type: "openFile", filePath: fp });
   });
   $("btnGenTb")?.addEventListener("click", () => {
@@ -265,13 +268,14 @@
     vscode.postMessage({ type: "generateTestbench", topModule, framework });
   });
 
-  function wireFileDropzone(el, allowedExts, clickMessageType) {
+  function wireFileDropzone(el, allowedExts, clickMessageType, targetIntent) {
     if (!el) return;
     el.addEventListener("click", () => {
       vscode.postMessage({ type: clickMessageType });
     });
     el.addEventListener("dragover", (ev) => {
       ev.preventDefault();
+      if (ev.dataTransfer) ev.dataTransfer.dropEffect = "copy";
       el.classList.add("drag-over");
     });
     el.addEventListener("dragleave", () => {
@@ -280,27 +284,46 @@
     el.addEventListener("drop", async (ev) => {
       ev.preventDefault();
       el.classList.remove("drag-over");
-      const files = Array.from((ev.dataTransfer && ev.dataTransfer.files) || []);
+      const dt = ev.dataTransfer;
+      if (!dt) return;
+
+      const uris = [];
+      for (const mime of ["application/vnd.code.uri-list", "text/uri-list"]) {
+        const raw = dt.getData(mime);
+        if (!raw) continue;
+        for (const line of raw.split(/\r?\n/)) {
+          const trimmed = line.trim();
+          if (!trimmed || trimmed.startsWith("#")) continue;
+          const clean = trimmed.split("?")[0].split("#")[0];
+          const dotIdx = clean.lastIndexOf(".");
+          const ext = dotIdx >= 0 ? clean.slice(dotIdx).toLowerCase() : "";
+          if (allowedExts.size === 0 || allowedExts.has(ext)) {
+            uris.push(trimmed);
+          }
+        }
+      }
+
+      const files = Array.from(dt.files || []);
       const payload = [];
       for (const f of files.slice(0, 64)) {
         const dotIdx = f.name.lastIndexOf(".");
         const ext = dotIdx >= 0 ? f.name.slice(dotIdx).toLowerCase() : "";
         if (!allowedExts.has(ext)) continue;
-        const nativePath = typeof f.path === "string" ? f.path : undefined;
+        const nativePath = typeof f.path === "string" && f.path ? f.path : undefined;
         let content;
         if (!nativePath && f.size <= 4_500_000) {
           content = await f.text();
         }
         payload.push({ name: f.name, path: nativePath, content });
       }
-      if (payload.length > 0) {
-        vscode.postMessage({ type: "dropFiles", files: payload });
+      if (uris.length > 0 || payload.length > 0) {
+        vscode.postMessage({ type: "dropFiles", target: targetIntent, uris, files: payload });
       }
     });
   }
 
-  wireFileDropzone($("dropzone"), new Set([".v", ".sv", ".svh", ".vh", ".vlt", ".f", ".py", ".hex", ".mem", ".bin", ".dat"]), "uploadFiles");
-  wireFileDropzone($("tbDropzone"), new Set([".py", ".sv", ".v", ".svh", ".vh"]), "uploadTestbenches");
+  wireFileDropzone($("dropzone"), new Set([".v", ".sv", ".svh", ".vh", ".vlt", ".f", ".vc", ".py", ".hex", ".mem", ".bin", ".dat"]), "uploadFiles", "auto");
+  wireFileDropzone($("tbDropzone"), new Set([".py", ".sv", ".v", ".svh", ".vh"]), "uploadTestbenches", "tb");
 
   function splitCsv(val) {
     return String(val || "")
@@ -337,7 +360,11 @@
     vscode.postMessage({ type: "setSvTbTop", svTbTopModule: ev.target.value });
   });
   $("testFileSelect")?.addEventListener("change", (ev) => {
-    pushConfigUpdate({ testFilePath: ev.target.value, testcase: "" });
+    const patch = { testFilePath: ev.target.value, testcase: "" };
+    if (ev.target.value && state.meta && state.meta.config && state.meta.config.simMode === "sv_binary") {
+      patch.simMode = "python";
+    }
+    pushConfigUpdate(patch);
     renderDesignAndTbCard();
   });
   $("testcaseSelect")?.addEventListener("change", (ev) => {
@@ -1693,8 +1720,63 @@
         statusMeta.textContent = `${meta.lastResult.passed ? "PASS" : "FAIL"} (${pass}/${total}) • ${Number(meta.lastResult.durationSec || 0).toFixed(2)}s`;
       } else {
         const pr = meta.activeProjectRoot ? basename(meta.activeProjectRoot) : "No workspace";
-        statusMeta.textContent = `Project: ${pr}`;
+        statusMeta.textContent = pr;
       }
+    }
+
+    const docChip = $("btnDoctor");
+    const docChipLabel = $("doctorChipLabel");
+    if (docChip) {
+      const rep = meta.doctorReport;
+      if (!rep) {
+        docChip.className = "doctor-chip";
+        if (docChipLabel) docChipLabel.textContent = "Tools";
+      } else {
+        const allOk = Boolean(rep.verilator_ok && rep.analyzer_ok && rep.cocotb_ok && rep.pyuvm_ok && rep.libpython_ok);
+        docChip.className = `doctor-chip ${allOk ? "ok" : "warn"}`;
+        if (docChipLabel) docChipLabel.textContent = allOk ? "Tools OK" : `${(rep.issues || []).length || 1} Issue`;
+      }
+    }
+
+    const progressFill = $("progressFill");
+    if (progressFill) {
+      const st = meta.stage || "idle";
+      const idx = PIPELINE_STAGES.indexOf(st);
+      let pct = 0;
+      let cls = "progress-fill";
+      if (running) {
+        pct = idx >= 0 ? Math.round(((idx + 1) / PIPELINE_STAGES.length) * 92) : 18;
+        cls += " active";
+      } else if (meta.status === "pass" || st === "done") {
+        pct = 100;
+        cls += " pass";
+      } else if (meta.status === "fail" || st === "error") {
+        pct = 100;
+        cls += " error";
+      }
+      progressFill.style.width = `${pct}%`;
+      progressFill.className = cls;
+    }
+
+    const rtlCountPill = $("rtlCountPill");
+    if (rtlCountPill) {
+      const nRtl = ((meta.config && meta.config.rtlFiles) || []).length;
+      rtlCountPill.textContent = `${nRtl} file${nRtl === 1 ? "" : "s"}`;
+    }
+
+    const dataCountBadge = $("dataCountBadge");
+    if (dataCountBadge) {
+      const nData = ((meta.config && meta.config.dataFiles) || []).length;
+      dataCountBadge.style.display = nData > 0 ? "inline-flex" : "none";
+      dataCountBadge.textContent = `${nData} data`;
+    }
+
+    const buildSummaryPill = $("buildSummaryPill");
+    if (buildSummaryPill && meta.config) {
+      const tf = String(meta.config.traceFormat || "fst").toUpperCase();
+      const cov = meta.config.enableCoverage ? "Cov ON" : "Cov OFF";
+      const ast = meta.config.enableAssertions !== false ? "SVA" : "";
+      buildSummaryPill.textContent = [tf, cov, ast].filter(Boolean).join(" · ");
     }
 
     const vvBadge = $("vaporviewBadge");
@@ -1779,7 +1861,7 @@
     const presetSelect = $("presetSelect");
     if (presetCard && presetSelect) {
       if (presets.length > 0) {
-        presetCard.style.display = "block";
+        presetCard.style.display = "flex";
         presetSelect.innerHTML = "";
         for (const p of presets) {
           const opt = document.createElement("option");
@@ -1840,6 +1922,8 @@
         doc &&
         (!doc.verilator_ok ||
           !doc.cocotb_ok ||
+          !doc.pyuvm_ok ||
+          !doc.libpython_ok ||
           !doc.analyzer_ok ||
           (doc.issues && doc.issues.length > 0));
       const shouldShow = doc && !state.doctorDismissed && (state.doctorExplicit || hasProblems);
@@ -1918,8 +2002,21 @@
       rolesByFile.set(key, bucket);
     }
 
-    if (checkedFiles.length === 0 && uncheckedFiles.length === 0) {
-      listEl.innerHTML = `<div class="val-detail" style="padding:6px 4px;">No RTL sources in list yet. Click <strong>Upload RTL</strong>, drag &amp; drop <code>.v</code> / <code>.sv</code> files above, or import a <code>.f</code> filelist.</div>`;
+    const checkedVisible = checkedFiles.filter((fp) => {
+      const mods = rolesByFile.get(fp.toLowerCase()) || [];
+      const isPureSvTb =
+        mods.length > 0 &&
+        mods.every((m) => m.isTestbench || m.name === cfg.svTbTopModule) &&
+        !mods.some((m) => m.name === cfg.topModule);
+      return !isPureSvTb;
+    });
+    const uncheckedVisible = uncheckedFiles.filter((fp) => {
+      const mods = rolesByFile.get(fp.toLowerCase()) || [];
+      return !(mods.length > 0 && mods.every((m) => m.isTestbench));
+    });
+
+    if (checkedVisible.length === 0 && uncheckedVisible.length === 0) {
+      listEl.innerHTML = `<div class="val-detail" style="padding:6px 4px;">No RTL design sources in list yet. Click <strong>Upload</strong> or drag &amp; drop <code>.v</code> / <code>.sv</code> / <code>.f</code> files above.</div>`;
       return;
     }
 
@@ -1931,21 +2028,14 @@
     );
 
     listEl.innerHTML = "";
-    const effectiveMode = meta.effectiveRunnerMode || "python";
     const addRow = (fp, idx, isChecked) => {
       const mods = rolesByFile.get(fp.toLowerCase()) || [];
       const isUnused = isChecked && unusedSet.has(fp.toLowerCase());
       let role = "RTL";
       let roleCls = "rtl";
-      if (cfg.svTbTopModule && effectiveMode === "sv_binary" && mods.some((m) => m.name === cfg.svTbTopModule)) {
-        role = "SV-TB";
-        roleCls = "tb";
-      } else if (mods.some((m) => m.name === cfg.topModule)) {
+      if (mods.some((m) => m.name === cfg.topModule)) {
         role = "TOP";
         roleCls = "top";
-      } else if (mods.some((m) => m.isTestbench)) {
-        role = "SV-TB";
-        roleCls = "tb";
       } else if (isUnused) {
         role = "UNUSED";
         roleCls = "unused";
@@ -1970,7 +2060,7 @@
                  <button class="mini-icon-btn btn-rtl-dn" title="Move later in compile order">↓</button>`
               : ""
           }
-          <button class="mini-icon-btn btn-rtl-rm" title="Remove from workspace list">×</button>
+          <button class="mini-icon-btn btn-rtl-rm" title="Remove from project setup">×</button>
         </div>`;
 
       row.querySelector(".rtl-chk")?.addEventListener("change", (ev) => {
@@ -2188,10 +2278,17 @@
         const items = [];
         if (!node.missing) {
           items.push({
-            label: `Set "${node.moduleName}" as Top Module (Manual)`,
+            label: `Set "${node.moduleName}" as DUT Top Module`,
             disabled: node.moduleName === cfg.topModule && cfg.topModuleAuto === false,
             onClick: () => vscode.postMessage({ type: "setTopModule", topModule: node.moduleName, auto: false }),
           });
+          if (node.kind !== "interface") {
+            items.push({
+              label: `Run "${node.moduleName}" as SV Testbench Top`,
+              disabled: node.moduleName === cfg.svTbTopModule && cfg.simMode === "sv_binary",
+              onClick: () => vscode.postMessage({ type: "markAsSvTb", moduleName: node.moduleName }),
+            });
+          }
         }
         if (cfg.topModuleAuto === false) {
           items.push({
@@ -2269,9 +2366,13 @@
     renderRtlHierarchyTree();
 
     const simModeSel = $("simModeSelect");
+    const activeSimMode = cfg.simMode || "auto";
     if (simModeSel && document.activeElement !== simModeSel) {
-      simModeSel.value = cfg.simMode || "auto";
+      simModeSel.value = activeSimMode;
     }
+    document.querySelectorAll("#flowSegmented .seg-btn[data-sim-mode]").forEach((btn) => {
+      btn.classList.toggle("active", btn.getAttribute("data-sim-mode") === activeSimMode);
+    });
 
     const effMode = meta.effectiveRunnerMode || "python";
     const svTbCands = Array.from(
@@ -2280,17 +2381,19 @@
         ...(scan.modules || []).filter((m) => m.isTestbench).map((m) => m.name),
       ])
     );
+    const isSvFlow = effMode === "sv_binary";
     const svSec = $("svTbSection");
     const pySec = $("pyTbSection");
     if (svSec) {
-      const showSv = effMode === "sv_binary" || cfg.simMode === "sv_binary" || svTbCands.length > 0;
-      svSec.style.display = showSv ? "block" : "none";
+      svSec.style.display = isSvFlow ? "block" : "none";
     }
     if (pySec) {
-      pySec.style.opacity = effMode === "sv_binary" ? "0.52" : "1";
+      pySec.style.display = isSvFlow ? "none" : "block";
+      pySec.style.opacity = "1";
     }
 
     const svTopSel = $("svTbTopSelect");
+    const activeSvTb = cfg.svTbTopModule || svTbCands[0] || "";
     if (svTopSel) {
       const allNonPkg = Array.from(
         new Set([...svTbCands, ...(scan.modules || []).filter((m) => m.kind !== "package").map((m) => m.name)])
@@ -2298,7 +2401,7 @@
       svTopSel.innerHTML = "";
       const emp = document.createElement("option");
       emp.value = "";
-      emp.textContent = svTbCands.length > 0 ? "-- Auto SV Testbench --" : "(no SV testbench module detected)";
+      emp.textContent = svTbCands.length > 0 ? "-- Auto SV Testbench --" : "(no SV testbench uploaded/detected)";
       svTopSel.appendChild(emp);
       for (const n of allNonPkg) {
         const opt = document.createElement("option");
@@ -2306,7 +2409,50 @@
         opt.textContent = `${n}${svTbCands.includes(n) ? " [SV TB]" : ""}`;
         svTopSel.appendChild(opt);
       }
-      svTopSel.value = cfg.svTbTopModule || svTbCands[0] || "";
+      svTopSel.value = activeSvTb;
+    }
+
+    const svListEl = $("svTbFileList");
+    if (svListEl) {
+      svListEl.innerHTML = "";
+      const svTbMods = (scan.modules || []).filter(
+        (m) => m.kind !== "package" && (m.isTestbench || m.name === activeSvTb)
+      );
+      const svTbByFile = new Map();
+      for (const m of svTbMods) {
+        if (!svTbByFile.has(m.filePath)) svTbByFile.set(m.filePath, []);
+        svTbByFile.get(m.filePath).push(m.name);
+      }
+      if (svTbByFile.size === 0) {
+        svListEl.innerHTML = `<div class="val-detail" style="padding:4px 2px;">No SystemVerilog testbenches staged yet — drop or upload a <code>.sv</code> TB above, or click <strong>New</strong>.</div>`;
+      } else {
+        for (const [fp, mNames] of svTbByFile.entries()) {
+          const isAct = mNames.includes(activeSvTb);
+          const row = document.createElement("div");
+          row.className = `file-item${isAct ? " tb-active" : ""}`;
+          row.innerHTML = `
+            <span class="file-role tb">${isAct ? "ACTIVE" : "SV"}</span>
+            <span class="file-name" title="${escapeHtml(fp)}">${escapeHtml(basename(fp))} <span class="val-detail">(${escapeHtml(mNames[0])})</span></span>
+            <div class="file-actions">
+              ${isAct ? "" : `<button class="mini-icon-btn btn-svtb-use" title="Activate SV Testbench">✓</button>`}
+              <button class="mini-icon-btn btn-svtb-open" title="Open Testbench">↗</button>
+              <button class="mini-icon-btn btn-svtb-rm" title="Remove from setup">×</button>
+            </div>`;
+          row.querySelector(".file-name")?.addEventListener("click", () => {
+            vscode.postMessage({ type: "setSvTbTop", svTbTopModule: mNames[0] });
+          });
+          row.querySelector(".btn-svtb-use")?.addEventListener("click", () => {
+            vscode.postMessage({ type: "setSvTbTop", svTbTopModule: mNames[0] });
+          });
+          row.querySelector(".btn-svtb-open")?.addEventListener("click", () => {
+            vscode.postMessage({ type: "openFile", filePath: fp });
+          });
+          row.querySelector(".btn-svtb-rm")?.addEventListener("click", () => {
+            vscode.postMessage({ type: "removeTestbench", filePath: fp });
+          });
+          svListEl.appendChild(row);
+        }
+      }
     }
 
     const tbSel = $("testFileSelect");
@@ -2349,11 +2495,11 @@
             <button class="mini-icon-btn btn-tb-rm" title="Unlink from workspace list">×</button>
           </div>`;
         row.querySelector(".file-name")?.addEventListener("click", () => {
-          pushConfigUpdate({ testFilePath: tf.filePath, testcase: "" });
+          pushConfigUpdate({ testFilePath: tf.filePath, testcase: "", simMode: "python" });
           renderDesignAndTbCard();
         });
         row.querySelector(".btn-tb-use")?.addEventListener("click", () => {
-          pushConfigUpdate({ testFilePath: tf.filePath, testcase: "" });
+          pushConfigUpdate({ testFilePath: tf.filePath, testcase: "", simMode: "python" });
           renderDesignAndTbCard();
         });
         row.querySelector(".btn-tb-open")?.addEventListener("click", () => {
@@ -3205,16 +3351,23 @@
         for (const fc of (cov.files || []).slice(0, 12)) {
           const fRow = document.createElement("div");
           fRow.className = "cov-file-row";
-          const pct = Math.round(fc.line_pct || 0);
-          const tier = pct >= 90 ? "cov-hi" : pct >= 60 ? "cov-mid" : "cov-low";
-          const missed = (fc.line_misses || fc.uncovered_lines || []).slice(0, 8);
+          const hitCnt = Array.isArray(fc.line_hits) ? fc.line_hits.length : 0;
+          const missArr = Array.isArray(fc.line_misses) ? fc.line_misses : Array.isArray(fc.uncovered_lines) ? fc.uncovered_lines : [];
+          const hasLinePts = hitCnt + missArr.length > 0;
+          const hasTogglePts = Number(fc.toggle_total || 0) > 0;
+          const pct = hasLinePts ? Math.round(fc.line_pct || 0) : hasTogglePts ? Math.round(fc.toggle_pct || 0) : null;
+          const pillTxt = hasLinePts ? `${pct}%` : hasTogglePts ? `Tgl ${pct}%` : "N/A";
+          const tier = pct === null ? "cov-hi" : pct >= 90 ? "cov-hi" : pct >= 60 ? "cov-mid" : "cov-low";
+          const missed = missArr.slice(0, 8);
           fRow.innerHTML = `
             <div class="cov-file-head">
               <span class="file-name" title="${escapeHtml(fc.file_path)}">${escapeHtml(basename(fc.file_path))}</span>
-              <span class="tree-cov-pill ${tier}">${pct}%</span>
+              <span class="tree-cov-pill ${tier}">${pillTxt}</span>
             </div>
             ${
-              missed.length > 0
+              !hasLinePts
+                ? `<div class="val-detail">${hasTogglePts ? `${fc.toggle_covered}/${fc.toggle_total} toggle bits hit (0 procedural line points)` : "Structural wrapper (0 procedural line points)"}</div>`
+                : missed.length > 0
                 ? `<div class="cov-missed-lines"><span class="val-detail">Uncovered: </span>${missed
                     .map((ln) => `<button class="cov-line-pill" data-ln="${ln}">L${ln}</button>`)
                     .join("")}</div>`

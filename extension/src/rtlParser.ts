@@ -381,7 +381,7 @@ export function scanWorkspaceDirectory(
           dataFiles.push(fullPath);
         } else if (ext === ".py") {
           pythonFiles.push(fullPath);
-        } else if (ext === ".f") {
+        } else if (ext === ".f" || ext === ".vc") {
           filelistFiles.push(fullPath);
         }
       }
@@ -399,7 +399,7 @@ export function scanWorkspaceDirectory(
       else if (HEADER_EXTS.has(ext) && !headerFiles.includes(fp)) headerFiles.push(fp);
       else if (DATA_EXTS.has(ext) && !dataFiles.includes(fp)) dataFiles.push(fp);
       else if (ext === ".py" && !pythonFiles.includes(fp)) pythonFiles.push(fp);
-      else if (ext === ".f" && !filelistFiles.includes(fp)) filelistFiles.push(fp);
+      else if ((ext === ".f" || ext === ".vc") && !filelistFiles.includes(fp)) filelistFiles.push(fp);
     }
   }
 
@@ -472,7 +472,7 @@ export async function scanWorkspaceDirectoryAsync(
         else if (HEADER_EXTS.has(ext)) headerFiles.push(fullPath);
         else if (DATA_EXTS.has(ext)) dataFiles.push(fullPath);
         else if (ext === ".py") pythonFiles.push(fullPath);
-        else if (ext === ".f") filelistFiles.push(fullPath);
+        else if (ext === ".f" || ext === ".vc") filelistFiles.push(fullPath);
       }
     }
   }
@@ -488,7 +488,7 @@ export async function scanWorkspaceDirectoryAsync(
       else if (HEADER_EXTS.has(ext) && !headerFiles.includes(fp)) headerFiles.push(fp);
       else if (DATA_EXTS.has(ext) && !dataFiles.includes(fp)) dataFiles.push(fp);
       else if (ext === ".py" && !pythonFiles.includes(fp)) pythonFiles.push(fp);
-      else if (ext === ".f" && !filelistFiles.includes(fp)) filelistFiles.push(fp);
+      else if ((ext === ".f" || ext === ".vc") && !filelistFiles.includes(fp)) filelistFiles.push(fp);
     }
   }
 
@@ -514,6 +514,156 @@ export async function scanWorkspaceDirectoryAsync(
 
   return {
     workspaceRoot: rootDir,
+    rtlFiles,
+    headerFiles,
+    dataFiles,
+    pythonFiles,
+    filelistFiles,
+    modules,
+    testFiles,
+    presets,
+  };
+}
+
+export interface RustScanPayload {
+  scan_ms?: number;
+  root?: string;
+  rtl_files?: string[];
+  header_files?: string[];
+  data_files?: string[];
+  python_files?: string[];
+  filelist_files?: string[];
+  rtl_meta?: Array<{
+    path: string;
+    includes?: string[];
+    has_dumpfile?: boolean;
+    is_testbench_file?: boolean;
+  }>;
+  modules?: Array<{
+    name: string;
+    kind: string;
+    is_interface?: boolean;
+    is_package?: boolean;
+    is_testbench?: boolean;
+    file_path: string;
+    line: number;
+    ports?: Array<{ name: string; direction: string; width?: string }>;
+    parameters?: Array<{ name: string; default_value?: string }>;
+    instantiations?: Array<{ module_name: string; instance_name: string; line: number }>;
+    packages_used?: string[];
+    has_dumpfile?: boolean;
+  }>;
+}
+
+export function rustScanToWorkspaceResult(
+  payload: RustScanPayload,
+  rootDirHost: string,
+  mapToHost: (p: string) => string = (p) => p,
+  _defines: string[] = []
+): WorkspaceScanResult {
+  const rtlFilesRaw = Array.from(new Set((payload.rtl_files || []).map(mapToHost))).sort();
+  const headerFiles = Array.from(new Set((payload.header_files || []).map(mapToHost))).sort();
+  const dataFiles = Array.from(new Set((payload.data_files || []).map(mapToHost))).sort();
+  const pythonFiles = Array.from(new Set((payload.python_files || []).map(mapToHost))).sort();
+  const filelistFiles = Array.from(new Set((payload.filelist_files || []).map(mapToHost))).sort();
+
+  const metaByPath = new Map<string, { includes: string[]; hasDumpfile: boolean }>();
+  for (const m of payload.rtl_meta || []) {
+    const hp = path.normalize(mapToHost(m.path)).toLowerCase();
+    metaByPath.set(hp, {
+      includes: m.includes || [],
+      hasDumpfile: Boolean(m.has_dumpfile),
+    });
+  }
+
+  const modules: ModuleInfo[] = (payload.modules || []).map((rm) => {
+    const hostPath = mapToHost(rm.file_path);
+    const meta = metaByPath.get(path.normalize(hostPath).toLowerCase());
+    const insts = (rm.instantiations || []).map((inst) => ({
+      moduleName: inst.module_name,
+      instanceName: inst.instance_name,
+      line: inst.line,
+    }));
+    const ports = (rm.ports || []).map((p) => {
+      const w = p.width || "";
+      const dir: "input" | "output" | "inout" =
+        p.direction === "output" ? "output" : p.direction === "inout" ? "inout" : "input";
+      return {
+        name: p.name,
+        direction: dir,
+        widthExpr: w,
+        bitWidth: estimateBitWidth(w),
+      };
+    });
+    const kind =
+      rm.is_package || rm.kind === "package"
+        ? ("package" as const)
+        : rm.is_interface || rm.kind === "interface"
+        ? ("interface" as const)
+        : ("module" as const);
+    return {
+      name: rm.name,
+      kind,
+      filePath: hostPath,
+      line: rm.line || 1,
+      parameters: (rm.parameters || []).map((p) => p.name),
+      ports,
+      instantiatedModules: Array.from(new Set(insts.map((i) => i.moduleName))),
+      instantiations: insts,
+      importedPackages: rm.packages_used || [],
+      includes: meta?.includes || [],
+      isTestbench: Boolean(rm.is_testbench || rm.kind === "program"),
+      hasDumpfile: Boolean(rm.has_dumpfile || meta?.hasDumpfile),
+    };
+  });
+
+  // Sort RTL files cleanly by role & package dependency without re-reading files via fs
+  const modsByFile = new Map<string, ModuleInfo[]>();
+  const pkgOwner = new Map<string, string>();
+  for (const m of modules) {
+    const k = m.filePath;
+    const arr = modsByFile.get(k) || [];
+    arr.push(m);
+    modsByFile.set(k, arr);
+    if (m.kind === "package") pkgOwner.set(m.name, k);
+  }
+  const depsByFile = new Map<string, Set<string>>();
+  for (const fp of rtlFilesRaw) {
+    const deps = new Set<string>();
+    for (const m of modsByFile.get(fp) || []) {
+      for (const pName of m.importedPackages || []) {
+        const owner = pkgOwner.get(pName);
+        if (owner && owner !== fp) deps.add(owner);
+      }
+    }
+    depsByFile.set(fp, deps);
+  }
+  const rankFile = (fp: string): number => {
+    const ms = modsByFile.get(fp) || [];
+    if (ms.some((m) => m.kind === "package")) return 0;
+    if (ms.some((m) => m.kind === "interface")) return 1;
+    if (ms.length > 0 && ms.every((m) => m.isTestbench)) return 3;
+    return 2;
+  };
+  const prioritized = [...rtlFilesRaw].sort((a, b) => rankFile(a) - rankFile(b) || a.localeCompare(b));
+  const rtlFiles: string[] = [];
+  const visited = new Set<string>();
+  const visiting = new Set<string>();
+  const visitFile = (fp: string) => {
+    if (visited.has(fp) || visiting.has(fp)) return;
+    visiting.add(fp);
+    for (const d of depsByFile.get(fp) || []) visitFile(d);
+    visiting.delete(fp);
+    visited.add(fp);
+    rtlFiles.push(fp);
+  };
+  for (const fp of prioritized) visitFile(fp);
+
+  const testFiles = pythonFiles.map((pyFile) => parsePythonTestFile(pyFile));
+  const presets = detectProjectPresets(rootDirHost, rtlFiles, pythonFiles, filelistFiles);
+
+  return {
+    workspaceRoot: rootDirHost,
     rtlFiles,
     headerFiles,
     dataFiles,

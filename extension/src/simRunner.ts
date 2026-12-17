@@ -4,6 +4,7 @@ import * as fs from "fs";
 import * as path from "path";
 import * as vscode from "vscode";
 import { parseVerilatorDiagnostics } from "./preflight";
+import { RustScanPayload, rustScanToWorkspaceResult } from "./rtlParser";
 import {
   DesignAnalysis,
   DoctorReport,
@@ -12,8 +13,10 @@ import {
   SimulationConfig,
   SimulationResult,
   TestCaseResult,
+  WorkspaceScanResult,
 } from "./types";
 import {
+  execCaptureAsync,
   hostToWslPath,
   isWindowsHost,
   ProcessController,
@@ -120,6 +123,54 @@ function convertScopePaths(sc: SchematicScope, distro: string): void {
     for (const h of n.hazards || []) {
       if (h.file_path) h.file_path = convertLoc(h.file_path);
     }
+  }
+}
+
+export async function runRustWorkspaceScanAsync(
+  extensionPath: string,
+  rootDirHost: string,
+  extraFiles: string[] = [],
+  defines: string[] = []
+): Promise<WorkspaceScanResult | null> {
+  if (!rootDirHost || !fs.existsSync(rootDirHost)) {
+    return null;
+  }
+  const bundled = path.join(extensionPath, "resources", "bin", "verif-analyzer");
+  const devBuilt = path.join(extensionPath, "rust", "verif-analyzer", "target", "release", "verif-analyzer");
+  const hostBin = fs.existsSync(bundled) ? bundled : fs.existsSync(devBuilt) ? devBuilt : "";
+  if (!hostBin) {
+    return null;
+  }
+
+  const win = isWindowsHost();
+  const vsCfg = vscode.workspace.getConfiguration("silleypoint");
+  const distro = vsCfg.get<string>("wslDistro", "Ubuntu") || "Ubuntu";
+
+  const scanArgs: string[] = [
+    "--scan",
+    win ? hostToWslPath(rootDirHost) : rootDirHost,
+  ];
+  for (const ef of extraFiles) {
+    if (ef && fs.existsSync(ef)) {
+      scanArgs.push("--extra-file", win ? hostToWslPath(ef) : ef);
+    }
+  }
+  if (defines.length > 0) {
+    scanArgs.push("--defines", defines.join(","));
+  }
+
+  const res = win
+    ? await execCaptureAsync("wsl.exe", ["-d", distro, "-e", hostToWslPath(hostBin), ...scanArgs], 12000)
+    : await execCaptureAsync(hostBin, scanArgs, 8000);
+  if (res.code !== 0 || !res.stdout) {
+    return null;
+  }
+  try {
+    const payload = JSON.parse(res.stdout) as RustScanPayload;
+    const mapToHost = win ? (p: string) => wslToHostPath(p, distro) : (p: string) => p;
+    return rustScanToWorkspaceResult(payload, rootDirHost, mapToHost, defines);
+  } catch {
+    return null;
   }
 }
 

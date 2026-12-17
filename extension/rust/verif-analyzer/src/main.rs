@@ -46,8 +46,18 @@ struct Args {
     prev: Option<PathBuf>,
     #[arg(long, default_value = "")]
     top: String,
+    /// Optional workspace directory for parallel Rust RTL/TB pre-scan mode
     #[arg(long)]
-    out: PathBuf,
+    scan: Option<PathBuf>,
+    /// Optional external RTL/TB files outside --scan root to include in scan
+    #[arg(long = "extra-file")]
+    extra_files: Vec<PathBuf>,
+    /// Optional preprocessor defines (comma-separated) for scan/analysis
+    #[arg(long, value_delimiter = ',')]
+    defines: Vec<String>,
+    /// Output JSON file path (optional in --scan mode; prints to stdout if omitted)
+    #[arg(long)]
+    out: Option<PathBuf>,
     #[arg(long, default_value_t = 40)]
     max_signals: usize,
 }
@@ -311,8 +321,22 @@ fn package_scopes_for_output(
     Ok((manifest, inlined))
 }
 
+mod scanner;
+
 fn main() -> Result<(), String> {
     let args = Args::parse();
+    if let Some(ref scan_dir) = args.scan {
+        return scanner::run_scan_cli(
+            scan_dir,
+            &args.extra_files,
+            &args.defines,
+            args.out.as_deref(),
+        );
+    }
+    let out_path = args
+        .out
+        .clone()
+        .ok_or_else(|| "Missing required --out <PATH> argument".to_string())?;
     let t0 = Instant::now();
 
     let parsed_ast = match (&args.tree, &args.meta) {
@@ -481,9 +505,9 @@ fn main() -> Result<(), String> {
         });
     }
     let (scope_manifest, inlined_schematics) =
-        package_scopes_for_output(&args.out, &top_module, schematics)?;
+        package_scopes_for_output(&out_path, &top_module, schematics)?;
     let (cross_traces_rel_path, inlined_cross_traces) =
-        package_cross_traces_for_output(&args.out, cross_traces)?;
+        package_cross_traces_for_output(&out_path, cross_traces)?;
 
     let analyze_ms = t0.elapsed().as_secs_f64() * 1000.0;
 
@@ -512,12 +536,12 @@ fn main() -> Result<(), String> {
         netlist_diff,
     };
 
-    if let Some(parent) = args.out.parent() {
+    if let Some(parent) = out_path.parent() {
         fs::create_dir_all(parent).map_err(|e| format!("Failed creating output dir: {e}"))?;
     }
     let json_text = serde_json::to_string(&out_payload)
         .map_err(|e| format!("JSON serialize error: {e}"))?;
-    fs::write(&args.out, json_text).map_err(|e| format!("Failed writing output: {e}"))?;
+    fs::write(&out_path, json_text).map_err(|e| format!("Failed writing output: {e}"))?;
 
     println!(
         "[ANALYZER] Rust ({}) analyzed {} signals ({} selected) and {} scopes ({} inlined) in {:.1} ms",

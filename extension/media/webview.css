@@ -37,10 +37,10 @@ body {
   flex-direction: column;
 }
 
-/* ---------- Top Toolbar & Chrome ---------- */
+/* ---------- Streamlined Studio Chrome ---------- */
 .top-chrome {
   flex: 0 0 auto;
-  padding: 6px 8px 0 8px;
+  padding: 7px 9px 0 9px;
   border-bottom: 1px solid var(--vr-border);
   background: var(--vscode-sideBar-background, var(--vscode-editor-background));
 }
@@ -56,27 +56,42 @@ body {
   display: flex;
   align-items: center;
   flex-wrap: wrap;
-  gap: 4px;
+  gap: 3px;
+}
+
+.chrome-right {
+  display: flex;
+  align-items: center;
+  gap: 5px;
+  flex: 0 0 auto;
+}
+
+.tb-sep {
+  width: 1px;
+  height: 16px;
+  margin: 0 3px;
+  background: var(--vr-border);
 }
 
 .icon-btn {
   display: inline-flex;
   align-items: center;
   justify-content: center;
-  width: 26px;
-  height: 26px;
-  padding: 0;
+  gap: 4px;
+  min-width: 26px;
+  height: 25px;
+  padding: 0 5px;
   border-radius: var(--vr-radius-sm);
-  border: 1px solid var(--vr-border);
-  background: rgba(128, 128, 128, 0.1);
+  border: 1px solid transparent;
+  background: transparent;
   color: var(--vscode-foreground);
   cursor: pointer;
   transition: background-color 110ms ease, border-color 110ms ease, transform 90ms ease;
 }
 
 .icon-btn:hover:not(:disabled) {
-  background: rgba(128, 128, 128, 0.24);
-  border-color: var(--vscode-focusBorder, #007fd4);
+  background: rgba(128, 128, 128, 0.2);
+  border-color: var(--vr-border);
 }
 
 .icon-btn:active:not(:disabled) {
@@ -84,18 +99,102 @@ body {
 }
 
 .icon-btn:disabled {
-  opacity: 0.38;
+  opacity: 0.34;
   cursor: not-allowed;
 }
 
-.icon-btn.primary {
+.icon-btn.primary.cta-run {
+  height: 25px;
+  padding: 0 9px;
+  font-size: 11px;
+  font-weight: 600;
+  border-radius: var(--vr-radius-sm);
   background: var(--vr-accent);
   color: var(--vr-accent-fg);
   border-color: transparent;
 }
 
-.icon-btn.primary:hover:not(:disabled) {
+.icon-btn.primary.cta-run:hover:not(:disabled) {
   background: var(--vscode-button-hoverBackground, #1177bb);
+}
+
+@media (max-width: 340px) {
+  .icon-btn.primary.cta-run span {
+    display: none;
+  }
+  .icon-btn.primary.cta-run {
+    padding: 0 6px;
+  }
+}
+
+.doctor-chip {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  height: 20px;
+  padding: 0 7px;
+  border-radius: 999px;
+  font-size: 10px;
+  font-weight: 600;
+  border: 1px solid var(--vr-border);
+  background: rgba(128, 128, 128, 0.1);
+  color: var(--vr-muted);
+  cursor: pointer;
+}
+
+.doctor-chip .doc-dot {
+  width: 6px;
+  height: 6px;
+  border-radius: 50%;
+  background: var(--vr-muted);
+}
+
+.doctor-chip.ok {
+  color: #56d364;
+  border-color: rgba(46, 160, 67, 0.35);
+  background: rgba(46, 160, 67, 0.1);
+}
+
+.doctor-chip.ok .doc-dot {
+  background: #56d364;
+}
+
+.doctor-chip.warn {
+  color: #e3b341;
+  border-color: rgba(210, 153, 34, 0.5);
+  background: rgba(210, 153, 34, 0.14);
+}
+
+.doctor-chip.warn .doc-dot {
+  background: #e3b341;
+}
+
+.progress-track {
+  height: 2px;
+  width: 100%;
+  margin-top: 4px;
+  border-radius: 2px;
+  background: rgba(128, 128, 128, 0.14);
+  overflow: hidden;
+}
+
+.progress-fill {
+  height: 100%;
+  width: 0%;
+  background: transparent;
+  transition: width 220ms ease, background-color 180ms ease;
+}
+
+.progress-fill.active {
+  background: #388bfd;
+}
+
+.progress-fill.pass {
+  background: #2ea043;
+}
+
+.progress-fill.error {
+  background: #f85149;
 }
 
 .icon-btn.danger {
@@ -368,7 +467,145 @@ body {
   display: none;
 }
 
-/* ---------- Cards, Fields, Buttons ---------- */
+/* ---------- Studio Cards, Preset Bar, Segmented Switcher & Accordions ---------- */
+.studio-card {
+  border-radius: 7px;
+  padding: 9px 10px;
+  border: 1px solid var(--vr-border);
+  background: rgba(128, 128, 128, 0.055);
+}
+
+.title-cluster {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+}
+
+.muted-pill {
+  font-size: 10px;
+  font-weight: 500;
+  padding: 1px 6px;
+  border-radius: 999px;
+  border: 1px solid var(--vr-border);
+  background: rgba(128, 128, 128, 0.09);
+  color: var(--vr-muted);
+}
+
+.preset-bar {
+  display: flex;
+  align-items: center;
+  gap: 4px;
+  padding: 5px 7px;
+  border-radius: var(--vr-radius);
+  border: 1px solid var(--vr-border);
+  background: rgba(128, 128, 128, 0.06);
+}
+
+.preset-bar select {
+  flex: 1 1 auto;
+  min-width: 0;
+}
+
+.segmented-control {
+  display: inline-flex;
+  align-items: center;
+  padding: 2px;
+  border-radius: var(--vr-radius-sm);
+  border: 1px solid var(--vr-border);
+  background: rgba(0, 0, 0, 0.16);
+  gap: 2px;
+}
+
+body.vscode-light .segmented-control {
+  background: rgba(128, 128, 128, 0.12);
+}
+
+.seg-btn {
+  border: none;
+  background: transparent;
+  color: var(--vr-muted);
+  font-size: 10.5px;
+  font-weight: 600;
+  padding: 2px 8px;
+  border-radius: 3px;
+  cursor: pointer;
+  transition: background-color 120ms ease, color 120ms ease;
+}
+
+.seg-btn:hover {
+  color: var(--vscode-foreground);
+}
+
+.seg-btn.active {
+  background: var(--vr-accent);
+  color: var(--vr-accent-fg);
+}
+
+.tb-action-bar {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  margin-bottom: 7px;
+  flex-wrap: wrap;
+}
+
+.flow-body {
+  padding-top: 2px;
+}
+
+.top-row-header {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 6px;
+  margin-bottom: 4px;
+}
+
+.sub-label {
+  font-size: 10.5px;
+  font-weight: 600;
+  color: var(--vr-muted);
+  letter-spacing: 0.2px;
+}
+
+.sub-accordion {
+  margin-top: 7px;
+  padding-top: 6px;
+  border-top: 1px solid rgba(128, 128, 128, 0.18);
+}
+
+.sub-accordion > summary {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  list-style: none;
+}
+
+.accordion-card {
+  padding: 0;
+  overflow: hidden;
+}
+
+.accordion-summary {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  padding: 8px 10px;
+  margin: 0 !important;
+  cursor: pointer;
+  list-style: none;
+}
+
+.accordion-summary:hover {
+  background: rgba(128, 128, 128, 0.08);
+}
+
+.accordion-body {
+  padding: 4px 10px 10px 10px;
+  border-top: 1px solid rgba(128, 128, 128, 0.15);
+}
+
 .card {
   background: var(--vr-card-bg);
   border: 1px solid var(--vr-border);
