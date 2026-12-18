@@ -2,6 +2,29 @@
 
 All notable changes to **SilleyPoint** are documented in this file.
 
+## [0.6.1] - 2026-12-18
+
+Consecutive multi-project isolation, Vivado-style inline compound hierarchy routing, full zero-hardcoding cleanup, and VaporView waveform/sync reliability release.
+
+### Added
+- **Vivado-Style Inline Hierarchy & Compound Block Routing (`schematicRenderer.ts`, `webview.js`, `viewProvider.ts`, `webview.css`)**:
+  - Added recursive compound container layout (`elk.hierarchyHandling: "INCLUDE_CHILDREN"`, `"elk.portConstraints": "FIXED_SIDE"`, `elk.aspectRatio: "1.65"`) so top-level module schematics expand child sub-instances and sub-submodules inline inside framed blocks with `[+]`/`[-]` toggles and cycling **Inline Auto / +1 / +2 / Flat** toolbar control.
+  - Added lazy child scope batching (`requestScopesBatch` / `scopesBatchData`) plus automatic top-module scope matching across project switches.
+- **Structural Pipeline Stage & Boundary Preservation (`verif-analyzer` `0.6.1`, `ast.rs`, `schematic.rs`)**:
+  - Updated `build_structural_projection` to retain sequential registers (`always_ff`, `always_latch`, `fsm`) alongside submodules and ports so pipelined designs show stage-to-stage register datapaths cleanly.
+  - Added `unwrap_combinational_stmts` and `split_independent_comb_components` in `ast.rs` to separate disjoint combinational statements inside single `always_comb`/`always_mux` blocks and eliminate cross-coupled false pin routing and mismatched net/width labels.
+- **Test Coverage (`extension/test/v061_suite.test.ts` + Rust unit test)**: Added regression checks for async VaporView session sync polling, non-hardcoded webview inspection, ELK port namespacing, Wire label collision avoidance, and structural sequential preservation.
+
+### Fixed
+- **Consecutive Second-Project Schematic & Viewport Fit Failure**:
+  - Fixed `getActiveProjectRoot()` in `viewProvider.ts` not to overwrite another preset's `sim_out`, invalidated stale build/analysis state across preset/project switches, tracked `renderedTopModule`/`renderedProjectRoot` in `webview.js` to reset stale `activeScopeId` and hierarchy expansion state, added double-`rAF` refitting when transitioning into hidden tabs, and fixed stale async ELK render race overwrites via `renderedScopeId` tracking.
+  - Updated `run_sim.py` `.verif_build_meta` tracking (`compile_top` and `top_module`) to clear stale `Vtop*`/`design.tree.json` artifacts when reusing `sim_build/` across different projects.
+- **Missing Inter-Module Wires & Overlapping Labels (`schematicRenderer.ts`)**: Fixed global ELK port-ID collisions across sibling instances sharing pin names via `makeElkPortId(absNodeId, portId)` and added `pickBestLabelPos` bounding-box placement against nodes and previously placed edge labels.
+- **Waveform Import & Sync to VaporView / Sync Nets**:
+  - Fixed `"1PicoSeconds"` -> `"ps"` `displayTimeUnit` mapping in `vaporview_session.rs` and `vaporviewBridge.ts`.
+  - Fixed false `"synced"` reporting and race conditions after `loadViewerState` (which returns before VaporView finishes async WASM netlist lookups) by polling `getViewerState`, focusing panels reliably before `vaporview.reloadFile`, normalizing `TOP.` WCP candidates, and keeping **Sync to VaporView** / **Sync Nets** active via `latestWaveformPath`.
+- **Zero-Hardcoding Audit (`webview.js`)**: Removed the hardcoded ISA ABI register name table from the Memory / Array Inspector modal so memory rows display purely structural hex indices across any design.
+
 ## [0.6.0] - 2026-12-17
 
 Reliability, speed, and UX overhaul featuring the **Streamlined Studio UI**, **Rust Parallel Workspace Pre-Scan**, **Strict Per-Preset Isolation**, **Seamless SV/Python Testbench Upload & Drag-Drop**, and **Cold-WSL Auto-Venv Doctor Fixes**.

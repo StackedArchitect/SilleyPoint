@@ -2,6 +2,13 @@
 
 All notable changes to **SilleyPoint** are documented in this file.
 
+## [0.6.1] - 2026-12-18
+
+- **Vivado-Style Inline Hierarchy & Pipeline Register Routing (`schematicRenderer.ts`, `verif-analyzer 0.6.1`)**: Render nested sub-instances and sequential registers inline inside framed compound containers (`Inline Auto / +1 / +2 / Flat`) with `[+]`/`[-]` toggles, preserve `always_ff`/`always_latch`/`fsm` registers in **Structural** mode, split independent `always_comb` paths in `ast.rs`, fix sibling ELK port-ID collisions (`makeElkPortId`), and prevent overlapping staircase wire labels.
+- **Consecutive Multi-Project Schematic & Viewport Fit Fix**: Reset `activeScopeId`, hierarchy expansion state, and `sim_out`/`sim_build` target metadata cleanly across consecutive projects (`viewProvider.ts`, `webview.js`, `run_sim.py`), match the active Top Module scope automatically, and prevent stale async ELK overwrites / 0x0 hidden-tab scale collapses.
+- **Waveform Import & Sync to VaporView / Sync Nets Fix (`vaporviewBridge.ts`, `vaporview_session.rs`)**: Fixed `"1PicoSeconds"` time unit formatting, wait for VaporView's async `loadViewerState` WASM netlist population (`getViewerState` polling + WCP/API fallbacks), eliminate false `"synced"` states, and keep **Sync Nets** enabled cleanly via `latestWaveformPath`.
+- **Zero Hardcoding**: Removed hardcoded ISA register ABI names from the Memory / Array Inspector so schematics, waveforms, and array views remain design-agnostic.
+
 ## [0.6.0] - 2026-12-17
 
 - **Streamlined Studio UI**: Replaced stacked toolbar/stepper clutter with a sleek single-row Studio header, 2px progress bar, collapsible **Tools OK** health chip, segmented **`Auto | SV | Python`** runner switcher, separated **RTL Design** vs **Verification & Testbench** lists, and clean Build & Regression accordions.

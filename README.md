@@ -4,7 +4,7 @@
   <p><strong>Zero-CLI RTL Verification Studio, Block Schematics, and Grouped VaporView Waveforms inside VS Code</strong></p>
   <p>
     <a href="https://github.com/StackedArchitect/SilleyPoint/actions/workflows/ci.yml"><img src="https://img.shields.io/badge/CI-Rust%20%2B%20TypeScript-blue?style=flat-square" alt="CI Status" /></a>
-    <img src="https://img.shields.io/badge/version-0.6.0-teal?style=flat-square" alt="Version 0.6.0" />
+    <img src="https://img.shields.io/badge/version-0.6.1-teal?style=flat-square" alt="Version 0.6.1" />
     <img src="https://img.shields.io/badge/Verilator-%3E%3D5.020%20(5.054%20tested)-orange?style=flat-square" alt="Verilator" />
     <img src="https://img.shields.io/badge/cocotb%20%2B%20pyuvm%20%2B%20SV%20--binary-purple?style=flat-square" alt="cocotb pyuvm and SystemVerilog" />
     <img src="https://img.shields.io/badge/license-MIT-green?style=flat-square" alt="MIT License" />
@@ -29,8 +29,8 @@ SilleyPoint unifies the entire loop inside VS Code:
 
 - **Works Seamlessly in Any RTL Codebase**: Drop files straight from VS Code Explorer or your desktop, upload `.py` (`cocotb` / `pyuvm`) or `.sv`/`.v` (`--binary`) testbenches, load `.f`/`.vc` filelists (`$(VAR)` expansion + `$readmemh` `.hex`/`.mem` staging), switch cleanly between isolated project profiles, and auto-detect the deepest DUT Top Module + submodule hierarchy (`Top -> Submodule -> Sub-submodule`).
 - **Streamlined Studio UI**: Minimal top toolbar with live progress bar, one-click segmented **`Auto | SV | Python`** runner switcher, isolated **RTL Design** vs **Verification & Testbench** lists, collapsible **Tools OK** health chip, and clean accordions for Verilator flags & multi-seed regressions.
-- **Rust-Accelerated Pre-Scan, AST & Waveform Engine**: `verif-analyzer 0.6.0` indexes large RTL/TB trees in parallel with `rayon`, skips unchanged AST/Verilator rebuilds via build & elaborate caching, parses `coverage.dat` (including `covergroup` and SVA `cover property`), and ranks signals into structured **VaporView** groups while keeping manual signals safe in **Pinned / Manual**.
-- **Deep Interactive Debug**: Explore zoom-LOD ELK schematics (**Detailed RTL** & **Structural**), **Time-Scrubber** clock-edge playback, **Toggle Heatmaps**, **CDC** badges, **Pin Base** structural diffs, async **FSM Diagrams**, **Cross-Hierarchy Traces**, **Array Fold**, **Register-File / Memory Array Inspector** (`x0`..`x31` ABI decode), inline **Coverage & Coverpoint Gutters**, bidirectional **VaporView -> Schematic** selection, SVG/PNG export, and clickable **Time-Jump** failures.
+- **Rust-Accelerated Pre-Scan, AST & Waveform Engine**: `verif-analyzer 0.6.1` indexes large RTL/TB trees in parallel with `rayon`, skips unchanged AST/Verilator rebuilds via build & elaborate caching, parses `coverage.dat` (including `covergroup` and SVA `cover property`), and ranks signals into structured **VaporView** groups while keeping manual signals safe in **Pinned / Manual**.
+- **Deep Interactive Debug**: Explore Vivado-style **Inline Auto / +1 / +2 / Flat** compound hierarchy schematics (**Detailed RTL** & **Structural** with stage registers preserved), **Time-Scrubber** clock-edge playback, **Toggle Heatmaps**, **CDC** badges, **Pin Base** structural diffs, async **FSM Diagrams**, **Cross-Hierarchy Traces**, **Array Fold**, **Register-File / Memory Array Inspector**, inline **Coverage & Coverpoint Gutters**, bidirectional **VaporView -> Schematic** selection, SVG/PNG export, and clickable **Time-Jump** failures.
 
 ---
 
@@ -96,10 +96,10 @@ Debug failing tests or coverage gaps in seconds directly inside the Console tab 
 ```mermaid
 flowchart LR
     UI["VS Code Webview\n(Streamlined Studio Setup, Schematic, Nets, Console)"] -->|config & actions| Host["Extension Host (TypeScript)\nPreset Isolation, Preflight, RTL/TB Manager"]
-    Host -->|"--scan (parallel rayon pre-scan)"| RustScan["verif-analyzer 0.6.0\nParallel SV/V/PY/Filelist Indexer"]
+    Host -->|"--scan (parallel rayon pre-scan)"| RustScan["verif-analyzer 0.6.1\nParallel SV/V/PY/Filelist Indexer"]
     Host -->|WSL2 / Native Shell| Py["Python Runner (run_sim.py)\nAuto-Venv Re-exec, .verif_elab_sig Cache, ccache Build"]
     Py -->|"-cc / --binary --trace-fst / --coverage"| Ver["Verilator + cocotb / pyuvm\ndump.fst + coverage.dat + results.xml + design.tree.json"]
-    Ver -->|"AST + FST/VCD + cov"| Rust["verif-analyzer 0.6.0\n(wellen + rayon + serde_json)"]
+    Ver -->|"AST + FST/VCD + cov"| Rust["verif-analyzer 0.6.1\n(wellen + rayon + serde_json)"]
     Rust -->|"analysis.json + scopes/ + dump.vaporview.json"| Host
     Host -->|"loadViewerState + WCP + Live Values"| VV["VaporView Extension\n(Waveform & Cursor Marker API)"]
     Host -->|"ELK Worker Layout"| Elk["elkjs Interactive SVG Canvas\n+ Export SVG/PNG"]
@@ -192,7 +192,7 @@ SilleyPoint/
 
 ## Roadmap (Toward RTL-to-GDS)
 
-SilleyPoint `v0.6.0` delivers the **Streamlined Studio UI**, **Rust Parallel Workspace Pre-Scan (`verif-analyzer --scan`)**, **AST Elaboration Caching**, **Cold-WSL Auto-Venv Doctor Repair**, **Strict Preset/Project Isolation**, and **Seamless Explorer/OS Upload & Auto-Switching** across both SystemVerilog (`--binary`) and Python (`cocotb`/`pyuvm`) workflows. Next milestones on the RTL-to-GDS roadmap:
+SilleyPoint `v0.6.1` delivers Vivado-style **Inline Compound Hierarchy Schematics** (with preserved pipeline stage registers in Structural mode), **Consecutive Multi-Project & Preset Isolation**, **Reliable VaporView Import & Sync**, **Streamlined Studio UI**, **Rust Parallel Workspace Pre-Scan (`verif-analyzer --scan`)**, and **Cold-WSL Auto-Venv Doctor Repair**. Next milestones on the RTL-to-GDS roadmap:
 
 - **v0.7**: Yosys synthesis & pre-PnR gate-level schematic preview inside the Workbench tab.
 - **v0.8**: OpenLane / OpenROAD RTL-to-GDSII run profiles, PPA metrics tracking, and timing critical-path visualization.

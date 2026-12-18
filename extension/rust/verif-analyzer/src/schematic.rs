@@ -573,9 +573,19 @@ fn build_structural_projection(
     nodes: &[SchematicNode],
     edges: &[SchematicEdge],
 ) -> (Vec<SchematicNode>, Vec<SchematicEdge>) {
-    let keep_types: HashSet<&str> = ["port_in", "port_out", "submodule", "interface"]
-        .into_iter()
-        .collect();
+    // Keep architectural blocks: ports, hierarchy instances, sequential registers, latches, and FSMs.
+    // Pure combinational glue (always_comb / always_mux / cont_assign / logic_cluster) is collapsed cleanly.
+    let keep_types: HashSet<&str> = [
+        "port_in",
+        "port_out",
+        "submodule",
+        "interface",
+        "always_ff",
+        "always_latch",
+        "fsm",
+    ]
+    .into_iter()
+    .collect();
 
     let kept_nodes: Vec<SchematicNode> = nodes
         .iter()
@@ -594,7 +604,8 @@ fn build_structural_projection(
         .collect();
 
     let mut structural_edges = Vec::new();
-    let mut dedup: HashSet<(String, String, String, String, String)> = HashSet::new();
+    let mut direct_dedup: HashSet<(String, String, String, String, String)> = HashSet::new();
+    let mut bridged_dedup: HashSet<(String, String, String, String)> = HashSet::new();
 
     for start_node in &kept_nodes {
         let Some(first_edges) = out_adj.get(start_node.id.as_str()) else {
@@ -612,7 +623,7 @@ fn build_structural_projection(
                     fe.target_port.clone(),
                     fe.net_name.clone(),
                 );
-                if dedup.insert(key) {
+                if direct_dedup.insert(key) {
                     structural_edges.push(SchematicEdge {
                         id: format!("se_{}", structural_edges.len()),
                         ..(**fe).clone()
@@ -622,7 +633,7 @@ fn build_structural_projection(
             }
 
             // Never bridge global clock/reset nets or traverse sequential flip-flop barriers
-            // (always_ff / always_latch) when projecting combinational glue between submodules.
+            // (always_ff / always_latch) when projecting combinational glue.
             if fe.kind == "clock" || fe.kind == "reset" {
                 continue;
             }
@@ -657,19 +668,47 @@ fn build_structural_projection(
                                 fe.source_port.clone(),
                                 ne.target_node.clone(),
                                 ne.target_port.clone(),
-                                fe.net_name.clone(),
                             );
-                            if dedup.insert(key) {
+                            if bridged_dedup.insert(key) {
+                                let same_signal = fe.net_name == ne.net_name
+                                    || split_base_and_slice(&fe.net_name).0
+                                        == split_base_and_slice(&ne.net_name).0;
+                                let (net_name, instance_path, width, kind) = if same_signal {
+                                    (
+                                        ne.net_name.clone(),
+                                        ne.instance_path.clone(),
+                                        ne.width,
+                                        ne.kind.clone(),
+                                    )
+                                } else if fe.width != ne.width || (fe.kind == "control" && ne.kind != "control") {
+                                    (
+                                        format!("{} ~> {}", fe.net_name, ne.net_name),
+                                        if !fe.instance_path.is_empty() {
+                                            fe.instance_path.clone()
+                                        } else {
+                                            ne.instance_path.clone()
+                                        },
+                                        fe.width,
+                                        fe.kind.clone(),
+                                    )
+                                } else {
+                                    (
+                                        ne.net_name.clone(),
+                                        ne.instance_path.clone(),
+                                        ne.width,
+                                        ne.kind.clone(),
+                                    )
+                                };
                                 structural_edges.push(SchematicEdge {
                                     id: format!("se_{}", structural_edges.len()),
-                                    net_name: fe.net_name.clone(),
-                                    instance_path: fe.instance_path.clone(),
+                                    net_name,
+                                    instance_path,
                                     source_node: start_node.id.clone(),
                                     source_port: fe.source_port.clone(),
                                     target_node: ne.target_node.clone(),
                                     target_port: ne.target_port.clone(),
-                                    width: fe.width.max(ne.width),
-                                    kind: ne.kind.clone(),
+                                    width,
+                                    kind,
                                     toggle_count: fe.toggle_count.max(ne.toggle_count),
                                     is_cdc: fe.is_cdc || ne.is_cdc,
                                     src_clock: fe.src_clock.clone().or_else(|| ne.src_clock.clone()),

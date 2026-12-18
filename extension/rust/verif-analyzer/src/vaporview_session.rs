@@ -52,10 +52,25 @@ fn color_index(color: &str) -> u32 {
 }
 
 fn extract_time_unit(timescale: &str) -> String {
-    for unit in ["fs", "ps", "ns", "us", "ms", "s"] {
-        if timescale.to_ascii_lowercase().ends_with(unit) {
+    let lower = timescale.to_ascii_lowercase();
+    for (pat, unit) in [
+        ("femto", "fs"),
+        ("pico", "ps"),
+        ("nano", "ns"),
+        ("micro", "us"),
+        ("milli", "ms"),
+        ("fs", "fs"),
+        ("ps", "ps"),
+        ("ns", "ns"),
+        ("us", "us"),
+        ("ms", "ms"),
+    ] {
+        if lower.contains(pat) {
             return unit.to_string();
         }
+    }
+    if lower == "s" || lower.ends_with("1s") {
+        return "s".to_string();
     }
     "ns".to_string()
 }

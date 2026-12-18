@@ -337,9 +337,55 @@ export class SilleyPointController implements vscode.WebviewViewProvider, vscode
   private getActiveProjectRoot(): string {
     if (this.activePresetId && this.scanResult.presets.length > 0) {
       const p = this.scanResult.presets.find((pr) => pr.id === this.activePresetId);
-      if (p) return p.rootDir;
+      if (p) {
+        const activeFiles = (this.config.rtlFiles || []).filter((f) => fs.existsSync(f));
+        if (activeFiles.length === 0) {
+          return p.rootDir;
+        }
+        const presetPrefix = path.normalize(path.resolve(p.rootDir)).toLowerCase() + path.sep;
+        const anyInsidePreset = activeFiles.some((fp) =>
+          path.normalize(path.resolve(fp)).toLowerCase().startsWith(presetPrefix)
+        );
+        if (anyInsidePreset) {
+          return p.rootDir;
+        }
+        // Files were replaced with files from a different project directory — avoid polluting preset p's sim_out
+        const externalMatch = this.scanResult.presets.find((cand) => {
+          const cp = path.normalize(path.resolve(cand.rootDir)).toLowerCase() + path.sep;
+          return activeFiles.some((fp) =>
+            path.normalize(path.resolve(fp)).toLowerCase().startsWith(cp)
+          );
+        });
+        if (externalMatch) {
+          return externalMatch.rootDir;
+        }
+        const firstDir = path.dirname(path.resolve(activeFiles[0]));
+        const parentBase = path.basename(firstDir).toLowerCase();
+        return parentBase === "rtl" || parentBase === "src" || parentBase === "hdl"
+          ? path.dirname(firstDir)
+          : firstDir;
+      }
     }
     return this.getWorkspaceRoot();
+  }
+
+  private invalidateAnalysisForProjectSwitch(clearResult = true): void {
+    this.analysis = null;
+    this.currentSchematicScopeId = "";
+    this.analysisVersion++;
+    if (clearResult) {
+      this.lastResult = null;
+      this.diagnostics = [];
+      this.regressionSummary = null;
+      this.vaporviewSync = {
+        status: "idle",
+        message: "",
+        addedCount: 0,
+        preservedCount: 0,
+      };
+      publishDiagnostics(this.diagCollection, []);
+    }
+    this.applyCoverageDecorations();
   }
 
   private async loadExistingAnalysisAsync(): Promise<void> {
@@ -1015,8 +1061,8 @@ export class SilleyPointController implements vscode.WebviewViewProvider, vscode
       this.config.dataFiles = parsed.dataFiles || [];
     }
 
-    this.analysis = null;
-    this.analysisVersion++;
+    this.invalidateAnalysisForProjectSwitch(true);
+    this.postAnalysisState();
     await this.refreshWorkspaceScanAsync();
     await this.loadExistingAnalysisAsync();
     this.applyCoverageDecorations();
@@ -1164,6 +1210,8 @@ export class SilleyPointController implements vscode.WebviewViewProvider, vscode
       this.analysis = res.analysis;
       this.analysisVersion++;
       this.applyCoverageDecorations();
+    } else if (this.analysis && this.analysis.top_module !== this.config.topModule) {
+      this.invalidateAnalysisForProjectSwitch(false);
     }
     this.status = res.cancelled ? "stopped" : res.passed ? "pass" : "fail";
     this.stage = res.passed ? "done" : "error";
@@ -1173,8 +1221,8 @@ export class SilleyPointController implements vscode.WebviewViewProvider, vscode
       (this.analysis?.scope_manifest && Object.keys(this.analysis.scope_manifest).length > 0)
     );
     const preferredTab = hasSchematic ? "schematic" : "console";
-    this.postMetaState(preferredTab);
     this.postAnalysisState();
+    this.postMetaState(preferredTab);
 
     if (res.passed) {
       vscode.window.setStatusBarMessage(
@@ -1316,6 +1364,8 @@ export class SilleyPointController implements vscode.WebviewViewProvider, vscode
       this.analysis = result.analysis;
       this.analysisVersion++;
       this.applyCoverageDecorations();
+    } else if (this.analysis && this.analysis.top_module !== compileTopModule) {
+      this.invalidateAnalysisForProjectSwitch(false);
     }
     this.status = result.cancelled ? "stopped" : result.passed ? "pass" : "fail";
 
@@ -1377,8 +1427,8 @@ export class SilleyPointController implements vscode.WebviewViewProvider, vscode
     const preferredTab =
       !result.passed && !result.cancelled ? "console" : hasSchematic ? "schematic" : "console";
 
-    this.postMetaState(preferredTab);
     this.postAnalysisState();
+    this.postMetaState(preferredTab);
 
     if (result.cancelled) {
       vscode.window.showInformationMessage("Simulation stopped.");
@@ -1598,9 +1648,24 @@ export class SilleyPointController implements vscode.WebviewViewProvider, vscode
   public async reapplyNetsToVaporView(): Promise<void> {
     const wavePath = this.findLatestWaveformPath();
     if (!wavePath) {
+      this.vaporviewSync = {
+        status: "failed",
+        addedCount: 0,
+        preservedCount: 0,
+        message: "No waveform file (.fst or .vcd) found for active project. Run Simulation first.",
+      };
+      this.postMetaState();
       vscode.window.showInformationMessage("No waveform file found yet. Run a simulation first.");
       return;
     }
+    this.vaporviewSync = {
+      status: "idle",
+      addedCount: 0,
+      preservedCount: 0,
+      message: "Syncing waveforms to VaporView...",
+    };
+    this.postMetaState();
+
     const sessPath = path.join(path.dirname(wavePath), "dump.vaporview.json");
     const outcome = await openAndPopulateVaporView({
       waveformPath: wavePath,
@@ -1614,6 +1679,7 @@ export class SilleyPointController implements vscode.WebviewViewProvider, vscode
     });
     this.vaporviewSync = outcome;
     this.postMetaState();
+    void this.attachVaporViewMarkerWatcher();
     if (outcome.status === "failed") {
       vscode.window.showWarningMessage(outcome.message);
     } else {
@@ -1649,13 +1715,20 @@ export class SilleyPointController implements vscode.WebviewViewProvider, vscode
     if (this.lastResult?.waveformPath && fs.existsSync(this.lastResult.waveformPath)) {
       return this.lastResult.waveformPath;
     }
+    const candidates: string[] = [];
     const root = this.getActiveProjectRoot() || this.getWorkspaceRoot();
     if (root) {
-      for (const name of ["dump.fst", "dump.vcd"]) {
-        const candidate = path.join(root, "sim_out", name);
-        if (fs.existsSync(candidate)) {
-          return candidate;
-        }
+      candidates.push(path.join(root, "sim_out", "dump.fst"), path.join(root, "sim_out", "dump.vcd"));
+    }
+    if (this.analysis?.analysisDirHost) {
+      candidates.push(
+        path.join(this.analysis.analysisDirHost, "dump.fst"),
+        path.join(this.analysis.analysisDirHost, "dump.vcd")
+      );
+    }
+    for (const c of candidates) {
+      if (fs.existsSync(c)) {
+        return c;
       }
     }
     return undefined;
@@ -1783,6 +1856,23 @@ export class SilleyPointController implements vscode.WebviewViewProvider, vscode
     intent: "auto" | "rtl" | "tb" | "data" = "auto"
   ): Promise<void> {
     if (!items || items.length === 0) return;
+
+    const prevRoot = this.getActiveProjectRoot();
+    const prevTop = this.config.topModule;
+
+    // If user uploaded/selected files directly from another detected preset directory,
+    // switch activePresetId cleanly instead of polluting the previous preset's folder.
+    if (this.scanResult.presets.length > 0 && intent !== "tb") {
+      const matchedPreset = this.scanResult.presets.find((cand) => {
+        const cp = path.normalize(path.resolve(cand.rootDir)).toLowerCase() + path.sep;
+        return items.some(
+          (i) => i.srcPath && path.normalize(path.resolve(i.srcPath)).toLowerCase().startsWith(cp)
+        );
+      });
+      if (matchedPreset && matchedPreset.id !== this.activePresetId) {
+        await this.selectPreset(matchedPreset.id);
+      }
+    }
 
     const baseRoot =
       this.getActiveProjectRoot() ||
@@ -2011,6 +2101,16 @@ export class SilleyPointController implements vscode.WebviewViewProvider, vscode
     this.saveCurrentPresetSnapshot();
     this.saveConfig();
     await this.refreshWorkspaceScanAsync();
+
+    const nextRoot = this.getActiveProjectRoot();
+    if (
+      (prevRoot && nextRoot && path.normalize(prevRoot).toLowerCase() !== path.normalize(nextRoot).toLowerCase()) ||
+      (prevTop && this.config.topModule && prevTop !== this.config.topModule)
+    ) {
+      this.invalidateAnalysisForProjectSwitch(true);
+      await this.loadExistingAnalysisAsync();
+      this.postAnalysisState();
+    }
 
     if (filelistWarnings.length > 0) {
       vscode.window.showWarningMessage(`Filelist warnings: ${filelistWarnings[0]}`);
@@ -2246,6 +2346,26 @@ export class SilleyPointController implements vscode.WebviewViewProvider, vscode
                 type: "scopeData",
                 scopeId: msg.scopeId,
                 scope: sc,
+              });
+            }
+          }
+          break;
+        }
+        case "requestScopesBatch": {
+          if (Array.isArray(msg.scopeIds)) {
+            const loaded: Record<string, SchematicScope> = {};
+            for (const sid of msg.scopeIds.slice(0, 24)) {
+              if (typeof sid === "string" && sid) {
+                const sc = await this.resolveScope(sid);
+                if (sc) {
+                  loaded[sid] = sc;
+                }
+              }
+            }
+            if (Object.keys(loaded).length > 0) {
+              void webview.postMessage({
+                type: "scopesBatchData",
+                scopes: loaded,
               });
             }
           }
@@ -2664,6 +2784,8 @@ export class SilleyPointController implements vscode.WebviewViewProvider, vscode
           break;
         case "toggleRtlFile":
           if (typeof msg.filePath === "string") {
+            const prevTop = this.config.topModule;
+            const prevRoot = this.getActiveProjectRoot();
             const set = new Set(this.config.rtlFiles);
             if (msg.checked) {
               if (fs.existsSync(msg.filePath)) set.add(msg.filePath);
@@ -2675,11 +2797,22 @@ export class SilleyPointController implements vscode.WebviewViewProvider, vscode
             this.syncCheckedModulesAndTop();
             this.saveConfig();
             this.recomputeValidation();
+            const nextRoot = this.getActiveProjectRoot();
+            if (
+              this.analysis &&
+              ((prevTop && prevTop !== this.config.topModule) ||
+                prevRoot !== nextRoot ||
+                this.config.rtlFiles.length === 0)
+            ) {
+              this.invalidateAnalysisForProjectSwitch(true);
+              this.postAnalysisState();
+            }
             this.postMetaState();
           }
           break;
         case "removeRtl":
           if (typeof msg.filePath === "string" && msg.filePath) {
+            const prevTop = this.config.topModule;
             const normRemove = this.normPathKey(msg.filePath);
             this.config.rtlFiles = this.config.rtlFiles.filter((f) => this.normPathKey(f) !== normRemove);
             this.setExternalFiles(
@@ -2695,6 +2828,11 @@ export class SilleyPointController implements vscode.WebviewViewProvider, vscode
               }
             }
             this.userClearedRtl = this.config.rtlFiles.length === 0;
+            this.syncCheckedModulesAndTop();
+            if (this.analysis && (prevTop !== this.config.topModule || this.config.rtlFiles.length === 0)) {
+              this.invalidateAnalysisForProjectSwitch(true);
+              this.postAnalysisState();
+            }
             this.saveCurrentPresetSnapshot();
             this.saveConfig();
             this.refreshWorkspaceScan();
@@ -2940,6 +3078,7 @@ export class SilleyPointController implements vscode.WebviewViewProvider, vscode
       diagnostics: this.diagnostics,
       doctorReport: this.doctorReport,
       vaporviewSync: this.vaporviewSync,
+      latestWaveformPath: this.findLatestWaveformPath() || "",
       history: this.history,
       pinnedWatchlist: this.pinnedWatchlist,
       analysisVersion: this.analysisVersion,
@@ -2998,7 +3137,8 @@ export class SilleyPointController implements vscode.WebviewViewProvider, vscode
             <button id="btnToggleTree" class="btn-ghost${showTree ? " active-toggle" : ""}" title="Toggle Hierarchy & Netlist Tree Drawer">
               <i class="codicon codicon-list-tree"></i><span>Tree</span>
             </button>
-            <button id="btnSchemMode" class="btn-ghost" title="Toggle Detailed RTL Blocks vs Structural Modules & Interfaces Only">Detailed RTL</button>
+            <button id="btnSchemMode" class="btn-ghost" title="Toggle Detailed RTL Blocks vs Structural Architecture (Instances & Registers)">Detailed RTL</button>
+            <button id="btnHierExpand" class="btn-ghost active-toggle" title="Cycle Vivado-style inline sub-instance expansion (Auto / +1 / +2 / Flat)">Inline Auto</button>
             <button id="btnClkStubs" class="btn-ghost" title="Show clock & reset as compact domain badges instead of long crossing wires">Clk Stubs</button>
             <button id="btnBundles" class="btn-ghost active-toggle" title="Collapse interface, struct & protocol bus pins into expandable groups">Bundles</button>
             <button id="btnArrayFold" class="btn-ghost active-toggle" title="Collapse generated module arrays (e.g. gen_lane[0..3]) into stacked blocks">Array Fold</button>

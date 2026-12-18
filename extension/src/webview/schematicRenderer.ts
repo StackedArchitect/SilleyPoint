@@ -181,6 +181,8 @@ export interface RenderOptions {
   showLiveValues: boolean;
   liveValues: Record<string, string>;
   preserveTransform?: boolean;
+  hierarchyDepth?: number;
+  resolveScope?: (scopeId: string) => SchematicScope | undefined;
 }
 
 export interface ControllerCallbacks {
@@ -191,6 +193,7 @@ export interface ControllerCallbacks {
   onConeChange?: (cone: ConeFilter | null) => void;
   onOpenFsm?: (node: SchematicNode) => void;
   onInspectCluster?: (node: SchematicNode) => void;
+  onToggleHierExpand?: (nodeId: string, scopeId: string, expanded: boolean) => void;
 }
 
 interface Point {
@@ -217,6 +220,8 @@ interface ElkNodeLayout {
   width?: number;
   height?: number;
   ports?: ElkPortLayout[];
+  children?: ElkNodeLayout[];
+  edges?: ElkEdgeLayout[];
 }
 
 interface ElkEdgeLayout {
@@ -225,6 +230,7 @@ interface ElkEdgeLayout {
 }
 
 interface ElkGraphLayout {
+  id?: string;
   width?: number;
   height?: number;
   children?: ElkNodeLayout[];
@@ -422,21 +428,79 @@ function buildRoundedOrthogonalPath(pts: Point[]): string {
   return parts.join(" ");
 }
 
-function pickLabelAnchor(pts: Point[]): { x: number; y: number; segLen: number } | null {
+function makeElkPortId(absNodeId: string, portId: string): string {
+  return `${absNodeId}__p__${portId}`;
+}
+
+interface LabelBox {
+  x1: number;
+  y1: number;
+  x2: number;
+  y2: number;
+}
+
+function boxesOverlap(a: LabelBox, b: LabelBox): boolean {
+  return !(a.x2 < b.x1 || a.x1 > b.x2 || a.y2 < b.y1 || a.y1 > b.y2);
+}
+
+function pickBestLabelPos(
+  pts: Point[],
+  boxW: number,
+  placedBoxes: LabelBox[],
+  nodeBoxes: LabelBox[]
+): { x: number; y: number; segLen: number } | null {
   if (pts.length < 2) return null;
-  let bestLen = -1;
-  let bestMid: Point = pts[0];
+  const segs: Array<{ a: Point; b: Point; len: number; horiz: boolean; score: number }> = [];
   for (let i = 0; i < pts.length - 1; i++) {
     const a = pts[i];
     const b = pts[i + 1];
     const len = Math.hypot(b.x - a.x, b.y - a.y);
-    const bonus = Math.abs(b.y - a.y) < 1 ? 12 : 0;
-    if (len + bonus > bestLen) {
-      bestLen = len + bonus;
-      bestMid = { x: (a.x + b.x) * 0.5, y: (a.y + b.y) * 0.5 };
+    if (len < 12) continue;
+    const horiz = Math.abs(b.y - a.y) < 1;
+    segs.push({ a, b, len, horiz, score: len + (horiz ? 14 : 0) });
+  }
+  if (segs.length === 0) return null;
+  segs.sort((x, y) => y.score - x.score);
+
+  const halfW = boxW * 0.5;
+  const halfH = 7.5;
+  const tVals = [0.5, 0.34, 0.66, 0.22, 0.78];
+  const yShifts = [-8, -19, 8, -30, 19];
+
+  let fallback: { x: number; y: number; segLen: number } | null = null;
+  for (const seg of segs.slice(0, 3)) {
+    for (const t of tVals) {
+      const bx = seg.a.x + (seg.b.x - seg.a.x) * t;
+      const by = seg.a.y + (seg.b.y - seg.a.y) * t;
+      if (!fallback) {
+        fallback = { x: bx, y: by, segLen: seg.len };
+      }
+      for (const dy of yShifts) {
+        const cy = by + dy;
+        const cand: LabelBox = {
+          x1: bx - halfW - 2,
+          y1: cy - halfH - 2,
+          x2: bx + halfW + 2,
+          y2: cy + halfH + 2,
+        };
+        const hitsNode = nodeBoxes.some((nb) => boxesOverlap(cand, nb));
+        const hitsLabel = placedBoxes.some((lb) => boxesOverlap(cand, lb));
+        if (!hitsNode && !hitsLabel) {
+          placedBoxes.push(cand);
+          return { x: bx, y: cy + 8, segLen: seg.len };
+        }
+      }
     }
   }
-  return { x: bestMid.x, y: bestMid.y, segLen: bestLen };
+  if (fallback) {
+    placedBoxes.push({
+      x1: fallback.x - halfW - 2,
+      y1: fallback.y - 8 - halfH - 2,
+      x2: fallback.x + halfW + 2,
+      y2: fallback.y - 8 + halfH + 2,
+    });
+  }
+  return fallback;
 }
 
 export function computeConeSubgraph(
@@ -542,6 +606,7 @@ export class SchematicController {
 
   private svg: SVGSVGElement | null = null;
   private viewportG: SVGGElement | null = null;
+  private containersLayer: SVGGElement | null = null;
   private edgesLayer: SVGGElement | null = null;
   private nodesLayer: SVGGElement | null = null;
   private labelsLayer: SVGGElement | null = null;
@@ -554,6 +619,7 @@ export class SchematicController {
   private currentEdgeCount = 0;
 
   private currentScope: SchematicScope | null = null;
+  private renderedScopeId: string | null = null;
   private currentOptions: RenderOptions = {
     mode: "detailed",
     hideClkRst: false,
@@ -565,12 +631,15 @@ export class SchematicController {
     heatmap: false,
     showLiveValues: true,
     liveValues: {},
+    hierarchyDepth: 0,
   };
 
   private activeCone: ConeFilter | null = null;
   private pendingPathSource: { nodeId: string; label: string } | null = null;
   private expandedBundles = new Set<string>();
   private expandedArrays = new Set<string>();
+  private expandedHierNodes = new Set<string>();
+  private collapsedHierNodes = new Set<string>();
   private collapsedPortMembers = new Map<string, string[]>();
   private foldedArrayMembers = new Map<string, Array<{ instance_name: string; scope_id: string; line: number }>>();
   private mmDragging = false;
@@ -702,6 +771,7 @@ export class SchematicController {
     this.minimapVpRect = null;
     this.lodIndicatorEl = null;
     this.currentEdgeCount = 0;
+    this.renderedScopeId = null;
     this.hideContextMenu();
     this.container.innerHTML = `<div class="schematic-empty">${this.escapeHtml(message)}</div>`;
     this.callbacks.onConeChange?.(null);
@@ -715,6 +785,46 @@ export class SchematicController {
     this.zoomAtCenter(1 / 1.22);
   }
 
+  public resetHierarchyState(): void {
+    this.expandedHierNodes.clear();
+    this.collapsedHierNodes.clear();
+    this.expandedBundles.clear();
+    this.expandedArrays.clear();
+    this.activeCone = null;
+    this.pendingPathSource = null;
+    this.callbacks.onConeChange?.(null);
+  }
+
+  public toggleNodeExpand(absNodeId: string, scopeId?: string): void {
+    const isCurrentlyExpanded = this.expandedHierNodes.has(absNodeId);
+    if (isCurrentlyExpanded) {
+      this.expandedHierNodes.delete(absNodeId);
+      this.collapsedHierNodes.add(absNodeId);
+    } else if (this.collapsedHierNodes.has(absNodeId)) {
+      this.collapsedHierNodes.delete(absNodeId);
+      this.expandedHierNodes.add(absNodeId);
+    } else {
+      // Determine whether currently auto-expanded based on hierarchyDepth
+      const wasAuto =
+        (this.currentOptions.hierarchyDepth ?? 0) > 0 && !this.collapsedHierNodes.has(absNodeId);
+      if (wasAuto) {
+        this.collapsedHierNodes.add(absNodeId);
+      } else {
+        this.expandedHierNodes.add(absNodeId);
+      }
+    }
+    if (scopeId) {
+      this.callbacks.onToggleHierExpand?.(
+        absNodeId,
+        scopeId,
+        this.expandedHierNodes.has(absNodeId)
+      );
+    }
+    if (this.currentScope) {
+      void this.renderScope(this.currentScope, { ...this.currentOptions, preserveTransform: false });
+    }
+  }
+
   public fitView(): void {
     if (!this.viewportG) return;
     const cw = this.container.clientWidth;
@@ -725,11 +835,14 @@ export class SchematicController {
     }
     this.pendingFit = false;
     const pad = 28;
-    const sx = (cw - pad * 2) / Math.max(120, this.graphWidth);
-    const sy = (ch - pad * 2) / Math.max(120, this.graphHeight);
-    this.scale = Math.max(0.14, Math.min(1.4, Math.min(sx, sy)));
-    this.tx = (cw - this.graphWidth * this.scale) * 0.5;
-    this.ty = Math.max(14, (ch - this.graphHeight * this.scale) * 0.5);
+    const gw = Number.isFinite(this.graphWidth) && this.graphWidth > 0 ? this.graphWidth : 600;
+    const gh = Number.isFinite(this.graphHeight) && this.graphHeight > 0 ? this.graphHeight : 400;
+    const sx = (cw - pad * 2) / Math.max(120, gw);
+    const sy = (ch - pad * 2) / Math.max(120, gh);
+    const nextScale = Math.max(0.03, Math.min(1.4, Math.min(sx, sy)));
+    this.scale = Number.isFinite(nextScale) ? nextScale : 1;
+    this.tx = Math.max(12, (cw - gw * this.scale) * 0.5);
+    this.ty = Math.max(14, (ch - gh * this.scale) * 0.5);
     this.applyTransform();
   }
 
@@ -849,8 +962,9 @@ export class SchematicController {
 
   public async renderScope(scope: SchematicScope, options: RenderOptions): Promise<void> {
     const seq = ++this.renderSeq;
-    const isSameScope = this.currentScope?.scope_id === scope.scope_id;
-    if (!isSameScope) {
+    const isSameScope = this.renderedScopeId === scope.scope_id;
+    const isSameTarget = this.currentScope?.scope_id === scope.scope_id;
+    if (!isSameTarget) {
       this.activeCone = null;
       this.pendingPathSource = null;
       this.callbacks.onConeChange?.(null);
@@ -866,37 +980,15 @@ export class SchematicController {
     this.selectedKey = null;
     this.hideContextMenu();
 
-    const baseNodes =
-      options.mode === "structural" &&
-      Array.isArray(scope.structural_nodes) &&
-      scope.structural_nodes.length > 0
-        ? scope.structural_nodes
-        : scope.nodes || [];
-    const baseEdges =
-      options.mode === "structural" &&
-      Array.isArray(scope.structural_edges) &&
-      scope.structural_nodes &&
-      scope.structural_nodes.length > 0
-        ? scope.structural_edges
-        : scope.edges || [];
-
-    let working = this.filterScope(baseNodes, baseEdges, options);
-    if (this.activeCone) {
-      working = computeConeSubgraph(working.nodes, working.edges, this.activeCone);
-    }
-    const arrayed = this.applyArrayFolding(working.nodes, working.edges, options);
-    const bundled = this.applyBundleFolding(arrayed.nodes, arrayed.edges, options);
-
-    if (bundled.nodes.length === 0) {
+    const scene = this.buildHierScene(scope, options);
+    if (!scene) {
       this.clear("No schematic nodes match the active filter in this module.");
       return;
     }
 
-    const elkGraph = this.buildElkGraph(scope.scope_id, bundled.nodes, bundled.edges);
     let layout: ElkGraphLayout;
     try {
-      const elkRunner = await this.ensureElk();
-      layout = await elkRunner.layout(elkGraph);
+      layout = await this.runElkLayout(scene.elkGraph);
     } catch (err) {
       if (seq !== this.renderSeq) return;
       this.clear(`Schematic layout error: ${String(err)}`);
@@ -904,7 +996,7 @@ export class SchematicController {
     }
     if (seq !== this.renderSeq) return;
 
-    this.mountSvg(scope, bundled.nodes, bundled.edges, layout, options);
+    this.mountSvg(scope, scene, layout, options);
 
     if (prevTransform && this.container.clientWidth >= 20 && this.container.clientHeight >= 20) {
       this.tx = prevTransform.tx;
@@ -913,6 +1005,30 @@ export class SchematicController {
       this.applyTransform();
     } else {
       this.fitView();
+    }
+  }
+
+  private async runElkLayout(elkGraph: Record<string, unknown>): Promise<ElkGraphLayout> {
+    const elkRunner = await this.ensureElk();
+    try {
+      const timeoutPromise = new Promise<never>((_, reject) =>
+        setTimeout(() => reject(new Error("ELK worker layout timed out")), 12000)
+      );
+      return await Promise.race([elkRunner.layout(elkGraph), timeoutPromise]);
+    } catch {
+      // Terminate potentially wedged web worker and cleanly retry with synchronous bundled ELK
+      if (this.elkWorker) {
+        try {
+          this.elkWorker.terminateWorker();
+        } catch {
+          // ignore
+        }
+        this.elkWorker = null;
+      }
+      if (!this.elkFallback) {
+        this.elkFallback = new ELK();
+      }
+      return await (this.elkFallback as unknown as { layout: (g: Record<string, unknown>) => Promise<ElkGraphLayout> }).layout(elkGraph);
     }
   }
 
@@ -1022,15 +1138,21 @@ export class SchematicController {
   private applyBundleFolding(
     rawNodes: SchematicNode[],
     rawEdges: SchematicEdge[],
-    options: RenderOptions
+    options: RenderOptions,
+    skipNodeIds?: Set<string>
   ): { nodes: SchematicNode[]; edges: SchematicEdge[] } {
-    this.collapsedPortMembers.clear();
+    if (!skipNodeIds) {
+      this.collapsedPortMembers.clear();
+    }
     if (!options.collapseBundles) {
       return { nodes: rawNodes, edges: rawEdges };
     }
 
     const portRemap = new Map<string, string>(); // "nodeId|oldPortId" -> "bundlePortId"
     const nodes: SchematicNode[] = rawNodes.map((node) => {
+      if (skipNodeIds?.has(node.id)) {
+        return node;
+      }
       const groups = new Map<string, SchematicPin[]>();
       for (const p of node.pins) {
         if (!p.bundle_id) continue;
@@ -1237,104 +1359,432 @@ export class SchematicController {
     return { width, height };
   }
 
-  private buildElkGraph(
-    scopeId: string,
-    nodes: SchematicNode[],
-    edges: SchematicEdge[]
-  ): Record<string, unknown> {
-    const nodeById = new Map<string, SchematicNode>();
-    for (const n of nodes) nodeById.set(n.id, n);
+  private selectBaseScopeGraph(
+    sc: SchematicScope,
+    options: RenderOptions,
+    isRoot: boolean
+  ): { nodes: SchematicNode[]; edges: SchematicEdge[] } {
+    const useStructuralInterior =
+      !isRoot &&
+      Array.isArray(sc.structural_nodes) &&
+      sc.structural_nodes.length > 0 &&
+      (sc.nodes || []).length > 10;
+    const wantStructural = options.mode === "structural" || useStructuralInterior;
+    const baseNodes =
+      wantStructural &&
+      Array.isArray(sc.structural_nodes) &&
+      sc.structural_nodes.length > 0
+        ? sc.structural_nodes
+        : sc.nodes || [];
+    const baseEdges =
+      wantStructural &&
+      Array.isArray(sc.structural_edges) &&
+      sc.structural_nodes &&
+      sc.structural_nodes.length > 0
+        ? sc.structural_edges
+        : sc.edges || [];
 
-    const portsByNode = new Map<string, { ins: SchematicPin[]; outs: SchematicPin[] }>();
-    for (const n of nodes) {
-      const ins = n.pins.filter((p) => p.direction === "in" || p.direction === "inout");
-      const outs = n.pins.filter((p) => p.direction === "out");
-      portsByNode.set(n.id, { ins, outs });
+    if (isRoot) {
+      let working = this.filterScope(baseNodes, baseEdges, options);
+      if (this.activeCone) {
+        working = computeConeSubgraph(working.nodes, working.edges, this.activeCone);
+      }
+      return working;
     }
+    const subOpts: RenderOptions = { ...options, searchQuery: "" };
+    return this.filterScope(baseNodes, baseEdges, subOpts);
+  }
 
-    const children = nodes.map((node) => {
-      const grouped = portsByNode.get(node.id) || { ins: [], outs: [] };
-      const dim = this.computeNodeDimensions(node, grouped.ins, grouped.outs);
+  private buildHierScene(
+    rootScope: SchematicScope,
+    options: RenderOptions
+  ): {
+    elkGraph: Record<string, unknown>;
+    metaByAbsId: Map<
+      string,
+      {
+        absId: string;
+        node: SchematicNode;
+        isCompound: boolean;
+        canExpand: boolean;
+        parentScopeId: string;
+      }
+    >;
+    edgesById: Map<string, SchematicEdge>;
+    nodeCount: number;
+  } | null {
+    this.collapsedPortMembers.clear();
+    const metaByAbsId = new Map<
+      string,
+      {
+        absId: string;
+        node: SchematicNode;
+        isCompound: boolean;
+        canExpand: boolean;
+        parentScopeId: string;
+      }
+    >();
+    const edgesById = new Map<string, SchematicEdge>();
+    const hasFilterOrCone = Boolean(this.activeCone || (options.searchQuery || "").trim());
+    const targetHierDepth = hasFilterOrCone ? 0 : Math.max(0, options.hierarchyDepth ?? 0);
+    let expandedBudget = 135;
+    let totalNodes = 0;
 
-      const layerConstraint =
-        node.node_type === "port_in"
-          ? "FIRST"
-          : node.node_type === "port_out"
-          ? "LAST"
-          : undefined;
+    const matchContainerPort = (
+      pins: SchematicPin[],
+      dir: "in" | "out",
+      childPortId: string
+    ): string | null => {
+      const wantName = childPortId.replace(/^pin_(?:in|out)_/, "");
+      const candPins = pins.filter((p) =>
+        dir === "in" ? p.direction === "in" || p.direction === "inout" : p.direction === "out"
+      );
+      const exact = candPins.find((p) => p.name === wantName || p.port_id === `${dir}_${wantName}`);
+      if (exact) return exact.port_id;
+      const cleanWant = wantName.replace(/[^A-Za-z0-9_]/g, "_");
+      const loose = candPins.find(
+        (p) => p.name.replace(/[^A-Za-z0-9_]/g, "_") === cleanWant
+      );
+      return loose ? loose.port_id : null;
+    };
 
-      const ports: Array<Record<string, unknown>> = [];
-      grouped.ins.forEach((p, idx) => {
-        ports.push({
-          id: p.port_id,
-          x: 0,
-          y: 40 + idx * 17,
-          width: 6,
-          height: 6,
-          layoutOptions: { "elk.port.side": "WEST", "elk.port.index": String(idx) },
-        });
-      });
-      grouped.outs.forEach((p, idx) => {
-        ports.push({
-          id: p.port_id,
-          x: dim.width - 6,
-          y: 40 + idx * 17,
-          width: 6,
-          height: 6,
-          layoutOptions: { "elk.port.side": "EAST", "elk.port.index": String(idx) },
-        });
-      });
+    const buildLevel = (
+      sc: SchematicScope,
+      absPrefix: string,
+      depth: number,
+      visitedScopes: Set<string>
+    ): {
+      elkChildren: Array<Record<string, unknown>>;
+      elkEdges: Array<Record<string, unknown>>;
+      hasCompound: boolean;
+    } => {
+      const base = this.selectBaseScopeGraph(sc, options, depth === 0);
+      const arrayed = this.applyArrayFolding(base.nodes, base.edges, options);
 
-      const layoutOptions: Record<string, string> = {
-        "elk.portConstraints": "FIXED_POS",
-      };
-      if (layerConstraint) {
-        layoutOptions["elk.layered.layering.layerConstraint"] = layerConstraint;
+      const levelNodes =
+        depth === 0
+          ? arrayed.nodes
+          : arrayed.nodes.filter((n) => n.node_type !== "port_in" && n.node_type !== "port_out");
+
+      // Determine which submodules expand inline at this level
+      const expandMap = new Map<string, SchematicScope>();
+      const skipBundleIds = new Set<string>();
+
+      for (const n of levelNodes) {
+        if (
+          !hasFilterOrCone &&
+          n.node_type === "submodule" &&
+          n.target_scope_id &&
+          !visitedScopes.has(n.target_scope_id) &&
+          options.resolveScope
+        ) {
+          const childSc = options.resolveScope(n.target_scope_id);
+          if (childSc && childSc.nodes && childSc.nodes.length > 0) {
+            const absId = `${absPrefix}${n.id}`;
+            const explicitOn = this.expandedHierNodes.has(absId);
+            const explicitOff = this.collapsedHierNodes.has(absId);
+            const childInteriorCount = childSc.nodes.filter(
+              (cn) => cn.node_type !== "port_in" && cn.node_type !== "port_out"
+            ).length;
+            const autoOn =
+              depth < targetHierDepth && !explicitOff && expandedBudget - childInteriorCount >= 0;
+            if (explicitOn || autoOn) {
+              expandedBudget -= childInteriorCount;
+              expandMap.set(n.id, childSc);
+              skipBundleIds.add(n.id);
+            }
+          }
+        }
       }
 
-      return {
-        id: node.id,
-        width: dim.width,
-        height: dim.height,
-        ports,
-        layoutOptions,
-      };
-    });
+      const rawRemapped = this.applyBundleFolding(
+        levelNodes,
+        base.edges.length ? arrayed.edges : [],
+        options,
+        skipBundleIds
+      );
 
-    const elkEdges: Array<Record<string, unknown>> = [];
-    for (const edge of edges) {
-      if (!nodeById.has(edge.source_node) || !nodeById.has(edge.target_node)) continue;
-      if (edge.source_node === edge.target_node) continue;
-      elkEdges.push({
-        id: edge.id,
-        sources: [edge.source_port || edge.source_node],
-        targets: [edge.target_port || edge.target_node],
-      });
+      let anyCompound = false;
+      const emittedPorts = new Set<string>();
+      const elkChildren: Array<Record<string, unknown>> = [];
+
+      for (const node of rawRemapped.nodes) {
+        const absId = `${absPrefix}${node.id}`;
+        const childSc = expandMap.get(node.id);
+        const canExpand = Boolean(
+          !hasFilterOrCone &&
+            node.node_type === "submodule" &&
+            node.target_scope_id &&
+            options.resolveScope?.(node.target_scope_id)?.nodes?.length
+        );
+        const absNode: SchematicNode = { ...node, id: absId };
+        totalNodes++;
+
+        if (childSc) {
+          anyCompound = true;
+          const nextVisited = new Set(visitedScopes);
+          nextVisited.add(childSc.scope_id);
+          const childLevel = buildLevel(childSc, `${absId}::`, depth + 1, nextVisited);
+          if (childLevel.hasCompound) {
+            anyCompound = true;
+          }
+
+          const ins = absNode.pins.filter((p) => p.direction === "in" || p.direction === "inout");
+          const outs = absNode.pins.filter((p) => p.direction === "out");
+          const cPorts: Array<Record<string, unknown>> = [];
+          ins.forEach((p, idx) => {
+            const epid = makeElkPortId(absId, p.port_id);
+            emittedPorts.add(epid);
+            cPorts.push({
+              id: epid,
+              width: 6,
+              height: 6,
+              layoutOptions: { "elk.port.side": "WEST", "elk.port.index": String(idx) },
+            });
+          });
+          outs.forEach((p, idx) => {
+            const epid = makeElkPortId(absId, p.port_id);
+            emittedPorts.add(epid);
+            cPorts.push({
+              id: epid,
+              width: 6,
+              height: 6,
+              layoutOptions: { "elk.port.side": "EAST", "elk.port.index": String(idx) },
+            });
+          });
+
+          // Stitch child internal edges that enter from __inputs__ or exit to __outputs__ onto container ports
+          const childBase = this.selectBaseScopeGraph(childSc, options, false);
+          const childArrayed = this.applyArrayFolding(childBase.nodes, childBase.edges, options);
+          const childNodeIds = new Set(
+            childLevel.elkChildren.map((c) => String(c.id))
+          );
+          const childPortSet = new Set<string>();
+          for (const ch of childLevel.elkChildren) {
+            for (const cp of (ch.ports as Array<Record<string, unknown>>) || []) {
+              childPortSet.add(String(cp.id));
+            }
+          }
+
+          const stitchedInnerEdges: Array<Record<string, unknown>> = [...childLevel.elkEdges];
+          const seenBoundaryEdges = new Set<string>();
+          for (const ce of childArrayed.edges) {
+            let srcAbsNode = `${absId}::${ce.source_node}`;
+            let srcPort = ce.source_port;
+            let dstAbsNode = `${absId}::${ce.target_node}`;
+            let dstPort = ce.target_port;
+
+            if (ce.source_node === "__inputs__") {
+              const matched = matchContainerPort(absNode.pins, "in", ce.source_port);
+              if (!matched) continue;
+              srcAbsNode = absId;
+              srcPort = matched;
+            }
+            if (ce.target_node === "__outputs__") {
+              const matched = matchContainerPort(absNode.pins, "out", ce.target_port);
+              if (!matched) continue;
+              dstAbsNode = absId;
+              dstPort = matched;
+            }
+            if (
+              srcAbsNode === dstAbsNode ||
+              (ce.source_node !== "__inputs__" && !childNodeIds.has(srcAbsNode)) ||
+              (ce.target_node !== "__outputs__" && !childNodeIds.has(dstAbsNode))
+            ) {
+              continue;
+            }
+            // Only process edges involving container boundary ports here (internal ones were added by childLevel)
+            if (srcAbsNode !== absId && dstAbsNode !== absId) {
+              continue;
+            }
+            const srcEpid = makeElkPortId(srcAbsNode, srcPort);
+            const dstEpid = makeElkPortId(dstAbsNode, dstPort);
+            const validSrc = srcAbsNode === absId ? emittedPorts.has(srcEpid) : childPortSet.has(srcEpid);
+            const validDst = dstAbsNode === absId ? emittedPorts.has(dstEpid) : childPortSet.has(dstEpid);
+            if (!validSrc || !validDst) continue;
+
+            const dk = `${srcEpid}->${dstEpid}`;
+            if (seenBoundaryEdges.has(dk)) continue;
+            seenBoundaryEdges.add(dk);
+
+            const absEdgeId = `${absId}::b_${ce.id}`;
+            const mappedEdge: SchematicEdge = {
+              ...ce,
+              id: absEdgeId,
+              source_node: srcAbsNode,
+              source_port: srcPort,
+              target_node: dstAbsNode,
+              target_port: dstPort,
+            };
+            edgesById.set(absEdgeId, mappedEdge);
+            stitchedInnerEdges.push({
+              id: absEdgeId,
+              sources: [srcEpid],
+              targets: [dstEpid],
+            });
+          }
+
+          metaByAbsId.set(absId, {
+            absId,
+            node: absNode,
+            isCompound: true,
+            canExpand: true,
+            parentScopeId: sc.scope_id,
+          });
+
+          elkChildren.push({
+            id: absId,
+            ports: cPorts,
+            layoutOptions: {
+              "elk.algorithm": "layered",
+              "elk.direction": "RIGHT",
+              "elk.edgeRouting": "ORTHOGONAL",
+              "elk.hierarchyHandling": "INCLUDE_CHILDREN",
+              "elk.portConstraints": "FIXED_SIDE",
+              "elk.aspectRatio": "1.65",
+              "elk.layered.nodePlacement.strategy": "NETWORK_SIMPLEX",
+              "elk.spacing.nodeNode": "26",
+              "elk.layered.spacing.nodeNodeBetweenLayers": "66",
+              "elk.spacing.edgeEdge": "11",
+              "elk.spacing.edgeNode": "18",
+              "elk.padding": "[top=42,left=68,bottom=22,right=68]",
+            },
+            children: childLevel.elkChildren,
+            edges: stitchedInnerEdges,
+          });
+        } else {
+          const ins = absNode.pins.filter((p) => p.direction === "in" || p.direction === "inout");
+          const outs = absNode.pins.filter((p) => p.direction === "out");
+          const dim = this.computeNodeDimensions(absNode, ins, outs);
+          const layerConstraint =
+            absNode.node_type === "port_in"
+              ? "FIRST"
+              : absNode.node_type === "port_out"
+              ? "LAST"
+              : undefined;
+
+          const lPorts: Array<Record<string, unknown>> = [];
+          ins.forEach((p, idx) => {
+            const epid = makeElkPortId(absId, p.port_id);
+            emittedPorts.add(epid);
+            lPorts.push({
+              id: epid,
+              x: 0,
+              y: 40 + idx * 17,
+              width: 6,
+              height: 6,
+              layoutOptions: { "elk.port.side": "WEST", "elk.port.index": String(idx) },
+            });
+          });
+          outs.forEach((p, idx) => {
+            const epid = makeElkPortId(absId, p.port_id);
+            emittedPorts.add(epid);
+            lPorts.push({
+              id: epid,
+              x: dim.width - 6,
+              y: 40 + idx * 17,
+              width: 6,
+              height: 6,
+              layoutOptions: { "elk.port.side": "EAST", "elk.port.index": String(idx) },
+            });
+          });
+
+          const lOpts: Record<string, string> = {
+            "elk.portConstraints": "FIXED_POS",
+          };
+          if (layerConstraint) {
+            lOpts["elk.layered.layering.layerConstraint"] = layerConstraint;
+          }
+
+          metaByAbsId.set(absId, {
+            absId,
+            node: absNode,
+            isCompound: false,
+            canExpand,
+            parentScopeId: sc.scope_id,
+          });
+
+          elkChildren.push({
+            id: absId,
+            width: dim.width,
+            height: dim.height,
+            ports: lPorts,
+            layoutOptions: lOpts,
+          });
+        }
+      }
+
+      const elkEdges: Array<Record<string, unknown>> = [];
+      for (const e of rawRemapped.edges) {
+        if (depth > 0 && (e.source_node === "__inputs__" || e.target_node === "__outputs__")) {
+          continue;
+        }
+        const srcAbsNode = `${absPrefix}${e.source_node}`;
+        const dstAbsNode = `${absPrefix}${e.target_node}`;
+        if (srcAbsNode === dstAbsNode) continue;
+        if (!metaByAbsId.has(srcAbsNode) || !metaByAbsId.has(dstAbsNode)) continue;
+        const srcEpid = makeElkPortId(srcAbsNode, e.source_port);
+        const dstEpid = makeElkPortId(dstAbsNode, e.target_port);
+        if (!emittedPorts.has(srcEpid) || !emittedPorts.has(dstEpid)) continue;
+
+        const absEdgeId = `${absPrefix}${e.id}`;
+        const mappedEdge: SchematicEdge = {
+          ...e,
+          id: absEdgeId,
+          source_node: srcAbsNode,
+          target_node: dstAbsNode,
+        };
+        edgesById.set(absEdgeId, mappedEdge);
+        elkEdges.push({
+          id: absEdgeId,
+          sources: [srcEpid],
+          targets: [dstEpid],
+        });
+      }
+
+      return { elkChildren, elkEdges, hasCompound: anyCompound };
+    };
+
+    const visited = new Set<string>([rootScope.scope_id]);
+    const rootBuilt = buildLevel(rootScope, "", 0, visited);
+    if (totalNodes === 0) {
+      return null;
+    }
+
+    const rootOpts: Record<string, string> = {
+      "elk.algorithm": "layered",
+      "elk.direction": "RIGHT",
+      "elk.edgeRouting": "ORTHOGONAL",
+      "elk.aspectRatio": "1.65",
+      "elk.layered.nodePlacement.strategy": "NETWORK_SIMPLEX",
+      "elk.layered.spacing.nodeNodeBetweenLayers": "72",
+      "elk.spacing.nodeNode": "26",
+      "elk.spacing.edgeNode": "20",
+      "elk.spacing.edgeEdge": "12",
+      "elk.layered.crossingMinimization.strategy": "LAYER_SWEEP",
+      "elk.layered.mergeEdges": "false",
+      "elk.padding": "[top=20,left=20,bottom=20,right=20]",
+    };
+    if (rootBuilt.hasCompound) {
+      rootOpts["elk.hierarchyHandling"] = "INCLUDE_CHILDREN";
     }
 
     return {
-      id: `scope_${scopeId}`,
-      layoutOptions: {
-        "elk.algorithm": "layered",
-        "elk.direction": "RIGHT",
-        "elk.edgeRouting": "ORTHOGONAL",
-        "elk.layered.spacing.nodeNodeBetweenLayers": "88",
-        "elk.spacing.nodeNode": "30",
-        "elk.spacing.edgeNode": "22",
-        "elk.spacing.edgeEdge": "12",
-        "elk.layered.crossingMinimization.strategy": "LAYER_SWEEP",
-        "elk.layered.mergeEdges": "false",
-        "elk.padding": "[top=24,left=24,bottom=24,right=24]",
+      elkGraph: {
+        id: `scope_${rootScope.scope_id}`,
+        layoutOptions: rootOpts,
+        children: rootBuilt.elkChildren,
+        edges: rootBuilt.elkEdges,
       },
-      children,
-      edges: elkEdges,
+      metaByAbsId,
+      edgesById,
+      nodeCount: totalNodes,
     };
   }
 
   private mountSvg(
     scope: SchematicScope,
-    nodes: SchematicNode[],
-    edges: SchematicEdge[],
+    scene: NonNullable<ReturnType<SchematicController["buildHierScene"]>>,
     layout: ElkGraphLayout,
     options: RenderOptions
   ): void {
@@ -1347,7 +1797,8 @@ export class SchematicController {
     this.minimapVpRect = null;
     this.coneBannerEl = null;
     this.lodIndicatorEl = null;
-    this.currentEdgeCount = edges.length;
+    this.currentEdgeCount = scene.edgesById.size;
+    this.renderedScopeId = scope.scope_id;
 
     this.graphWidth = Math.max(200, layout.width || 600);
     this.graphHeight = Math.max(160, layout.height || 400);
@@ -1356,173 +1807,225 @@ export class SchematicController {
       class: "schematic-svg",
       width: "100%",
       height: "100%",
+      "data-scope-id": scope.scope_id,
+      "data-schem-mode": options.mode,
     });
 
     const defs = this.buildDefs(palette);
     svg.appendChild(defs);
 
     const vp = svgEl("g", { class: "schematic-viewport-g" });
+    this.containersLayer = svgEl("g", { class: "schematic-containers-layer" });
     this.edgesLayer = svgEl("g", { class: "schematic-edges-layer" });
     this.nodesLayer = svgEl("g", { class: "schematic-nodes-layer" });
     this.labelsLayer = svgEl("g", { class: "schematic-labels-layer" });
 
+    vp.appendChild(this.containersLayer);
     vp.appendChild(this.edgesLayer);
     vp.appendChild(this.nodesLayer);
     vp.appendChild(this.labelsLayer);
     svg.appendChild(vp);
 
-    const nodeLookup = new Map<string, SchematicNode>();
-    for (const n of nodes) nodeLookup.set(n.id, n);
-    const edgeLookup = new Map<string, SchematicEdge>();
-    for (const e of edges) edgeLookup.set(e.id, e);
-
-    const layoutPosByNode = new Map<string, { x: number; y: number; w: number; h: number }>();
-    for (const ln of layout.children || []) {
-      layoutPosByNode.set(ln.id, {
-        x: ln.x || 0,
-        y: ln.y || 0,
-        w: ln.width || 160,
-        h: ln.height || 64,
-      });
-    }
-
     const maxToggle = Math.max(1, scope.max_toggle_count || 1);
 
-    // 1. Render Edges & Midpoint Labels
-    for (const le of layout.edges || []) {
-      const edge = edgeLookup.get(le.id);
-      if (!edge || !le.sections || le.sections.length === 0) continue;
-
-      const pts: Point[] = [le.sections[0].startPoint];
-      for (const b of le.sections[0].bendPoints || []) pts.push(b);
-      pts.push(le.sections[0].endPoint);
-
-      const d = buildRoundedOrthogonalPath(pts);
-      const isCdc = Boolean(edge.is_cdc);
-      const isDiffAdded = Boolean(
-        options.diffOverlay && options.scopeDiff?.added_nets?.includes(edge.net_name)
-      );
-      const heatTier = options.heatmap ? computeHeatTier(edge.toggle_count, maxToggle) : -1;
-      const isDead = options.heatmap && edge.toggle_count === 0 && edge.kind !== "clock" && edge.kind !== "reset";
-      const strokeColor = options.heatmap
-        ? HEAT_COLORS[Math.max(0, Math.min(4, heatTier))]
-        : isCdc
-        ? "#f97316"
-        : isDiffAdded
-        ? "#10b981"
-        : palette.edgeColors[edge.kind] || palette.edgeColors.wire;
-      const strokeW = isCdc ? Math.max(2.0, edge.width > 1 ? 2.4 : 1.7) : edge.width > 1 ? 2.4 : 1.45;
-
-      const group = svgEl("g", {
-        class: `schem-edge-group${isDead ? " is-dead" : ""}${isCdc ? " is-cdc" : ""}${isDiffAdded ? " is-diff-added" : ""}`,
-        "data-edge-id": edge.id,
-      });
-
-      const hitPath = svgEl("path", {
-        class: "schem-edge-hit",
-        d,
-        fill: "none",
-        stroke: "transparent",
-        "stroke-width": 11,
-      });
-
-      const markerId = options.heatmap
-        ? `arrow-heat-${Math.max(0, heatTier)}`
-        : isCdc
-        ? "arrow-cdc"
-        : isDiffAdded
-        ? "arrow-diff-added"
-        : `arrow-${edge.kind in palette.edgeColors ? edge.kind : "wire"}`;
-
-      const visPath = svgEl("path", {
-        class: `schem-edge edge-${edge.kind}${isCdc ? " edge-cdc" : ""}${isDiffAdded ? " edge-diff-added" : ""}`,
-        d,
-        fill: "none",
-        stroke: strokeColor,
-        "stroke-width": strokeW,
-        "stroke-linecap": "round",
-        "stroke-linejoin": "round",
-        "marker-end": `url(#${markerId})`,
-      });
-      if (isDead) {
-        visPath.setAttribute("stroke-dasharray", "4 3");
-      } else if (isCdc) {
-        visPath.setAttribute("stroke-dasharray", "5 3");
+    // 1. Collect all flattened absolute node rectangles first so wire labels avoid node interiors cleanly
+    const leafNodeBoxes: LabelBox[] = [];
+    const collectBoxes = (lnList: ElkNodeLayout[] | undefined, offX: number, offY: number) => {
+      for (const ln of lnList || []) {
+        const ax = offX + (ln.x || 0);
+        const ay = offY + (ln.y || 0);
+        const w = ln.width || 160;
+        const h = ln.height || 64;
+        const meta = scene.metaByAbsId.get(ln.id);
+        if (meta && !meta.isCompound) {
+          leafNodeBoxes.push({ x1: ax - 6, y1: ay - 4, x2: ax + w + 6, y2: ay + h + 4 });
+        }
+        if (ln.children && ln.children.length > 0) {
+          collectBoxes(ln.children, ax, ay);
+        }
       }
+    };
+    collectBoxes(layout.children, 0, 0);
 
-      group.appendChild(hitPath);
-      group.appendChild(visPath);
-      this.edgesLayer.appendChild(group);
+    const placedLabelBoxes: LabelBox[] = [];
 
-      let labelGroup: SVGGElement | undefined;
-      const anchor = pickLabelAnchor(pts);
-      const showLabel =
-        anchor &&
-        (anchor.segLen >= 34 || (edge.kind !== "clock" && edge.kind !== "reset")) &&
-        edge.net_name;
+    const renderLevel = (
+      lnNode: { children?: ElkNodeLayout[]; edges?: ElkEdgeLayout[] },
+      offX: number,
+      offY: number
+    ) => {
+      for (const le of lnNode.edges || []) {
+        const edge = scene.edgesById.get(le.id);
+        if (!edge || !le.sections || le.sections.length === 0) continue;
 
-      if (anchor && showLabel && edge.kind !== "clock") {
-        labelGroup = this.createEdgeLabelGroup(edge, anchor.x, anchor.y, options);
-        this.labelsLayer.appendChild(labelGroup);
-      }
+        const pts: Point[] = [
+          { x: le.sections[0].startPoint.x + offX, y: le.sections[0].startPoint.y + offY },
+        ];
+        for (const b of le.sections[0].bendPoints || []) {
+          pts.push({ x: b.x + offX, y: b.y + offY });
+        }
+        pts.push({ x: le.sections[0].endPoint.x + offX, y: le.sections[0].endPoint.y + offY });
 
-      const meta: EdgeDomMeta = {
-        edge,
-        groupEl: group,
-        pathEl: visPath,
-        hitEl: hitPath,
-        labelEl: labelGroup,
-      };
-      this.edgeDomMap.set(edge.id, meta);
+        const d = buildRoundedOrthogonalPath(pts);
+        const isCdc = Boolean(edge.is_cdc);
+        const isDiffAdded = Boolean(
+          options.diffOverlay && options.scopeDiff?.added_nets?.includes(edge.net_name)
+        );
+        const heatTier = options.heatmap ? computeHeatTier(edge.toggle_count, maxToggle) : -1;
+        const isDead =
+          options.heatmap && edge.toggle_count === 0 && edge.kind !== "clock" && edge.kind !== "reset";
+        const strokeColor = options.heatmap
+          ? HEAT_COLORS[Math.max(0, Math.min(4, heatTier))]
+          : isCdc
+          ? "#f97316"
+          : isDiffAdded
+          ? "#10b981"
+          : palette.edgeColors[edge.kind] || palette.edgeColors.wire;
+        const strokeW = isCdc
+          ? Math.max(2.0, edge.width > 1 ? 2.4 : 1.7)
+          : edge.width > 1
+          ? 2.4
+          : 1.45;
 
-      const netKey = edge.instance_path || edge.net_name;
-      const bucket = this.edgesByNetKey.get(netKey) || [];
-      bucket.push(edge.id);
-      this.edgesByNetKey.set(netKey, bucket);
-
-      const wireHoverTargets: Element[] = labelGroup ? [group, labelGroup] : [group];
-      for (const t of wireHoverTargets) {
-        t.addEventListener("mouseenter", () => this.applyHoverHighlightForEdge(edge));
-        t.addEventListener("mouseleave", () => this.clearHoverHighlight());
-        t.addEventListener("click", (ev) => {
-          ev.stopPropagation();
-          this.selectEdge(edge);
+        const group = svgEl("g", {
+          class: `schem-edge-group${isDead ? " is-dead" : ""}${isCdc ? " is-cdc" : ""}${
+            isDiffAdded ? " is-diff-added" : ""
+          }`,
+          "data-edge-id": edge.id,
         });
-        t.addEventListener("dblclick", (ev) => {
-          ev.stopPropagation();
-          if (edge.instance_path) {
-            this.callbacks.onAddNet(edge.instance_path, edge.kind);
+
+        const hitPath = svgEl("path", {
+          class: "schem-edge-hit",
+          d,
+          fill: "none",
+          stroke: "transparent",
+          "stroke-width": 11,
+        });
+
+        const markerId = options.heatmap
+          ? `arrow-heat-${Math.max(0, heatTier)}`
+          : isCdc
+          ? "arrow-cdc"
+          : isDiffAdded
+          ? "arrow-diff-added"
+          : `arrow-${edge.kind in palette.edgeColors ? edge.kind : "wire"}`;
+
+        const visPath = svgEl("path", {
+          class: `schem-edge edge-${edge.kind}${isCdc ? " edge-cdc" : ""}${
+            isDiffAdded ? " edge-diff-added" : ""
+          }`,
+          d,
+          fill: "none",
+          stroke: strokeColor,
+          "stroke-width": strokeW,
+          "stroke-linecap": "round",
+          "stroke-linejoin": "round",
+          "marker-end": `url(#${markerId})`,
+        });
+        if (isDead) {
+          visPath.setAttribute("stroke-dasharray", "4 3");
+        } else if (isCdc) {
+          visPath.setAttribute("stroke-dasharray", "5 3");
+        }
+
+        group.appendChild(hitPath);
+        group.appendChild(visPath);
+        this.edgesLayer?.appendChild(group);
+
+        let labelGroup: SVGGElement | undefined;
+        if (edge.net_name && edge.kind !== "clock") {
+          const rawLabel = edge.width > 1 ? `${edge.net_name}[${edge.width}]` : edge.net_name;
+          const shortLabel = truncateText((edge.is_cdc ? "CDC " : "") + rawLabel, 22);
+          const estBoxW = Math.max(36, Math.min(185, shortLabel.length * 5.7 + 10));
+          const anchor = pickBestLabelPos(pts, estBoxW, placedLabelBoxes, leafNodeBoxes);
+          const showLabel =
+            anchor && (anchor.segLen >= 30 || edge.kind !== "reset");
+          if (anchor && showLabel) {
+            labelGroup = this.createEdgeLabelGroup(edge, anchor.x, anchor.y, options);
+            this.labelsLayer?.appendChild(labelGroup);
           }
-        });
-        t.addEventListener("contextmenu", (ev) => {
-          ev.preventDefault();
-          ev.stopPropagation();
-          this.showContextMenuForEdge(ev as MouseEvent, edge);
-        });
+        }
+
+        const domMeta: EdgeDomMeta = {
+          edge,
+          groupEl: group,
+          pathEl: visPath,
+          hitEl: hitPath,
+          labelEl: labelGroup,
+        };
+        this.edgeDomMap.set(edge.id, domMeta);
+
+        const netKey = edge.instance_path || edge.net_name;
+        const bucket = this.edgesByNetKey.get(netKey) || [];
+        bucket.push(edge.id);
+        this.edgesByNetKey.set(netKey, bucket);
+
+        const wireHoverTargets: Element[] = labelGroup ? [group, labelGroup] : [group];
+        for (const t of wireHoverTargets) {
+          t.addEventListener("mouseenter", () => this.applyHoverHighlightForEdge(edge));
+          t.addEventListener("mouseleave", () => this.clearHoverHighlight());
+          t.addEventListener("click", (ev) => {
+            ev.stopPropagation();
+            this.selectEdge(edge);
+          });
+          t.addEventListener("dblclick", (ev) => {
+            ev.stopPropagation();
+            if (edge.instance_path) {
+              this.callbacks.onAddNet(edge.instance_path, edge.kind);
+            }
+          });
+          t.addEventListener("contextmenu", (ev) => {
+            ev.preventDefault();
+            ev.stopPropagation();
+            this.showContextMenuForEdge(ev as MouseEvent, edge);
+          });
+        }
       }
-    }
 
-    // 2. Render Nodes
-    for (const ln of layout.children || []) {
-      const node = nodeLookup.get(ln.id);
-      const pos = layoutPosByNode.get(ln.id);
-      if (!node || !pos) continue;
+      for (const ln of lnNode.children || []) {
+        const meta = scene.metaByAbsId.get(ln.id);
+        if (!meta) continue;
+        const ax = offX + (ln.x || 0);
+        const ay = offY + (ln.y || 0);
+        const w = ln.width || 160;
+        const h = ln.height || 64;
 
-      const nodeMeta = this.createNodeGroup(
-        node,
-        pos.x,
-        pos.y,
-        pos.w,
-        pos.h,
-        maxToggle,
-        options,
-        palette
-      );
-      this.nodesLayer.appendChild(nodeMeta.el);
-      this.nodeDomMap.set(node.id, nodeMeta);
-    }
+        if (meta.isCompound) {
+          const compMeta = this.createCompoundContainerGroup(
+            meta.node,
+            ax,
+            ay,
+            w,
+            h,
+            ln.ports || [],
+            palette
+          );
+          this.containersLayer?.appendChild(compMeta.el);
+          this.nodeDomMap.set(meta.node.id, compMeta);
+          if (ln.children || ln.edges) {
+            renderLevel(ln, ax, ay);
+          }
+        } else {
+          const nodeMeta = this.createNodeGroup(
+            meta.node,
+            ax,
+            ay,
+            w,
+            h,
+            maxToggle,
+            options,
+            palette,
+            meta.canExpand
+          );
+          this.nodesLayer?.appendChild(nodeMeta.el);
+          this.nodeDomMap.set(meta.node.id, nodeMeta);
+        }
+      }
+    };
 
-    for (const edge of edges) {
+    renderLevel(layout, 0, 0);
+
+    for (const edge of scene.edgesById.values()) {
       const srcMeta = this.nodeDomMap.get(edge.source_node);
       if (srcMeta) srcMeta.incidentEdgeIds.add(edge.id);
       const dstMeta = this.nodeDomMap.get(edge.target_node);
@@ -1658,6 +2161,170 @@ export class SchematicController {
     return g;
   }
 
+  private createCompoundContainerGroup(
+    node: SchematicNode,
+    x: number,
+    y: number,
+    w: number,
+    h: number,
+    elkPorts: ElkPortLayout[],
+    palette: ThemePalette
+  ): NodeDomMeta {
+    const accent = palette.isLight ? "#0369a1" : "#38bdf8";
+    const g = svgEl("g", {
+      class: "schem-node schem-compound-node node-type-submodule",
+      transform: `translate(${x.toFixed(1)}, ${y.toFixed(1)})`,
+      "data-node-id": node.id,
+    });
+
+    const bodyRect = svgEl("rect", {
+      class: "schem-compound-rect",
+      x: 0,
+      y: 0,
+      width: w,
+      height: h,
+      rx: 8,
+      ry: 8,
+      fill: palette.isLight ? "rgba(14, 165, 233, 0.055)" : "rgba(56, 189, 248, 0.065)",
+      stroke: accent,
+      "stroke-width": 1.8,
+      "stroke-dasharray": "7 3",
+    });
+    g.appendChild(bodyRect);
+
+    const hdrRect = svgEl("rect", {
+      class: "schem-node-header",
+      x: 1,
+      y: 1,
+      width: Math.max(10, w - 2),
+      height: 32,
+      rx: 7,
+      ry: 7,
+    });
+    g.appendChild(hdrRect);
+
+    const badgeW = 36;
+    const badgeRect = svgEl("rect", {
+      x: 8,
+      y: 8,
+      width: badgeW,
+      height: 16,
+      rx: 3,
+      fill: accent,
+      "fill-opacity": "0.22",
+      stroke: accent,
+      "stroke-width": "1.0",
+    });
+    const badgeText = svgEl("text", {
+      x: 8 + badgeW * 0.5,
+      y: 19,
+      "text-anchor": "middle",
+      fill: accent,
+      class: "schem-node-badge-text",
+    });
+    badgeText.textContent = "HIER";
+    g.appendChild(badgeRect);
+    g.appendChild(badgeText);
+
+    // [−] Collapse inline sub-module button on header right
+    const btnW = 28;
+    const btnG = svgEl("g", {
+      class: "schem-hier-btn",
+      transform: `translate(${Math.max(52, w - btnW - 8)}, 7)`,
+      style: "cursor:pointer;",
+    });
+    btnG.appendChild(
+      svgEl("rect", {
+        x: 0,
+        y: 0,
+        width: btnW,
+        height: 18,
+        rx: 3,
+        fill: accent,
+        "fill-opacity": "0.24",
+        stroke: accent,
+        "stroke-width": "1.0",
+      })
+    );
+    const btnTxt = svgEl("text", {
+      x: btnW * 0.5,
+      y: 12.5,
+      "text-anchor": "middle",
+      fill: accent,
+      class: "schem-node-badge-text",
+    });
+    btnTxt.textContent = "[-]";
+    const tip = svgEl("title");
+    tip.textContent = "Collapse sub-instances into block";
+    btnG.appendChild(tip);
+    btnG.appendChild(btnTxt);
+    btnG.addEventListener("click", (ev) => {
+      ev.stopPropagation();
+      this.toggleNodeExpand(node.id, node.target_scope_id || undefined);
+    });
+    g.appendChild(btnG);
+
+    const title = svgEl("text", {
+      x: 16 + badgeW,
+      y: 18,
+      class: "schem-node-title",
+    });
+    const hdrLabel = node.subtitle ? `${node.label}  (${node.subtitle})` : node.label;
+    title.textContent = truncateText(hdrLabel, Math.max(12, Math.floor((w - badgeW - btnW - 36) / 6.7)));
+    g.appendChild(title);
+
+    const elkPortMap = new Map<string, ElkPortLayout>();
+    for (const ep of elkPorts) {
+      elkPortMap.set(ep.id, ep);
+    }
+
+    for (const pin of node.pins) {
+      const ep = elkPortMap.get(makeElkPortId(node.id, pin.port_id));
+      if (!ep || ep.y === undefined) continue;
+      const isOut = pin.direction === "out";
+      const px = isOut ? w : 0;
+      const py = Math.max(36, Math.min(h - 10, ep.y + 3));
+      const pinColor = palette.edgeColors[pin.kind] || palette.edgeColors.wire;
+
+      g.appendChild(
+        svgEl("circle", {
+          cx: px,
+          cy: py,
+          r: 3.6,
+          fill: pinColor,
+          class: "schem-pin-dot",
+        })
+      );
+      const lbl = svgEl("text", {
+        x: isOut ? w - 8 : 8,
+        y: py + 3,
+        "text-anchor": isOut ? "end" : "start",
+        class: "schem-pin-label",
+      });
+      lbl.textContent = pin.width > 1 ? `${pin.name}[${pin.width}]` : pin.name;
+      g.appendChild(lbl);
+    }
+
+    g.addEventListener("click", (ev) => {
+      ev.stopPropagation();
+      this.hideContextMenu();
+      this.selectNode(node);
+    });
+    g.addEventListener("dblclick", (ev) => {
+      ev.stopPropagation();
+      if (node.target_scope_id) {
+        this.callbacks.onOpenScope(node.target_scope_id);
+      }
+    });
+    g.addEventListener("contextmenu", (ev) => {
+      ev.preventDefault();
+      ev.stopPropagation();
+      this.showContextMenuForNode(ev as MouseEvent, node);
+    });
+
+    return { node, el: g, x, y, w, h, incidentEdgeIds: new Set<string>() };
+  }
+
   private createNodeGroup(
     node: SchematicNode,
     x: number,
@@ -1666,7 +2333,8 @@ export class SchematicController {
     h: number,
     maxToggle: number,
     options: RenderOptions,
-    palette: ThemePalette
+    palette: ThemePalette,
+    canExpand = false
   ): NodeDomMeta {
     const badgeSpec = NODE_BADGE_MAP[node.node_type] || NODE_BADGE_MAP.cont_assign;
     const badgeAccent = palette.isLight ? badgeSpec.lightAccent : badgeSpec.accent;
@@ -1747,9 +2415,49 @@ export class SchematicController {
     g.appendChild(badgeRect);
     g.appendChild(badgeText);
 
-    // Optional right-aligned pills: Coverage %, Hazard (!), FSM Graph, or Clk/Rst Domain
+    // Optional right-aligned pills: Expand [+], Coverage %, Hazard (!), FSM Graph, or Clk/Rst Domain
     let titleAvailPx = w - badgeW - 22;
     let rightOffset = 6;
+    if (canExpand && node.node_type === "submodule" && node.target_scope_id) {
+      const eTxt = "[+]";
+      const eW = 24;
+      if (w - rightOffset - eW > badgeW + 42) {
+        const eRect = svgEl("rect", {
+          x: w - rightOffset - eW,
+          y: 6,
+          width: eW,
+          height: 13,
+          rx: 3,
+          fill: badgeAccent,
+          "fill-opacity": "0.22",
+          stroke: badgeAccent,
+          "stroke-width": "0.85",
+        });
+        const eText = svgEl("text", {
+          x: w - rightOffset - eW * 0.5,
+          y: 15,
+          "text-anchor": "middle",
+          fill: badgeAccent,
+          class: "schem-node-badge-text",
+        });
+        eText.textContent = eTxt;
+        eRect.style.cursor = "pointer";
+        eText.style.cursor = "pointer";
+        const tip = svgEl("title");
+        tip.textContent = "Expand sub-instances inline (Vivado hierarchy)";
+        eRect.appendChild(tip);
+        const onExpandClick = (ev: Event) => {
+          ev.stopPropagation();
+          this.toggleNodeExpand(node.id, node.target_scope_id || undefined);
+        };
+        eRect.addEventListener("click", onExpandClick);
+        eText.addEventListener("click", onExpandClick);
+        g.appendChild(eRect);
+        g.appendChild(eText);
+        rightOffset += eW + 4;
+        titleAvailPx -= eW + 4;
+      }
+    }
     if (diffState) {
       const dTxt = diffState === "added" ? "+NEW" : "~MOD";
       const dColor = diffState === "added" ? "#10b981" : "#f59e0b";
@@ -2215,6 +2923,18 @@ export class SchematicController {
     }
     if (node.target_scope_id) {
       const sid = node.target_scope_id;
+      const canToggleInline =
+        node.node_type === "submodule" &&
+        Boolean(this.currentOptions.resolveScope?.(sid)?.nodes?.length);
+      if (canToggleInline) {
+        const isComp = Boolean(
+          this.nodeDomMap.get(node.id)?.el.classList.contains("schem-compound-node")
+        );
+        items.push({
+          label: isComp ? "Collapse Inline Sub-Instances" : "Expand Sub-Instances Inline",
+          action: () => this.toggleNodeExpand(node.id, sid),
+        });
+      }
       items.push({
         label: "Drill Down Into Scope",
         action: () => this.callbacks.onOpenScope(sid),

@@ -1098,4 +1098,120 @@ mod tests {
 
         let _ = fs::remove_dir_all(&dir);
     }
+
+    #[test]
+    fn v061_structural_preserves_regs_splits_comb_and_formats_ps() {
+        let mut dir = std::env::temp_dir();
+        let stamp = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
+        dir.push(format!("sp_v061_rust_test_{stamp}"));
+        let _ = fs::create_dir_all(&dir);
+        let meta_path = dir.join("m.json");
+        let tree_path = dir.join("t.json");
+        fs::write(
+            &meta_path,
+            r#"{"files":{"f1":{"filename":"comb_pipe.sv","realpath":"comb_pipe.sv"}}}"#,
+        )
+        .unwrap();
+
+        let tree_str = r#"{
+            "miscsp": [{"type":"TYPETABLE","typesp":[
+                {"type":"BASICDTYPE","addr":"d1","name":"logic"},
+                {"type":"BASICDTYPE","addr":"d2","name":"logic","range":"[1:0]"},
+                {"type":"BASICDTYPE","addr":"d32","name":"logic","range":"[31:0]"}
+            ]}],
+            "modulesp": [
+                {
+                    "type":"MODULE","addr":"m_fwd","name":"fwd_u","origName":"fwd_u","level":2,"loc":"f1,40:1",
+                    "stmtsp":[
+                        {"type":"VAR","addr":"f_a","name":"sel_a","dtypep":"d2","direction":"OUTPUT","isPrimaryIO":true,"loc":"f1,41:1"},
+                        {"type":"VAR","addr":"f_b","name":"sel_b","dtypep":"d2","direction":"OUTPUT","isPrimaryIO":true,"loc":"f1,42:1"}
+                    ]
+                },
+                {
+                    "type":"MODULE","addr":"m_alu","name":"alu_u","origName":"alu_u","level":2,"loc":"f1,50:1",
+                    "stmtsp":[
+                        {"type":"VAR","addr":"a_op1","name":"op_a","dtypep":"d32","direction":"INPUT","isPrimaryIO":true,"loc":"f1,51:1"},
+                        {"type":"VAR","addr":"a_op2","name":"op_b","dtypep":"d32","direction":"INPUT","isPrimaryIO":true,"loc":"f1,52:1"},
+                        {"type":"VAR","addr":"a_res","name":"res","dtypep":"d32","direction":"OUTPUT","isPrimaryIO":true,"loc":"f1,53:1"}
+                    ]
+                },
+                {
+                    "type":"MODULE","addr":"m_top","name":"core_pipe","origName":"core_pipe","level":1,"loc":"f1,1:1",
+                    "stmtsp":[
+                        {"type":"VAR","addr":"c_clk","name":"clk","dtypep":"d1","direction":"INPUT","isPrimaryIO":true,"loc":"f1,1:1"},
+                        {"type":"VAR","addr":"c_din","name":"din","dtypep":"d32","direction":"INPUT","isPrimaryIO":true,"loc":"f1,2:1"},
+                        {"type":"VAR","addr":"c_sa","name":"sel_a","dtypep":"d2","direction":"NONE","loc":"f1,3:1"},
+                        {"type":"VAR","addr":"c_sb","name":"sel_b","dtypep":"d2","direction":"NONE","loc":"f1,4:1"},
+                        {"type":"VAR","addr":"c_s1","name":"s1_q","dtypep":"d32","direction":"NONE","loc":"f1,5:1"},
+                        {"type":"VAR","addr":"c_fa","name":"fwd_a","dtypep":"d32","direction":"NONE","loc":"f1,6:1"},
+                        {"type":"VAR","addr":"c_fb","name":"fwd_b","dtypep":"d32","direction":"NONE","loc":"f1,7:1"},
+                        {"type":"VAR","addr":"c_res","name":"alu_res","dtypep":"d32","direction":"NONE","loc":"f1,8:1"},
+                        {"type":"VAR","addr":"c_s2","name":"s2_q","dtypep":"d32","direction":"NONE","loc":"f1,9:1"},
+                        {"type":"VAR","addr":"c_out","name":"dout","dtypep":"d32","direction":"OUTPUT","isPrimaryIO":true,"loc":"f1,10:1"},
+                        {"type":"CELL","name":"u_fwd","modName":"fwd_u","modp":"m_fwd","loc":"f1,12:1","pinsp":[
+                            {"name":"sel_a","exprp":[{"type":"VARREF","name":"sel_a","varp":"c_sa","access":"WR"}]},
+                            {"name":"sel_b","exprp":[{"type":"VARREF","name":"sel_b","varp":"c_sb","access":"WR"}]}
+                        ]},
+                        {"type":"ALWAYS","keyword":"always_ff","loc":"f1,14:1",
+                         "sentreep":[{"type":"SENTREE","sensesp":[{"type":"SENITEM","edgeType":"POS","sensp":[{"type":"VARREF","name":"clk","varp":"c_clk","access":"RD"}]}]}],
+                         "stmtsp":[
+                            {"type":"ASSIGNDLY","loc":"f1,15:1","lhsp":[{"type":"VARREF","name":"s1_q","varp":"c_s1","access":"WR"}],"rhsp":[{"type":"VARREF","name":"din","varp":"c_din","access":"RD"}]}
+                         ]},
+                        {"type":"ALWAYS","keyword":"always_comb","loc":"f1,17:1",
+                         "stmtsp":[
+                            {"type":"CASE","loc":"f1,18:1","exprp":[{"type":"VARREF","name":"sel_a","varp":"c_sa","access":"RD"}],
+                             "itemsp":[{"type":"CASEITEM","stmtsp":[{"type":"ASSIGN","loc":"f1,19:1","lhsp":[{"type":"VARREF","name":"fwd_a","varp":"c_fa","access":"WR"}],"rhsp":[{"type":"VARREF","name":"s1_q","varp":"c_s1","access":"RD"}]}]}]},
+                            {"type":"CASE","loc":"f1,21:1","exprp":[{"type":"VARREF","name":"sel_b","varp":"c_sb","access":"RD"}],
+                             "itemsp":[{"type":"CASEITEM","stmtsp":[{"type":"ASSIGN","loc":"f1,22:1","lhsp":[{"type":"VARREF","name":"fwd_b","varp":"c_fb","access":"WR"}],"rhsp":[{"type":"VARREF","name":"din","varp":"c_din","access":"RD"}]}]}]}
+                         ]},
+                        {"type":"CELL","name":"u_alu","modName":"alu_u","modp":"m_alu","loc":"f1,25:1","pinsp":[
+                            {"name":"op_a","exprp":[{"type":"VARREF","name":"fwd_a","varp":"c_fa","access":"RD"}]},
+                            {"name":"op_b","exprp":[{"type":"VARREF","name":"fwd_b","varp":"c_fb","access":"RD"}]},
+                            {"name":"res","exprp":[{"type":"VARREF","name":"alu_res","varp":"c_res","access":"WR"}]}
+                        ]},
+                        {"type":"ALWAYS","keyword":"always_ff","loc":"f1,28:1",
+                         "sentreep":[{"type":"SENTREE","sensesp":[{"type":"SENITEM","edgeType":"POS","sensp":[{"type":"VARREF","name":"clk","varp":"c_clk","access":"RD"}]}]}],
+                         "stmtsp":[
+                            {"type":"ASSIGNDLY","loc":"f1,29:1","lhsp":[{"type":"VARREF","name":"s2_q","varp":"c_s2","access":"WR"}],"rhsp":[{"type":"VARREF","name":"alu_res","varp":"c_res","access":"RD"}]}
+                         ]},
+                        {"type":"ALWAYS","keyword":"cont_assign","loc":"f1,31:1",
+                         "stmtsp":[
+                            {"type":"ASSIGNW","loc":"f1,31:1","lhsp":[{"type":"VARREF","name":"dout","varp":"c_out","access":"WR"}],"rhsp":[{"type":"VARREF","name":"s2_q","varp":"c_s2","access":"RD"}]}
+                         ]}
+                    ]
+                }
+            ]
+        }"#;
+        fs::write(&tree_path, tree_str).unwrap();
+        let ast = parse_verilator_json(&tree_path, &meta_path, "core_pipe").unwrap();
+        let (_hier, scopes) = build_schematic_bundle(&ast, &[], None);
+        let top_sc = scopes.get("core_pipe").unwrap();
+
+        // Pipeline always_ff stage registers must stay visible in structural_nodes
+        assert!(
+            top_sc.structural_nodes.iter().filter(|n| n.node_type == "always_ff").count() >= 2,
+            "expected always_ff stage registers in structural_nodes: {:?}",
+            top_sc.structural_nodes.iter().map(|n| (&n.id, &n.node_type)).collect::<Vec<_>>()
+        );
+        // sel_b must NEVER cross-contaminate into u_alu.in_op_a
+        assert!(
+            !top_sc.structural_edges.iter().any(|e| e.source_port == "out_sel_b" && e.target_port == "in_op_a"),
+            "sel_b leaked across disjoint always_comb into op_a: {:?}",
+            top_sc.structural_edges
+        );
+        // sel_a edge entering u_alu.in_op_a must never falsely wear width 32
+        assert!(
+            !top_sc.structural_edges.iter().any(|e| e.source_port == "out_sel_a" && e.width == 32),
+            "control select wire wore fake 32-bit width: {:?}",
+            top_sc.structural_edges
+        );
+
+        let sess = build_vaporview_session("core_pipe", "dump.fst", "1PicoSeconds", &[]);
+        assert_eq!(sess.display_time_unit, "ps");
+
+        let _ = fs::remove_dir_all(&dir);
+    }
 }

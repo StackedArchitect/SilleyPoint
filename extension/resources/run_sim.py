@@ -1025,9 +1025,20 @@ def run_elaborate(cfg: dict) -> int:
             cached_ok = False
 
     rc = 0
+    build_meta_file = sim_build / ".verif_build_meta"
+    cur_meta = f"elaborate|{top_module}"
     if cached_ok:
         emit_stage("elaborating", "Cached AST JSON verified — skipping unchanged Verilator lint")
     else:
+        if build_meta_file.exists():
+            try:
+                prev_meta = build_meta_file.read_text(encoding="utf-8").strip()
+                if prev_meta and prev_meta.split("|")[-1] != top_module:
+                    for stale in (tree_json, meta_json, elab_sig_file):
+                        if stale.exists():
+                            stale.unlink()
+            except OSError:
+                pass
         emit_stage("elaborating", "Verilator quick lint & AST elaboration")
         rc = _export_verilator_ast(
             verilator_bin,
@@ -1043,6 +1054,7 @@ def run_elaborate(cfg: dict) -> int:
         if rc == 0 and tree_json.exists() and meta_json.exists():
             try:
                 elab_sig_file.write_text(elab_sig, encoding="utf-8")
+                build_meta_file.write_text(cur_meta, encoding="utf-8")
             except OSError:
                 pass
     analysis_json = out_dir / "analysis.json"
@@ -1368,6 +1380,16 @@ def main() -> int:
 
         base_env = os.environ.copy()
         _stage_data_files(cfg, out_dir)
+        build_meta_file = sim_build / ".verif_build_meta"
+        cur_build_meta = f"{sim_runner}|{compile_top}"
+        if need_build and build_meta_file.exists():
+            try:
+                prev_build_meta = build_meta_file.read_text(encoding="utf-8").strip()
+                if prev_build_meta and prev_build_meta != cur_build_meta:
+                    shutil.rmtree(sim_build, ignore_errors=True)
+                    sim_build.mkdir(parents=True, exist_ok=True)
+            except OSError:
+                pass
 
         if need_build:
             emit_stage("verilating", "Verilating RTL design")
@@ -1509,6 +1531,10 @@ def main() -> int:
                 return rc
 
             sig_file.write_text(new_sig, encoding="utf-8")
+            try:
+                build_meta_file.write_text(cur_build_meta, encoding="utf-8")
+            except OSError:
+                pass
         else:
             emit_stage("verilating", "Cached build verified — skipping unchanged Verilation & compile")
             emit_stage("elaborating", "Using cached AST JSON")

@@ -17,10 +17,13 @@
     meta: null,
     analysis: null,
     renderedAnalysisVersion: -1,
+    renderedTopModule: "",
+    renderedProjectRoot: "",
     activeScopeId: "",
     scopeHistory: [],
     scopeHistIdx: -1,
     schemMode: "detailed",
+    hierMode: savedUi.hierMode || "auto",
     clkRstStubs: Boolean(savedUi.clkRstStubs),
     collapseBundles: savedUi.collapseBundles !== undefined ? Boolean(savedUi.collapseBundles) : true,
     collapseArrays: savedUi.collapseArrays !== undefined ? Boolean(savedUi.collapseArrays) : true,
@@ -54,6 +57,7 @@
   function persistUiState() {
     if (typeof vscode.setState === "function") {
       vscode.setState({
+        hierMode: state.hierMode,
         clkRstStubs: state.clkRstStubs,
         collapseBundles: state.collapseBundles,
         collapseArrays: state.collapseArrays,
@@ -106,6 +110,17 @@
       onInspectCluster: (node) => {
         openSchemDetailModal("cluster", node);
       },
+      onToggleHierExpand: (_nodeId, scopeId, expanded) => {
+        if (
+          expanded &&
+          scopeId &&
+          state.analysis &&
+          state.analysis.scope_manifest?.[scopeId] &&
+          !state.analysis.schematics?.[scopeId]
+        ) {
+          vscode.postMessage({ type: "requestScope", scopeId });
+        }
+      },
     });
   }
 
@@ -122,7 +137,9 @@
       panel.classList.toggle("active", panel.dataset.panel === tabName);
     });
     if (tabName === "schematic" && schematicCtrl) {
-      requestAnimationFrame(() => schematicCtrl.fitView());
+      requestAnimationFrame(() =>
+        requestAnimationFrame(() => schematicCtrl && schematicCtrl.fitView())
+      );
     }
   }
 
@@ -565,6 +582,25 @@
       btn.classList.toggle("active-toggle", state.schemMode === "structural");
     }
     renderActiveSchematic(true);
+  });
+
+  function syncHierExpandBtn() {
+    const btn = $("btnHierExpand");
+    if (!btn) return;
+    const labelMap = { auto: "Inline Auto", "1": "Inline +1", "2": "Inline +2", "0": "Flat" };
+    btn.textContent = labelMap[state.hierMode] || "Inline Auto";
+    btn.classList.toggle("active-toggle", state.hierMode !== "0");
+  }
+  syncHierExpandBtn();
+
+  $("btnHierExpand")?.addEventListener("click", () => {
+    const order = ["auto", "1", "2", "0"];
+    const nextIdx = (order.indexOf(state.hierMode) + 1) % order.length;
+    state.hierMode = order[nextIdx];
+    schematicCtrl?.resetHierarchyState();
+    syncHierExpandBtn();
+    persistUiState();
+    renderActiveSchematic(false);
   });
 
   $("btnClkStubs")?.addEventListener("click", () => {
@@ -1542,8 +1578,6 @@
         vscode.postMessage({ type: "queryMemoryArray", array: activeArr, time: state.currentTimeNs });
       }
 
-      const rvAbi = ["zero","ra","sp","gp","tp","t0","t1","t2","s0","s1","a0","a1","a2","a3","a4","a5","a6","a7","s2","s3","s4","s5","s6","s7","s8","s9","s10","s11","t3","t4","t5","t6"];
-      const isRv32 = activeArr.depth === 32 && activeArr.width === 32;
       const showLimit = Math.min(32, activeArr.depth || 32);
       const grid = document.createElement("div");
       grid.className = "mem-grid";
@@ -1555,7 +1589,7 @@
         const nonZero = val && val !== "—" && val !== "(not dumped to FST)" && !/^[0-9]+'h0+$|^[0-9]+'b0+$/.test(val);
         const cell = document.createElement("div");
         cell.className = `mem-cell${nonZero ? " is-nonzero" : ""}`;
-        const label = isRv32 ? `x${i} ${rvAbi[i]}` : `[${i}]`;
+        const label = `[${i}]`;
         cell.innerHTML = `<span class="mem-addr">${escapeHtml(label)}</span><span class="mem-val">${escapeHtml(val)}</span>`;
         grid.appendChild(cell);
       }
@@ -1677,17 +1711,18 @@
       : 0;
     const hasSchematics = scopeCount > 0;
     const hasWave = Boolean(
-      (meta.lastResult && meta.lastResult.waveformPath) ||
+      meta.latestWaveformPath ||
+        (meta.lastResult && meta.lastResult.waveformPath) ||
         (meta.history && meta.history.some((h) => Boolean(h.waveformPath)))
     );
 
     if ($("btnPopSchematic")) $("btnPopSchematic").disabled = !hasSchematics;
     if ($("btnOpenWave")) $("btnOpenWave").disabled = !hasWave;
     if ($("btnReapplyChip")) {
-      $("btnReapplyChip").style.display =
-        hasWave && state.analysis && (state.analysis.relevant_nets || []).length > 0
-          ? "inline-block"
-          : "none";
+      $("btnReapplyChip").style.display = hasWave ? "inline-block" : "none";
+    }
+    if ($("btnApplyNets")) {
+      $("btnApplyNets").disabled = !hasWave;
     }
 
     const pill = $("statusPill");
@@ -2777,6 +2812,10 @@
     if (!sel) return;
     sel.innerHTML = "";
     if (keys.length === 0) {
+      state.activeScopeId = "";
+      state.scopeHistory = [];
+      state.scopeHistIdx = -1;
+      updateScopeNavButtons();
       const opt = document.createElement("option");
       opt.value = "";
       opt.textContent = "(No elaborated scopes)";
@@ -2791,8 +2830,16 @@
       sel.appendChild(opt);
     }
     if (!state.activeScopeId || (!schematics[state.activeScopeId] && !manifest[state.activeScopeId])) {
+      const userTop = (state.meta && state.meta.config && state.meta.config.topModule) || "";
       const top = state.analysis.top_module;
-      state.activeScopeId = top && (schematics[top] || manifest[top]) ? top : keys[0];
+      const matchedUserTop = userTop
+        ? keys.find((k) => {
+            const m = manifest[k] || schematics[k];
+            return k === userTop || m?.module_name === userTop || m?.orig_name === userTop;
+          })
+        : "";
+      state.activeScopeId =
+        matchedUserTop || (top && (schematics[top] || manifest[top]) ? top : keys[0]);
       state.scopeHistory = state.activeScopeId ? [state.activeScopeId] : [];
       state.scopeHistIdx = state.activeScopeId ? 0 : -1;
       updateScopeNavButtons();
@@ -2830,14 +2877,60 @@
     renderActiveSchematic(false);
   }
 
+  function computeEffectiveHierDepth(scope) {
+    if (!scope || state.hierMode === "0") return 0;
+    if (state.hierMode === "1") return 1;
+    if (state.hierMode === "2") return 2;
+    const manifest = (state.analysis && state.analysis.scope_manifest) || {};
+    const schematics = (state.analysis && state.analysis.schematics) || {};
+    const subNodes = (scope.nodes || []).filter(
+      (n) => n.node_type === "submodule" && n.target_scope_id
+    );
+    if (subNodes.length === 0 || subNodes.length > 8) return 0;
+    const manifestKeys = Object.keys(manifest);
+    const hasNestedSubmodule = subNodes.some((sn) => {
+      const target = schematics[sn.target_scope_id];
+      if (target && (target.nodes || []).some((cn) => cn.node_type === "submodule")) return true;
+      const prefix = `${sn.target_scope_id}.`;
+      return manifestKeys.some((k) => k.startsWith(prefix));
+    });
+    const internalBlockCount = (scope.nodes || []).filter(
+      (n) => n.node_type !== "port_in" && n.node_type !== "port_out"
+    ).length;
+    const isWrapperScope = internalBlockCount <= 8;
+    if (!hasNestedSubmodule && !isWrapperScope) return 0;
+    let totalChildNodes = 0;
+    for (const sn of subNodes) {
+      const meta = manifest[sn.target_scope_id] || schematics[sn.target_scope_id];
+      const cnt = meta ? meta.node_count || (meta.nodes ? meta.nodes.length : 0) : 0;
+      totalChildNodes += cnt;
+    }
+    return totalChildNodes > 0 && totalChildNodes <= 115 ? 1 : 0;
+  }
+
   function renderActiveSchematic(preserveTransform) {
     const analysis = state.analysis;
     if (!schematicCtrl) return;
     const schematics = (analysis && analysis.schematics) || {};
+    const manifest = (analysis && analysis.scope_manifest) || {};
     const scope = state.activeScopeId ? schematics[state.activeScopeId] : null;
     if (!scope) {
-      schematicCtrl.clear();
+      if (state.activeScopeId && manifest[state.activeScopeId]) {
+        schematicCtrl.clear(`Loading scope ${state.activeScopeId}...`);
+        vscode.postMessage({ type: "requestScope", scopeId: state.activeScopeId });
+      } else {
+        schematicCtrl.clear();
+      }
       return;
+    }
+    const effHierDepth = computeEffectiveHierDepth(scope);
+    if (effHierDepth > 0) {
+      const missing = (scope.nodes || [])
+        .map((n) => n.target_scope_id)
+        .filter((sid) => sid && manifest[sid] && !schematics[sid]);
+      if (missing.length > 0 && missing.length <= 16) {
+        vscode.postMessage({ type: "requestScopesBatch", scopeIds: missing });
+      }
     }
     const hideClkRst = Boolean($("chkHideClkRst") && $("chkHideClkRst").checked);
     const searchQuery = ($("schemSearch") && $("schemSearch").value) || "";
@@ -2862,6 +2955,9 @@
         showLiveValues: state.showLiveValues,
         liveValues: state.liveValues,
         preserveTransform,
+        hierarchyDepth: effHierDepth,
+        resolveScope: (sid) =>
+          (state.analysis && state.analysis.schematics && state.analysis.schematics[sid]) || undefined,
       })
       .then(() => {
         if (focusAfter && schematicCtrl) {
@@ -3491,8 +3587,24 @@
       case "analysisUpdate": {
         const nextVer = typeof msg.analysisVersion === "number" ? msg.analysisVersion : -1;
         state.analysis = msg.analysis || null;
-        if (nextVer !== state.renderedAnalysisVersion) {
+        const nextTop = (state.analysis && state.analysis.top_module) || "";
+        const nextRoot = (state.meta && state.meta.activeProjectRoot) || "";
+        const projectChanged =
+          !state.analysis ||
+          (state.renderedTopModule && nextTop && nextTop !== state.renderedTopModule) ||
+          (state.renderedProjectRoot && nextRoot && nextRoot !== state.renderedProjectRoot);
+        if (nextVer !== state.renderedAnalysisVersion || projectChanged) {
           state.renderedAnalysisVersion = nextVer;
+          state.renderedTopModule = nextTop;
+          state.renderedProjectRoot = nextRoot;
+          if (projectChanged) {
+            state.activeScopeId = "";
+            state.scopeHistory = [];
+            state.scopeHistIdx = -1;
+            state.pendingFocusQuery = "";
+            state.currentSelection = null;
+            schematicCtrl?.resetHierarchyState();
+          }
           state.netsPageLimit = Number(state.meta?.maxRenderedSignals || 500) || 500;
           state.memInspectorState.values = {};
           state.memInspectorState.queriedKey = "";
@@ -3547,7 +3659,17 @@
           state.analysis.schematics[msg.scopeId] = msg.scope;
           if (state.activeScopeId === msg.scopeId) {
             renderActiveSchematic(false);
+          } else {
+            renderActiveSchematic(true);
           }
+        }
+        break;
+      }
+      case "scopesBatchData": {
+        if (state.analysis && msg.scopes && typeof msg.scopes === "object") {
+          state.analysis.schematics = state.analysis.schematics || {};
+          Object.assign(state.analysis.schematics, msg.scopes);
+          renderActiveSchematic(false);
         }
         break;
       }

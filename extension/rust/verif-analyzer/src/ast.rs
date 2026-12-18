@@ -1580,6 +1580,109 @@ pub fn parse_verilator_json(
                 }
             }
 
+            fn unwrap_combinational_stmts<'a>(body: &'a Value) -> Option<&'a [Value]> {
+                let arr = body.as_array()?;
+                if arr.len() == 1 && arr[0].get("type").and_then(|v| v.as_str()) == Some("BEGIN") {
+                    if let Some(inner) = arr[0].get("stmtsp").and_then(|v| v.as_array()) {
+                        let has_local_var = inner.iter().any(|s| {
+                            matches!(
+                                s.get("type").and_then(|v| v.as_str()),
+                                Some("VAR" | "FOR" | "WHILE")
+                            )
+                        });
+                        if !has_local_var && inner.len() >= 2 {
+                            return Some(inner.as_slice());
+                        }
+                    }
+                }
+                if arr.len() >= 2 {
+                    Some(arr.as_slice())
+                } else {
+                    None
+                }
+            }
+
+            fn split_independent_comb_components<'a>(
+                stmts: &'a [Value],
+                var_addr_map: &HashMap<String, String>,
+                vars: &BTreeMap<String, AstVar>,
+                scope_prefix: &str,
+            ) -> Option<Vec<Vec<&'a Value>>> {
+                if stmts.len() < 2 {
+                    return None;
+                }
+                let mut per_stmt_writes: Vec<HashSet<String>> = Vec::with_capacity(stmts.len());
+                let mut per_stmt_reads: Vec<HashSet<String>> = Vec::with_capacity(stmts.len());
+                for s in stmts {
+                    let mut hits = Vec::new();
+                    collect_var_accesses(
+                        s,
+                        None,
+                        None,
+                        None,
+                        None,
+                        var_addr_map,
+                        vars,
+                        scope_prefix,
+                        &mut hits,
+                    );
+                    let deduped = dedup_accesses(hits);
+                    let w: HashSet<String> = deduped
+                        .iter()
+                        .filter(|h| h.is_write)
+                        .map(|h| h.base_name.clone())
+                        .collect();
+                    let r: HashSet<String> = deduped
+                        .iter()
+                        .filter(|h| h.is_read && !h.is_write)
+                        .map(|h| h.base_name.clone())
+                        .collect();
+                    if w.is_empty() {
+                        return None;
+                    }
+                    per_stmt_writes.push(w);
+                    per_stmt_reads.push(r);
+                }
+
+                let n = stmts.len();
+                let mut parent: Vec<usize> = (0..n).collect();
+                fn find(p: &mut [usize], mut x: usize) -> usize {
+                    while p[x] != x {
+                        p[x] = p[p[x]];
+                        x = p[x];
+                    }
+                    x
+                }
+                fn union(p: &mut [usize], a: usize, b: usize) {
+                    let ra = find(p, a);
+                    let rb = find(p, b);
+                    if ra != rb {
+                        p[rb] = ra;
+                    }
+                }
+
+                for i in 0..n {
+                    for j in (i + 1)..n {
+                        let shared_w = !per_stmt_writes[i].is_disjoint(&per_stmt_writes[j]);
+                        let dep_ij = !per_stmt_writes[i].is_disjoint(&per_stmt_reads[j]);
+                        let dep_ji = !per_stmt_writes[j].is_disjoint(&per_stmt_reads[i]);
+                        if shared_w || dep_ij || dep_ji {
+                            union(&mut parent, i, j);
+                        }
+                    }
+                }
+
+                let mut groups: BTreeMap<usize, Vec<&'a Value>> = BTreeMap::new();
+                for (idx, s) in stmts.iter().enumerate() {
+                    let root = find(&mut parent, idx);
+                    groups.entry(root).or_default().push(s);
+                }
+                if groups.len() <= 1 {
+                    return None;
+                }
+                Some(groups.into_values().collect())
+            }
+
             // Pass 2: collect all CELL, ALWAYS, INITIAL blocks resolving varp + generate scopes
             #[allow(clippy::too_many_arguments)]
             fn collect_nodes_pass(
@@ -1785,44 +1888,129 @@ pub fn parse_verilator_json(
                                 detected_resets.insert(r.clone());
                             }
 
-                            let deduped = dedup_accesses(raw_hits);
-                            let writes: Vec<VarAccess> =
-                                deduped.iter().filter(|h| h.is_write).cloned().collect();
-                            let reads: Vec<VarAccess> = deduped
-                                .into_iter()
-                                .filter(|h| h.is_read && !h.is_write)
-                                .collect();
-                            let is_simple_alias = kind == "cont_assign"
-                                && check_simple_alias(stmt.get("stmtsp"), &reads, &writes);
-                            let fsm_graph = if st != "INITIAL" && kind != "cont_assign" {
-                                extract_fsm_graph(
-                                    stmt.get("stmtsp"),
-                                    &writes,
-                                    vars,
-                                    &rsts,
-                                    var_addr_map,
-                                    files,
-                                )
+                            // Split disjoint top-level combinational statements (e.g., independent case muxes in one always_comb)
+                            let is_pure_comb = kind == "always_comb"
+                                || kind == "always_mux"
+                                || (kind == "always" && clks.is_empty());
+                            let split_groups = if is_pure_comb {
+                                stmt.get("stmtsp")
+                                    .and_then(unwrap_combinational_stmts)
+                                    .and_then(|arr| {
+                                        split_independent_comb_components(
+                                            arr,
+                                            var_addr_map,
+                                            vars,
+                                            scope_prefix,
+                                        )
+                                    })
                             } else {
                                 None
                             };
-                            let expr_summary = summarize_always_expr(stmt.get("stmtsp"));
 
-                            always_blocks.push(AstAlways {
-                                id: always_blocks.len(),
-                                kind,
-                                scope_prefix: scope_prefix.to_string(),
-                                file_path: af,
-                                line: al,
-                                reads,
-                                writes,
-                                clock_vars: clks.into_iter().collect(),
-                                reset_vars: rsts.into_iter().collect(),
-                                reset_active_low,
-                                is_simple_alias,
-                                fsm_graph,
-                                expr_summary,
-                            });
+                            if let Some(groups) = split_groups {
+                                for grp in groups {
+                                    let grp_val = Value::Array(grp.iter().map(|v| (*v).clone()).collect());
+                                    let mut sub_hits = Vec::new();
+                                    collect_var_accesses(
+                                        &grp_val,
+                                        None,
+                                        None,
+                                        None,
+                                        None,
+                                        var_addr_map,
+                                        vars,
+                                        scope_prefix,
+                                        &mut sub_hits,
+                                    );
+                                    let sub_dedup = dedup_accesses(sub_hits);
+                                    let sub_writes: Vec<VarAccess> =
+                                        sub_dedup.iter().filter(|h| h.is_write).cloned().collect();
+                                    let sub_reads: Vec<VarAccess> = sub_dedup
+                                        .into_iter()
+                                        .filter(|h| h.is_read && !h.is_write)
+                                        .collect();
+                                    let (sf, sl) = grp
+                                        .first()
+                                        .and_then(|v| v.get("loc").and_then(|l| l.as_str()))
+                                        .map(|l| parse_loc(l, files))
+                                        .filter(|(f, l)| !f.is_empty() && *l > 0)
+                                        .unwrap_or_else(|| (af.clone(), al));
+                                    let sub_kind = if kind == "always_mux"
+                                        && !subtree_has_mux(&grp_val)
+                                    {
+                                        "always_comb".to_string()
+                                    } else {
+                                        kind.clone()
+                                    };
+                                    let sub_fsm = if st != "INITIAL" && sub_kind != "cont_assign" {
+                                        extract_fsm_graph(
+                                            Some(&grp_val),
+                                            &sub_writes,
+                                            vars,
+                                            &rsts,
+                                            var_addr_map,
+                                            files,
+                                        )
+                                    } else {
+                                        None
+                                    };
+                                    let sub_expr = summarize_always_expr(Some(&grp_val));
+                                    always_blocks.push(AstAlways {
+                                        id: always_blocks.len(),
+                                        kind: sub_kind,
+                                        scope_prefix: scope_prefix.to_string(),
+                                        file_path: sf,
+                                        line: sl,
+                                        reads: sub_reads,
+                                        writes: sub_writes,
+                                        clock_vars: Vec::new(),
+                                        reset_vars: Vec::new(),
+                                        reset_active_low,
+                                        is_simple_alias: false,
+                                        fsm_graph: sub_fsm,
+                                        expr_summary: sub_expr,
+                                    });
+                                }
+                            } else {
+                                let deduped = dedup_accesses(raw_hits);
+                                let writes: Vec<VarAccess> =
+                                    deduped.iter().filter(|h| h.is_write).cloned().collect();
+                                let reads: Vec<VarAccess> = deduped
+                                    .into_iter()
+                                    .filter(|h| h.is_read && !h.is_write)
+                                    .collect();
+                                let is_simple_alias = kind == "cont_assign"
+                                    && check_simple_alias(stmt.get("stmtsp"), &reads, &writes);
+                                let fsm_graph = if st != "INITIAL" && kind != "cont_assign" {
+                                    extract_fsm_graph(
+                                        stmt.get("stmtsp"),
+                                        &writes,
+                                        vars,
+                                        &rsts,
+                                        var_addr_map,
+                                        files,
+                                    )
+                                } else {
+                                    None
+                                };
+                                let expr_summary = summarize_always_expr(stmt.get("stmtsp"));
+
+                                always_blocks.push(AstAlways {
+                                    id: always_blocks.len(),
+                                    kind,
+                                    scope_prefix: scope_prefix.to_string(),
+                                    file_path: af,
+                                    line: al,
+                                    reads,
+                                    writes,
+                                    clock_vars: clks.into_iter().collect(),
+                                    reset_vars: rsts.into_iter().collect(),
+                                    reset_active_low,
+                                    is_simple_alias,
+                                    fsm_graph,
+                                    expr_summary,
+                                });
+                            }
                         }
                         _ => {}
                     }

@@ -437,6 +437,38 @@ export interface PopulateOptions {
   pinnedWatchlist?: string[];
 }
 
+function normalizeVaporViewTimeUnit(rawUnit: string | undefined): string {
+  const lower = (rawUnit || "").trim().toLowerCase();
+  if (!lower) return "ns";
+  for (const [pat, unit] of [
+    ["femto", "fs"],
+    ["pico", "ps"],
+    ["nano", "ns"],
+    ["micro", "us"],
+    ["milli", "ms"],
+  ] as const) {
+    if (lower.includes(pat)) return unit;
+  }
+  if (["fs", "ps", "ns", "us", "ms", "s"].includes(lower)) {
+    return lower;
+  }
+  return "ns";
+}
+
+function buildWcpPathCandidates(items: string[]): string[][] {
+  const primary = Array.from(new Set(items.filter(Boolean)));
+  const stripped = Array.from(
+    new Set(primary.map((p) => p.replace(/^TOP\./, "")).filter(Boolean))
+  );
+  const withTop = Array.from(
+    new Set(primary.map((p) => (p.startsWith("TOP.") ? p : `TOP.${p}`)).filter(Boolean))
+  );
+  const batches: string[][] = [primary];
+  if (stripped.join("|") !== primary.join("|")) batches.push(stripped);
+  if (withTop.join("|") !== primary.join("|")) batches.push(withTop);
+  return batches;
+}
+
 export async function openAndPopulateVaporView(opts: PopulateOptions): Promise<VaporViewSyncInfo> {
   if (!fs.existsSync(opts.waveformPath)) {
     return {
@@ -460,15 +492,18 @@ export async function openAndPopulateVaporView(opts: PopulateOptions): Promise<V
   }
 
   const uri = vscode.Uri.file(opts.waveformPath);
+  const uriStr = uri.toString();
   const existingCol = isWaveformOpenInTabs(opts.waveformPath);
-  const openDocs = await vvApi.getOpenDocuments?.().catch(() => []) || [];
-  const wasLoaded = existingCol !== undefined || openDocs.includes(uri.toString());
+  const openDocs = (await vvApi.getOpenDocuments?.().catch(() => [])) || [];
+  const wasLoaded =
+    existingCol !== undefined ||
+    openDocs.some((d) => d.toLowerCase() === uriStr.toLowerCase());
 
   // 1. Capture manual/pinned user signals BEFORE reload if document is already open
   let prevState: VaporViewViewerState | undefined;
   if (wasLoaded && opts.preserveCustomNets) {
     try {
-      prevState = await vvApi.getViewerState?.({ uri: uri.toString() });
+      prevState = await vvApi.getViewerState?.({ uri: uriStr });
     } catch {
       prevState = undefined;
     }
@@ -488,24 +523,29 @@ export async function openAndPopulateVaporView(opts: PopulateOptions): Promise<V
     });
   }
 
+  // Give VS Code panel focus a moment to settle so VaporView registers activeDocument
+  await new Promise((r) => setTimeout(r, wasLoaded ? 180 : 220));
+
   if (wasLoaded) {
-    // Allow VS Code tab focus event to update VaporView's activeDocument before reloadFile
-    await new Promise((r) => setTimeout(r, 90));
     try {
       await vscode.commands.executeCommand("vaporview.reloadFile", uri);
-      await new Promise((r) => setTimeout(r, 120));
+      await new Promise((r) => setTimeout(r, 260));
     } catch {
-      // Ignore if reloadFile fails when not active; openWaveform awaits ready state below
+      // Ignore if reloadFile rejects; wcp.openWaveform below awaits webview initialization
     }
   }
 
   // 3. Await VaporView's webview initialization & start per-document WCP endpoint
   let endpoint: WcpEndpoint | undefined;
-  try {
-    endpoint = await vscode.commands.executeCommand<WcpEndpoint>("vaporview.wcp.openWaveform", uri);
-  } catch (err) {
-    endpoint = undefined;
-    void err;
+  for (let attempt = 0; attempt < 2 && !endpoint?.port; attempt++) {
+    try {
+      endpoint = await vscode.commands.executeCommand<WcpEndpoint>("vaporview.wcp.openWaveform", uri);
+    } catch {
+      endpoint = undefined;
+    }
+    if (!endpoint?.port && attempt === 0) {
+      await new Promise((r) => setTimeout(r, 250));
+    }
   }
 
   const selectedNets = opts.relevantNets.filter((n) => n.selected);
@@ -525,7 +565,7 @@ export async function openAndPopulateVaporView(opts: PopulateOptions): Promise<V
     try {
       fileSessionObj = JSON.parse(fs.readFileSync(opts.sessionFilePath, "utf-8")) as VaporViewViewerState;
       if (fileSessionObj.displayTimeUnit) {
-        fileTimeUnit = fileSessionObj.displayTimeUnit;
+        fileTimeUnit = normalizeVaporViewTimeUnit(fileSessionObj.displayTimeUnit);
       }
     } catch {
       fileSessionObj = undefined;
@@ -533,16 +573,21 @@ export async function openAndPopulateVaporView(opts: PopulateOptions): Promise<V
   }
   let sessionObj: VaporViewViewerState;
   if (opts.relevantNets.length > 0 || (opts.pinnedWatchlist && opts.pinnedWatchlist.length > 0)) {
+    const netsToUse =
+      selectedNets.length > 0 || (opts.pinnedWatchlist && opts.pinnedWatchlist.length > 0)
+        ? opts.relevantNets
+        : opts.relevantNets.slice(0, 24).map((n) => ({ ...n, selected: true }));
     sessionObj = buildSessionFromRelevantNets(
       uri.fsPath,
       opts.topModule || "",
-      opts.relevantNets,
+      netsToUse,
       fileTimeUnit,
       opts.pinnedWatchlist || []
     );
   } else if (fileSessionObj && fileSessionObj.displayedSignals && fileSessionObj.displayedSignals.length > 0) {
     sessionObj = fileSessionObj;
     sessionObj.fileName = uri.fsPath;
+    sessionObj.displayTimeUnit = fileTimeUnit;
   } else {
     sessionObj = buildSessionFromRelevantNets(uri.fsPath, opts.topModule || "", [], fileTimeUnit);
   }
@@ -565,94 +610,156 @@ export async function openAndPopulateVaporView(opts: PopulateOptions): Promise<V
     try {
       fs.writeFileSync(mergedPath, JSON.stringify(sessionObj, null, 2), "utf-8");
       const sessionUri = vscode.Uri.file(mergedPath);
-      await vscode.commands.executeCommand("waveformViewer.loadViewerState", {
-        documentUri: uri.toString(),
-        sessionFileUri: sessionUri.toString(),
-      });
-      await new Promise((r) => setTimeout(r, 120));
-      try {
-        await vscode.commands.executeCommand("vaporview.zoomToFit", { uri });
-      } catch {
-        // Optional zoomToFit command may not apply if viewer not visible yet
+      if (vvApi.loadViewerState) {
+        await vvApi.loadViewerState({
+          documentUri: uriStr,
+          sessionFileUri: sessionUri.toString(),
+        });
+      } else {
+        await vscode.commands.executeCommand("waveformViewer.loadViewerState", {
+          documentUri: uriStr,
+          sessionFileUri: sessionUri.toString(),
+        });
       }
 
-      // Verify state actually populated signals (if 0, fall through to WCP add_items)
-      const afterState = await vvApi.getViewerState?.({ uri: uri.toString() }).catch(() => undefined);
-      const displayedCount = flattenSessionPaths(afterState?.displayedSignals).size;
-      if (displayedCount > 0 || !endpoint?.port) {
-        const finalCount = displayedCount > 0 ? displayedCount : totalSessionVars;
+      // VaporView's loadSessionFromFileUri applies state asynchronously via WASM netlist lookups & webview IPC.
+      // Poll until displayedSignals actually reflects populated signals instead of trusting an immediate check.
+      let displayedCount = 0;
+      for (let step = 0; step < 16; step++) {
+        await new Promise((r) => setTimeout(r, step === 0 ? 180 : 150));
+        const afterState = await vvApi.getViewerState?.({ uri: uriStr }).catch(() => undefined);
+        displayedCount = flattenSessionPaths(afterState?.displayedSignals).size;
+        if (displayedCount > 0) {
+          break;
+        }
+      }
+
+      if (displayedCount > 0) {
+        try {
+          await vscode.commands.executeCommand("vaporview.zoomToFit", { uri });
+        } catch {
+          // Optional zoomToFit command may not apply if viewer not visible yet
+        }
         return {
           status: "synced",
-          addedCount: finalCount,
+          addedCount: displayedCount,
           preservedCount: manualRows.length,
           message:
             manualRows.length > 0
-              ? `Synced ${finalCount} grouped net(s) to VaporView (preserved ${manualRows.length} pinned net(s)).`
-              : `Synced ${finalCount} grouped net(s) across hierarchy into VaporView.`,
+              ? `Synced ${displayedCount} grouped net(s) to VaporView (preserved ${manualRows.length} pinned net(s)).`
+              : `Synced ${displayedCount} grouped net(s) across hierarchy into VaporView.`,
         };
       }
     } catch {
-      // Fallback below via direct WCP add_items
+      // Fallback below via direct WCP add_items / API addVariable
     }
   }
 
-  // 5. Fallback via WCP add_items + colors
-  if (!endpoint?.port || selectedNets.length === 0) {
+  // 5. Fallback via WCP add_items (with retry + TOP normalization while WASM netlist finishes loading)
+  const fallbackNets =
+    selectedNets.length > 0 ? selectedNets : opts.relevantNets.slice(0, 24);
+  if (fallbackNets.length === 0) {
     return {
-      status: selectedNets.length === 0 ? "skipped" : "failed",
+      status: "skipped",
       addedCount: 0,
       preservedCount: manualRows.length,
-      message:
-        selectedNets.length === 0
-          ? "Opened waveform in VaporView (no signals available to import)."
-          : "Opened waveform, but VaporView session/WCP endpoint did not confirm signal import.",
+      message: "Opened waveform in VaporView (no signals available to import).",
     };
   }
 
-  const client = new WcpClient();
-  try {
-    await client.connect(endpoint.host || "127.0.0.1", endpoint.port);
-    const listResp = await client.command("get_item_list", {}, 6000);
-    if ((listResp.ids || []).length > 0) {
-      await client.command("clear", {}, 6000);
-      await new Promise((r) => setTimeout(r, 80));
-    }
-
-    const itemPaths = selectedNets.map((n) => n.instance_path);
-    const addResp = await client.command("add_items", { items: itemPaths }, 20000);
-    const addedIds = addResp.ids || [];
-    if (addedIds.length > 0) {
-      const infoResp = await client.command("get_item_info", { ids: addedIds }, 10000);
-      const colorByPath = new Map(selectedNets.map((n) => [n.instance_path, n.color]));
-      for (const info of infoResp.results || []) {
-        const col = colorByPath.get(info.name);
-        if (col && VALID_WCP_COLORS.has(col)) {
-          await client.command("set_item_color", { id: info.id, color: col }).catch(() => undefined);
+  let wcpErr = "";
+  if (endpoint?.port) {
+    const batches = buildWcpPathCandidates(fallbackNets.map((n) => n.instance_path));
+    for (let retry = 0; retry < 3; retry++) {
+      const client = new WcpClient();
+      try {
+        await client.connect(endpoint.host || "127.0.0.1", endpoint.port);
+        const listResp = await client.command("get_item_list", {}, 6000);
+        if ((listResp.ids || []).length > 0) {
+          await client.command("clear", {}, 6000);
+          await new Promise((r) => setTimeout(r, 90));
         }
-      }
-      await client.command("zoom_to_fit", {}).catch(() => undefined);
-    }
 
-    return {
-      status: addedIds.length > 0 ? "synced" : "failed",
-      addedCount: addedIds.length,
-      preservedCount: 0,
-      message:
-        addedIds.length > 0
-          ? `Imported ${addedIds.length} relevant net(s) into VaporView via WCP.`
-          : "VaporView WCP add_items returned 0 matching signals.",
-    };
-  } catch (err) {
-    const msg = err instanceof Error ? err.message : String(err);
-    return {
-      status: "failed",
-      addedCount: 0,
-      preservedCount: 0,
-      message: `VaporView import failed: ${msg}`,
-    };
-  } finally {
-    client.close();
+        let addedIds: number[] = [];
+        for (const itemPaths of batches) {
+          try {
+            const addResp = await client.command("add_items", { items: itemPaths }, 20000);
+            if ((addResp.ids || []).length > 0) {
+              addedIds = addResp.ids || [];
+              break;
+            }
+          } catch (e) {
+            wcpErr = e instanceof Error ? e.message : String(e);
+          }
+        }
+
+        if (addedIds.length > 0) {
+          const infoResp = await client.command("get_item_info", { ids: addedIds }, 10000);
+          const colorByPath = new Map(fallbackNets.map((n) => [n.instance_path, n.color]));
+          for (const info of infoResp.results || []) {
+            const basePath = info.name.replace(/^TOP\./, "");
+            const col = colorByPath.get(info.name) || colorByPath.get(basePath);
+            if (col && VALID_WCP_COLORS.has(col)) {
+              await client.command("set_item_color", { id: info.id, color: col }).catch(() => undefined);
+            }
+          }
+          await client.command("zoom_to_fit", {}).catch(() => undefined);
+          return {
+            status: "synced",
+            addedCount: addedIds.length,
+            preservedCount: 0,
+            message: `Imported ${addedIds.length} relevant net(s) into VaporView via WCP.`,
+          };
+        }
+      } catch (err) {
+        wcpErr = err instanceof Error ? err.message : String(err);
+      } finally {
+        client.close();
+      }
+      if (retry < 2) {
+        await new Promise((r) => setTimeout(r, 400));
+      }
+    }
   }
+
+  // 6. Last-resort fallback via waveformViewer.addVariable command
+  let apiAdded = 0;
+  for (const n of fallbackNets.slice(0, 24)) {
+    const scopeStr = (n.scope_path || []).join(".");
+    try {
+      await vscode.commands.executeCommand("waveformViewer.addVariable", {
+        uri: uriStr,
+        scopePath: scopeStr,
+        name: n.name,
+        reveal: apiAdded === 0,
+      });
+      apiAdded++;
+    } catch {
+      // ignore individual variable failures
+    }
+  }
+  if (apiAdded > 0) {
+    await new Promise((r) => setTimeout(r, 150));
+    const finalState = await vvApi.getViewerState?.({ uri: uriStr }).catch(() => undefined);
+    const verifiedCount = flattenSessionPaths(finalState?.displayedSignals).size;
+    if (verifiedCount > 0) {
+      return {
+        status: "synced",
+        addedCount: verifiedCount,
+        preservedCount: 0,
+        message: `Synced ${verifiedCount} net(s) into VaporView.`,
+      };
+    }
+  }
+
+  return {
+    status: "failed",
+    addedCount: 0,
+    preservedCount: 0,
+    message: wcpErr
+      ? `VaporView waveform sync could not match netlist signals (${wcpErr}).`
+      : "VaporView opened waveform, but netlist sync did not match signals yet — wait for file load and click Sync to VaporView.",
+  };
 }
 
 export async function addNetToVaporView(
