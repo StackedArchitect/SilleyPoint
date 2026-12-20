@@ -1,6 +1,7 @@
 mod ast;
 mod coverage;
 mod diff;
+mod lint;
 mod relevance;
 mod schematic;
 mod trace;
@@ -17,6 +18,7 @@ use std::time::Instant;
 use ast::{parse_verilator_json, AstModule, ParsedDesignAst};
 use coverage::{parse_coverage_file, CoverageReport};
 use diff::{compute_netlist_diff, compute_run_diff, NetlistDiffSummary, RunDiffSummary};
+use lint::{apply_lint_and_rollup, LintSummary};
 use relevance::{rank_relevant_nets, RelevantNet};
 use schematic::{
     attach_waveform_timeline_to_scopes, build_schematic_bundle, collect_fsm_timeline_specs,
@@ -42,6 +44,8 @@ struct Args {
     vaporview_session: Option<PathBuf>,
     #[arg(long)]
     cov: Option<PathBuf>,
+    #[arg(long)]
+    lint: Option<PathBuf>,
     #[arg(long)]
     prev: Option<PathBuf>,
     #[arg(long, default_value = "")]
@@ -95,6 +99,8 @@ struct AnalysisOutput {
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     memory_arrays: Vec<MemoryArraySummary>,
     coverage: Option<CoverageReport>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    lint_summary: Option<LintSummary>,
     run_diff: Option<RunDiffSummary>,
     netlist_diff: Option<NetlistDiffSummary>,
 }
@@ -227,7 +233,7 @@ fn package_scopes_for_output(
 ) -> Result<(BTreeMap<String, ScopeManifestEntry>, BTreeMap<String, SchematicScope>), String> {
     let total = all_scopes.len();
     let total_nodes: usize = all_scopes.values().map(|s| s.nodes.len()).sum();
-    let eager_only = total <= 16 && total_nodes <= 360;
+    let eager_only = total <= 64 && total_nodes <= 1200;
 
     let out_dir = out_path.parent().unwrap_or_else(|| std::path::Path::new("."));
     let scopes_dir = out_dir.join("scopes");
@@ -252,6 +258,7 @@ fn package_scopes_for_output(
                     inlined: true,
                     rel_path: None,
                     clock_domains: sc.clock_domains.clone(),
+                    lint_counts: sc.lint_counts.clone(),
                 },
             );
         }
@@ -261,13 +268,13 @@ fn package_scopes_for_output(
     fs::create_dir_all(&scopes_dir)
         .map_err(|e| format!("Failed creating scopes dir: {e}"))?;
 
-    // Choose up to 16 eager scopes (top + first-level children)
+    // Choose up to 48 eager scopes (top + first-level children)
     let mut inline_ids: Vec<String> = Vec::new();
     if !top_module.is_empty() && all_scopes.contains_key(top_module) {
         inline_ids.push(top_module.to_string());
     }
     for sid in all_scopes.keys() {
-        if inline_ids.len() >= 16 {
+        if inline_ids.len() >= 48 {
             break;
         }
         if sid != top_module && sid.matches('.').count() <= 1 {
@@ -275,7 +282,7 @@ fn package_scopes_for_output(
         }
     }
     for sid in all_scopes.keys() {
-        if inline_ids.len() >= 16 {
+        if inline_ids.len() >= 48 {
             break;
         }
         if !inline_ids.contains(sid) {
@@ -308,6 +315,7 @@ fn package_scopes_for_output(
                 inlined: is_inlined,
                 rel_path: Some(rel_path),
                 clock_domains: sc.clock_domains.clone(),
+                lint_counts: sc.lint_counts.clone(),
             },
         );
     }
@@ -392,6 +400,15 @@ fn main() -> Result<(), String> {
     if let Some(ref extras) = wf_extras {
         attach_waveform_timeline_to_scopes(&mut schematics, extras);
     }
+    let lint_summary = if parsed_ast.is_some() {
+        Some(apply_lint_and_rollup(
+            args.lint.as_deref(),
+            &mut schematics,
+            hierarchy.as_ref(),
+        ))
+    } else {
+        None
+    };
 
     let relevant_nets = rank_relevant_nets(parsed_ast.as_ref(), wave_signals, args.max_signals);
     let cross_traces = build_cross_hier_traces(&schematics, hierarchy.as_ref(), &relevant_nets);
@@ -532,6 +549,7 @@ fn main() -> Result<(), String> {
         cross_traces_rel_path,
         memory_arrays,
         coverage: parsed_cov.map(|c| c.report),
+        lint_summary,
         run_diff,
         netlist_diff,
     };
@@ -798,15 +816,15 @@ mod tests {
         let rel = rank_relevant_nets(Some(&ast), &[], 40);
         assert!(rel.iter().any(|r| r.instance_path.contains("u_leaf")));
 
-        // Verify lazy manifest writer compiles and writes manifest + scopes dir when >16 scopes
+        // Verify lazy manifest writer compiles and writes manifest + scopes dir when >64 scopes
         let mut many_scopes = BTreeMap::new();
-        for k in 0..20 {
+        for k in 0..70 {
             let sid = if k == 0 { "top".to_string() } else { format!("top.sub_{k}") };
             many_scopes.insert(sid, top_sc.clone());
         }
         let (manifest, inlined) = package_scopes_for_output(&out_path, "top", many_scopes).unwrap();
-        assert_eq!(manifest.len(), 20);
-        assert_eq!(inlined.len(), 16);
+        assert_eq!(manifest.len(), 70);
+        assert_eq!(inlined.len(), 48);
         assert!(tmp_dir.join("scopes").join("s_0000.json").exists());
 
         let _ = fs::remove_dir_all(&tmp_dir);

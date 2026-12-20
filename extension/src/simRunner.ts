@@ -126,6 +126,20 @@ function convertScopePaths(sc: SchematicScope, distro: string): void {
   }
 }
 
+function resolveHostAnalyzerBin(extensionPath: string): string {
+  const osTag =
+    process.platform === "darwin" ? "darwin" : process.platform === "win32" ? "win32" : "linux";
+  const archTag = process.arch === "arm64" ? "arm64" : "x64";
+  const binDir = path.join(extensionPath, "resources", "bin");
+  const candidates = [
+    path.join(binDir, `verif-analyzer-${osTag}-${archTag}${process.platform === "win32" ? ".exe" : ""}`),
+    path.join(binDir, "verif-analyzer-linux-x64"),
+    path.join(binDir, "verif-analyzer"),
+    path.join(extensionPath, "rust", "verif-analyzer", "target", "release", "verif-analyzer"),
+  ];
+  return candidates.find((c) => fs.existsSync(c)) || "";
+}
+
 export async function runRustWorkspaceScanAsync(
   extensionPath: string,
   rootDirHost: string,
@@ -135,9 +149,7 @@ export async function runRustWorkspaceScanAsync(
   if (!rootDirHost || !fs.existsSync(rootDirHost)) {
     return null;
   }
-  const bundled = path.join(extensionPath, "resources", "bin", "verif-analyzer");
-  const devBuilt = path.join(extensionPath, "rust", "verif-analyzer", "target", "release", "verif-analyzer");
-  const hostBin = fs.existsSync(bundled) ? bundled : fs.existsSync(devBuilt) ? devBuilt : "";
+  const hostBin = resolveHostAnalyzerBin(extensionPath);
   if (!hostBin) {
     return null;
   }
@@ -244,6 +256,11 @@ function parseAnalysisContent(
         if (m.file_path) m.file_path = convertLoc(m.file_path);
       }
     }
+    if (parsed.lint_summary?.issues) {
+      for (const li of parsed.lint_summary.issues) {
+        if (li.file_path) li.file_path = convertLoc(li.file_path);
+      }
+    }
     parsed.analysisDirHost = path.dirname(analysisPath);
     return parsed;
   } catch {
@@ -313,6 +330,7 @@ export class SimulationRunner {
   private activePgidFileHost: string | null = null;
   private extraActiveProcs = new Set<{ ctrl: ProcessController; pgidFileHost: string }>();
   private activeDistro = "Ubuntu";
+  private paused = false;
 
   constructor(private readonly extensionPath: string) {}
 
@@ -320,22 +338,64 @@ export class SimulationRunner {
     return this.activeProc !== null || this.extraActiveProcs.size > 0;
   }
 
-  private killPgidFile(pgidFileHost: string | null): void {
-    if (isWindowsHost() && pgidFileHost && fs.existsSync(pgidFileHost)) {
-      try {
-        const pgid = fs.readFileSync(pgidFileHost, "utf-8").trim();
-        if (/^\d+$/.test(pgid)) {
-          cp.spawn("wsl.exe", ["-d", this.activeDistro, "-e", "kill", "-TERM", `-${pgid}`], {
-            windowsHide: true,
-          }).unref();
-        }
-      } catch {
-        // Ignore cleanup errors
+  public isPaused(): boolean {
+    return this.isRunning() && this.paused;
+  }
+
+  private signalPgidFile(pgidFileHost: string | null, sig: "STOP" | "CONT" | "TERM"): void {
+    if (!pgidFileHost || !fs.existsSync(pgidFileHost)) return;
+    try {
+      const pgid = fs.readFileSync(pgidFileHost, "utf-8").trim();
+      if (!/^\d+$/.test(pgid)) return;
+      if (isWindowsHost()) {
+        cp.spawn("wsl.exe", ["-d", this.activeDistro, "-e", "kill", `-${sig}`, `-${pgid}`], {
+          windowsHide: true,
+        }).unref();
+      } else {
+        const sigName: NodeJS.Signals =
+          sig === "STOP" ? "SIGSTOP" : sig === "CONT" ? "SIGCONT" : "SIGTERM";
+        process.kill(-parseInt(pgid, 10), sigName);
       }
+    } catch {
+      // Ignore cleanup errors
     }
   }
 
+  private killPgidFile(pgidFileHost: string | null): void {
+    this.signalPgidFile(pgidFileHost, "CONT");
+    this.signalPgidFile(pgidFileHost, "TERM");
+  }
+
+  public pause(): boolean {
+    if (!this.isRunning() || this.paused) return false;
+    if (this.activeProc) {
+      this.signalPgidFile(this.activePgidFileHost, "STOP");
+      this.activeProc.pause();
+    }
+    for (const item of Array.from(this.extraActiveProcs)) {
+      this.signalPgidFile(item.pgidFileHost, "STOP");
+      item.ctrl.pause();
+    }
+    this.paused = true;
+    return true;
+  }
+
+  public resume(): boolean {
+    if (!this.isRunning() || !this.paused) return false;
+    if (this.activeProc) {
+      this.signalPgidFile(this.activePgidFileHost, "CONT");
+      this.activeProc.resume();
+    }
+    for (const item of Array.from(this.extraActiveProcs)) {
+      this.signalPgidFile(item.pgidFileHost, "CONT");
+      item.ctrl.resume();
+    }
+    this.paused = false;
+    return true;
+  }
+
   public stop(): void {
+    this.paused = false;
     if (this.activeProc) {
       this.killPgidFile(this.activePgidFileHost);
       this.activeProc.stop();
@@ -376,7 +436,7 @@ export class SimulationRunner {
 
     fs.mkdirSync(tempDirHost, { recursive: true });
     const cfgHost = path.join(tempDirHost, "doctor_config.json");
-    const bundledAnalyzerHost = path.join(this.extensionPath, "resources", "bin", "verif-analyzer");
+    const bundledAnalyzerHost = resolveHostAnalyzerBin(this.extensionPath);
     const rustDirHost = path.join(this.extensionPath, "rust", "verif-analyzer");
     fs.writeFileSync(
       cfgHost,
@@ -499,7 +559,7 @@ export class SimulationRunner {
       ])
     );
 
-    const bundledAnalyzerHost = path.join(this.extensionPath, "resources", "bin", "verif-analyzer");
+    const bundledAnalyzerHost = resolveHostAnalyzerBin(this.extensionPath);
     const analyzerWsl = fs.existsSync(bundledAnalyzerHost)
       ? hostToWslPath(bundledAnalyzerHost)
       : "";
@@ -539,6 +599,7 @@ export class SimulationRunner {
       sv_tb_top_module: config.svTbTopModule || "",
       enable_coverage: Boolean(config.enableCoverage),
       enable_assertions: config.enableAssertions !== false,
+      bbox_unsup: vsCfg.get<boolean>("bboxUnsupported", false),
       verilator_threads:
         config.verilatorThreads ?? vsCfg.get<number>("verilatorThreads", 0) ?? 0,
       baseline_analysis_path:
@@ -607,10 +668,12 @@ export class SimulationRunner {
         handleLine,
         (code) => {
           if (trackSingle) {
+            this.paused = false;
             this.activeProc = null;
             this.activePgidFileHost = null;
           } else if (procEntry) {
             this.extraActiveProcs.delete(procEntry);
+            if (!this.isRunning()) this.paused = false;
           }
           if (code === 130) {
             cancelled = true;
@@ -657,10 +720,12 @@ export class SimulationRunner {
         },
         (err) => {
           if (trackSingle) {
+            this.paused = false;
             this.activeProc = null;
             this.activePgidFileHost = null;
           } else if (procEntry) {
             this.extraActiveProcs.delete(procEntry);
+            if (!this.isRunning()) this.paused = false;
           }
           onLine(`[ERROR] Failed to launch simulation process: ${err.message}`);
           resolve({
@@ -711,7 +776,7 @@ export class SimulationRunner {
 
     fs.mkdirSync(outDirHost, { recursive: true });
     const cfgHostPath = path.join(outDirHost, "merge_cov_config.json");
-    const bundledAnalyzerHost = path.join(this.extensionPath, "resources", "bin", "verif-analyzer");
+    const bundledAnalyzerHost = resolveHostAnalyzerBin(this.extensionPath);
     const rustDirHost = path.join(this.extensionPath, "rust", "verif-analyzer");
 
     const payload = {

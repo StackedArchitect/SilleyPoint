@@ -39,7 +39,7 @@ const origLoad = (Module as unknown as { _load: (req: string, parent: unknown, i
 
 import { loadProfileFile, saveProfileFile, validateProjectConfig } from "../src/preflight";
 import { executeRegressionSweep } from "../src/regressionRunner";
-import { parseFilelist, parseRtlFile } from "../src/rtlParser";
+import { computeReachableCompileFiles, parseFilelist, parseRtlFile } from "../src/rtlParser";
 import { loadAnalysisJson, loadCrossTracesAsync, SimulationRunner } from "../src/simRunner";
 import type { SimulationConfig, SimulationResult, WorkspaceScanResult } from "../src/types";
 
@@ -348,6 +348,51 @@ test("v0.5 riscv_6stage_pipeline example preset resolves files.f, RTL, and mem/h
   assert.ok((prof.dataFiles || []).some((d) => d.includes("hazard_suite.hex")));
   const parsed = parseFilelist(path.join(exDir, "files.f"));
   assert.equal(parsed.warnings.length, 0);
-  assert.ok(parsed.rtlFiles.length >= 10);
+  assert.ok(parsed.rtlFiles.length >= 12);
+  assert.ok(parsed.includeDirs.some((d) => path.basename(d) === "rtl"));
+  assert.ok(parsed.rtlFiles.some((f) => f.endsWith("riscv_csr_trap.v")));
+  assert.ok(parsed.rtlFiles.some((f) => f.endsWith("riscv_sva_monitor.sv")));
   assert.ok(parsed.dataFiles.some((f) => f.endsWith("hazard_suite.hex")));
+});
+
+test("v0.6.2 riscv_6stage_pipeline Verilog-2001 baseline & SVA bind reachability", () => {
+  const candidates = [
+    path.resolve(__dirname, "../../..", "examples", "riscv_6stage_pipeline"),
+    path.resolve(process.cwd(), "..", "examples", "riscv_6stage_pipeline"),
+  ];
+  const exDir = candidates.find((c) => fs.existsSync(c));
+  assert.ok(exDir, `Expected examples/riscv_6stage_pipeline near ${candidates.join(" or ")}`);
+  const parsed = parseFilelist(path.join(exDir, "files.f"));
+  assert.equal(parsed.warnings.length, 0);
+
+  const mods = parsed.rtlFiles.flatMap((fp) => parseRtlFile(fp));
+  assert.ok(mods.some((m) => m.name === "riscv_soc_top"));
+  assert.ok(mods.some((m) => m.name === "riscv_csr_trap"));
+
+  const pyReach = computeReachableCompileFiles("riscv_soc_top", parsed.rtlFiles, mods);
+  assert.ok(
+    pyReach.reachableFiles.some((f) => f.endsWith("riscv_sva_monitor.sv")),
+    "Bound SVA monitor must remain reachable when compiling riscv_soc_top for pyuvm/cocotb"
+  );
+  assert.ok(
+    pyReach.unusedFiles.some((f) => f.endsWith("tb_riscv_6stage.sv")),
+    "Standalone SV TB should be excluded when compiling riscv_soc_top"
+  );
+  assert.equal(pyReach.unusedFiles.length, 1);
+
+  const svReach = computeReachableCompileFiles("tb_riscv_6stage", parsed.rtlFiles, mods);
+  assert.equal(svReach.unusedFiles.length, 0, "All RTL + SVA bind + SV TB files should remain reachable");
+
+  const rtlFiles = fs
+    .readdirSync(path.join(exDir, "rtl"))
+    .filter((n) => n.endsWith(".v"))
+    .map((n) => path.join(exDir, "rtl", n));
+  assert.equal(rtlFiles.length, 10);
+  for (const fp of rtlFiles) {
+    const src = fs
+      .readFileSync(fp, "utf-8")
+      .replace(/\/\/.*$/gm, "")
+      .replace(/\/\*[\s\S]*?\*\//g, "");
+    assert.ok(!/\b(always_ff|always_comb|always_latch|logic|interface|modport|typedef|enum|struct)\b/.test(src), `Pure Verilog-2001 violation in ${fp}`);
+  }
 });

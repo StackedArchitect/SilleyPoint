@@ -280,6 +280,38 @@ export interface FsmGraph {
   state_visits?: Record<string, FsmStateVisitInfo>;
 }
 
+export interface LintIssue {
+  severity: "error" | "warning" | string;
+  code: string;
+  file_path: string;
+  line: number;
+  column: number;
+  message: string;
+  scope_id: string;
+}
+
+export interface ModuleLintCounts {
+  errors: number;
+  warnings: number;
+  latches: number;
+  undriven: number;
+  multi_driver: number;
+  cdc: number;
+  dead_logic: number;
+  total: number;
+  self_errors: number;
+  self_warnings: number;
+  codes?: string[];
+}
+
+export interface LintSummary {
+  total_errors: number;
+  total_warnings: number;
+  total_ast_hazards: number;
+  issues: LintIssue[];
+  per_scope: Record<string, ModuleLintCounts>;
+}
+
 export interface SchematicHazard {
   kind: "latch" | "multi_driver" | "undriven" | "lint" | "dead_logic" | "cdc";
   message: string;
@@ -339,6 +371,7 @@ export interface SchematicNode {
   cluster_members?: ClusterMemberInfo[];
   fsm_graph?: FsmGraph;
   hazards?: SchematicHazard[];
+  lint_counts?: ModuleLintCounts;
   cov_pct?: number;
   cov_hits?: number;
   cov_total?: number;
@@ -376,6 +409,7 @@ export interface SchematicScope {
   edges: SchematicEdge[];
   structural_nodes?: SchematicNode[];
   structural_edges?: SchematicEdge[];
+  lint_counts?: ModuleLintCounts;
 }
 
 export interface ScopeManifestEntry {
@@ -390,6 +424,7 @@ export interface ScopeManifestEntry {
   inlined: boolean;
   rel_path?: string;
   clock_domains?: string[];
+  lint_counts?: ModuleLintCounts;
 }
 
 export interface RelevantNet {
@@ -548,6 +583,7 @@ export interface DesignAnalysis {
   relevant_nets: RelevantNet[];
   quick_index?: QuickSearchEntry[];
   coverage?: CoverageReport | null;
+  lint_summary?: LintSummary | null;
   run_diff?: RunDiffSummary | null;
   primary_clock?: string;
   clock_edges?: number[];

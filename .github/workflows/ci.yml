@@ -165,21 +165,24 @@ jobs:
             "project_root": "$RV_WORK",
             "data_files": ["mem/hazard_suite.hex"],
             "rtl_files": [
-              "$RV_WORK/rtl/riscv_pkg.sv",
-              "$RV_WORK/rtl/riscv_alu.sv",
-              "$RV_WORK/rtl/riscv_decoder.sv",
-              "$RV_WORK/rtl/riscv_regfile.sv",
-              "$RV_WORK/rtl/riscv_forwarding_unit.sv",
-              "$RV_WORK/rtl/riscv_hazard_unit.sv",
-              "$RV_WORK/rtl/riscv_imem.sv",
-              "$RV_WORK/rtl/riscv_dmem.sv",
-              "$RV_WORK/rtl/riscv_core_6stage.sv",
-              "$RV_WORK/rtl/riscv_soc_top.sv",
+              "$RV_WORK/rtl/riscv_alu.v",
+              "$RV_WORK/rtl/riscv_decoder.v",
+              "$RV_WORK/rtl/riscv_regfile.v",
+              "$RV_WORK/rtl/riscv_forwarding_unit.v",
+              "$RV_WORK/rtl/riscv_hazard_unit.v",
+              "$RV_WORK/rtl/riscv_imem.v",
+              "$RV_WORK/rtl/riscv_dmem.v",
+              "$RV_WORK/rtl/riscv_csr_trap.v",
+              "$RV_WORK/rtl/riscv_core_6stage.v",
+              "$RV_WORK/rtl/riscv_soc_top.v",
+              "$RV_WORK/tb/riscv_sva_monitor.sv",
               "$RV_WORK/tb/tb_riscv_6stage.sv"
             ],
-            "include_dirs": [],
+            "include_dirs": [
+              "$RV_WORK/rtl"
+            ],
             "lib_dirs": [],
-            "lib_exts": [".v", ".sv"],
+            "lib_exts": [".v", ".sv", ".vh"],
             "defines": [],
             "parameters": [],
             "trace_format": "fst",
@@ -196,7 +199,7 @@ jobs:
             test -s "$RV_OUT/mem/hazard_suite.hex"
             test -s "$RV_OUT/dump.fst"
             test -s "$RV_OUT/analysis.json"
-            python3 -c "import json; d=json.load(open('$RV_OUT/analysis.json')); assert len(d.get('memory_arrays', [])) >= 1; assert d['coverage']['user_total'] == 4 and d['coverage']['user_covered'] == 4; print('CI RISC-V 6-stage E2E OK, cov:', d['coverage']['line_pct'])"
+            python3 -c "import json; d=json.load(open('$RV_OUT/analysis.json')); assert len(d.get('memory_arrays', [])) >= 1; assert d['coverage']['user_total'] == 19 and d['coverage']['user_covered'] == 19; print('CI RISC-V 6-stage E2E OK, cov:', d['coverage']['line_pct'], 'SVA:', d['coverage']['user_covered'], '/', d['coverage']['user_total'])"
           else
             echo "Skipping --binary check on older apt Verilator"
           fi

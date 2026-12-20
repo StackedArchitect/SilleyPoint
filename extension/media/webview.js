@@ -23,7 +23,7 @@
     scopeHistory: [],
     scopeHistIdx: -1,
     schemMode: "detailed",
-    hierMode: savedUi.hierMode || "auto",
+    hierMode: savedUi.hierMode || "all",
     clkRstStubs: Boolean(savedUi.clkRstStubs),
     collapseBundles: savedUi.collapseBundles !== undefined ? Boolean(savedUi.collapseBundles) : true,
     collapseArrays: savedUi.collapseArrays !== undefined ? Boolean(savedUi.collapseArrays) : true,
@@ -35,6 +35,11 @@
     liveCursorText: "",
     currentTimeNs: 0,
     playTimer: null,
+    isPlaying: false,
+    scrubSeq: 0,
+    pendingScrubSeq: 0,
+    scrubSafetyTimer: null,
+    scrubStepStartMs: 0,
     netFilterCat: "all",
     netSearch: "",
     logFilter: "all",
@@ -136,6 +141,9 @@
     document.querySelectorAll(".tab-panel").forEach((panel) => {
       panel.classList.toggle("active", panel.dataset.panel === tabName);
     });
+    if (tabName !== "schematic") {
+      stopPlaybackTimer();
+    }
     if (tabName === "schematic" && schematicCtrl) {
       requestAnimationFrame(() =>
         requestAnimationFrame(() => schematicCtrl && schematicCtrl.fitView())
@@ -171,6 +179,9 @@
   });
   $("btnElaborate")?.addEventListener("click", () => {
     vscode.postMessage({ type: "elaborate" });
+  });
+  $("btnPauseRun")?.addEventListener("click", () => {
+    vscode.postMessage({ type: "togglePauseRun" });
   });
   $("btnStop")?.addEventListener("click", () => {
     vscode.postMessage({ type: "stopSimulation" });
@@ -587,20 +598,30 @@
   function syncHierExpandBtn() {
     const btn = $("btnHierExpand");
     if (!btn) return;
-    const labelMap = { auto: "Inline Auto", "1": "Inline +1", "2": "Inline +2", "0": "Flat" };
-    btn.textContent = labelMap[state.hierMode] || "Inline Auto";
+    const labelMap = {
+      all: "Full Hier",
+      auto: "Inline Auto",
+      "1": "Inline +1",
+      "2": "Inline +2",
+      "0": "Flat",
+    };
+    btn.textContent = labelMap[state.hierMode] || "Full Hier";
     btn.classList.toggle("active-toggle", state.hierMode !== "0");
   }
   syncHierExpandBtn();
 
   $("btnHierExpand")?.addEventListener("click", () => {
-    const order = ["auto", "1", "2", "0"];
+    const order = ["all", "auto", "1", "2", "0"];
     const nextIdx = (order.indexOf(state.hierMode) + 1) % order.length;
     state.hierMode = order[nextIdx];
     schematicCtrl?.resetHierarchyState();
     syncHierExpandBtn();
     persistUiState();
     renderActiveSchematic(false);
+  });
+
+  $("btnLintMatrix")?.addEventListener("click", () => {
+    openSchemDetailModal("lint", { label: "Block-Level Module & Lint Summary" });
   });
 
   $("btnClkStubs")?.addEventListener("click", () => {
@@ -646,9 +667,16 @@
   });
 
   function stopPlaybackTimer() {
+    state.isPlaying = false;
+    state.pendingScrubSeq = 0;
     if (state.playTimer) {
+      clearTimeout(state.playTimer);
       clearInterval(state.playTimer);
       state.playTimer = null;
+    }
+    if (state.scrubSafetyTimer) {
+      clearTimeout(state.scrubSafetyTimer);
+      state.scrubSafetyTimer = null;
     }
     const playBtn = $("btnScrubPlay");
     if (playBtn) {
@@ -710,20 +738,55 @@
     if (lbl) lbl.textContent = formatWaveTimeLabel(clamped);
   }
 
-  function seekScrubberTime(timeTicks) {
+  function seekScrubberTime(timeTicks, isPlaybackStep = false) {
     const endTicks = Number(state.analysis?.end_time) || 0;
     const clamped = Math.max(0, endTicks > 0 ? Math.min(endTicks, timeTicks) : timeTicks);
     updateScrubberDisplay(clamped);
     const info = parseTimescaleInfo();
+    state.scrubSeq += 1;
+    const seq = state.scrubSeq;
+    if (isPlaybackStep) {
+      state.pendingScrubSeq = seq;
+      state.scrubStepStartMs = Date.now();
+      if (state.scrubSafetyTimer) clearTimeout(state.scrubSafetyTimer);
+      state.scrubSafetyTimer = setTimeout(() => {
+        if (state.isPlaying && state.pendingScrubSeq === seq) {
+          scheduleNextPlaybackStep();
+        }
+      }, 1400);
+    }
     vscode.postMessage({
       type: "setWaveTime",
       rawTime: Math.round(clamped * info.factor),
       timeNs: clamped * info.nsScale,
       units: info.unit,
+      seq,
     });
   }
 
-  function getNextScrubEdge(dir) {
+  function scheduleNextPlaybackStep() {
+    if (!state.isPlaying) return;
+    if (state.scrubSafetyTimer) {
+      clearTimeout(state.scrubSafetyTimer);
+      state.scrubSafetyTimer = null;
+    }
+    const intervalMs = Math.max(80, Math.min(3000, Number(state.meta?.playbackIntervalMs) || 350));
+    const elapsed = Math.max(0, Date.now() - (state.scrubStepStartMs || 0));
+    const delay = Math.max(30, intervalMs - elapsed);
+    if (state.playTimer) clearTimeout(state.playTimer);
+    state.playTimer = setTimeout(() => {
+      state.playTimer = null;
+      if (!state.isPlaying) return;
+      const next = getNextScrubEdge(1, true);
+      if (next === null) {
+        stopPlaybackTimer();
+        return;
+      }
+      seekScrubberTime(next, true);
+    }, delay);
+  }
+
+  function getNextScrubEdge(dir, stopAtEnd = false) {
     const endNs = Number(state.analysis?.end_time) || 0;
     const edges = Array.isArray(state.analysis?.clock_edges) ? state.analysis.clock_edges : [];
     const cur = Number(state.currentTimeNs) || 0;
@@ -732,7 +795,8 @@
         for (const t of edges) {
           if (t > cur + 0.0001) return t;
         }
-        return endNs > cur ? endNs : edges[0];
+        if (endNs > cur + 0.0001) return endNs;
+        return stopAtEnd ? null : edges[0];
       }
       for (let i = edges.length - 1; i >= 0; i--) {
         if (edges[i] < cur - 0.0001) return edges[i];
@@ -740,7 +804,11 @@
       return 0;
     }
     const step = Math.max(1, Math.round(endNs / 20));
-    if (dir > 0) return cur + step <= endNs ? cur + step : 0;
+    if (dir > 0) {
+      if (cur + step <= endNs) return cur + step;
+      if (endNs > cur + 0.0001) return endNs;
+      return stopAtEnd ? null : 0;
+    }
     return Math.max(0, cur - step);
   }
 
@@ -783,19 +851,24 @@
     seekScrubberTime(Number(ev.target.value));
   });
   $("btnScrubPlay")?.addEventListener("click", () => {
-    if (state.playTimer) {
+    if (state.isPlaying) {
       stopPlaybackTimer();
       return;
     }
-    const intervalMs = Math.max(80, Math.min(3000, Number(state.meta?.playbackIntervalMs) || 350));
+    const endNs = Number(state.analysis?.end_time) || 0;
+    if (endNs <= 0) return;
+    state.isPlaying = true;
     const playBtn = $("btnScrubPlay");
     if (playBtn) {
       playBtn.textContent = "Pause";
       playBtn.classList.add("active-toggle");
     }
-    state.playTimer = setInterval(() => {
-      seekScrubberTime(getNextScrubEdge(1));
-    }, intervalMs);
+    let next = getNextScrubEdge(1, true);
+    if (next === null) {
+      const edges = Array.isArray(state.analysis?.clock_edges) ? state.analysis.clock_edges : [];
+      next = edges.length > 0 ? edges[0] : 0;
+    }
+    seekScrubberTime(next, true);
   });
 
   $("btnHeatmap")?.addEventListener("click", () => {
@@ -1452,6 +1525,96 @@
         tbl.appendChild(row);
       }
       bodyEl.appendChild(tbl);
+    } else if (kind === "lint") {
+      const ls = (state.analysis && state.analysis.lint_summary) || null;
+      const manifest = (state.analysis && state.analysis.scope_manifest) || {};
+      const perScope = (ls && ls.per_scope) || {};
+      const allScopeIds = Array.from(
+        new Set([...Object.keys(manifest), ...Object.keys(perScope)])
+      );
+      const errTot = ls ? ls.total_errors || 0 : 0;
+      const warnTot = ls ? ls.total_warnings || 0 : 0;
+      const astTot = ls ? ls.total_ast_hazards || 0 : 0;
+      titleEl.textContent = `Block-Level Module & Lint Summary (${allScopeIds.length} scopes • ${errTot} err, ${warnTot} warn, ${astTot} AST)`;
+
+      const wrap = document.createElement("div");
+      wrap.style.overflowX = "auto";
+      const tbl = document.createElement("table");
+      tbl.className = "lint-table";
+      tbl.innerHTML = `<thead><tr><th>Module / Submodule</th><th>Blocks</th><th>Err</th><th>Warn</th><th>Latch</th><th>Undrv</th><th>MDrv</th><th>CDC</th><th>Dead</th><th>Codes</th></tr></thead><tbody></tbody>`;
+      const tbody = tbl.querySelector("tbody");
+      const sorted = allScopeIds.sort((a, b) => {
+        const ca = (perScope[a] && perScope[a].total) || 0;
+        const cb = (perScope[b] && perScope[b].total) || 0;
+        return cb - ca || a.localeCompare(b);
+      });
+      for (const sid of sorted) {
+        const c = perScope[sid] || {
+          errors: 0,
+          warnings: 0,
+          latches: 0,
+          undriven: 0,
+          multi_driver: 0,
+          cdc: 0,
+          dead_logic: 0,
+          total: 0,
+          codes: [],
+        };
+        const m = manifest[sid];
+        const tr = document.createElement("tr");
+        tr.className = "lint-row";
+        tr.title = "Click to drill into this module/submodule in schematic";
+        const modHint = m && m.orig_name ? ` (${m.orig_name})` : "";
+        tr.innerHTML = `
+          <td><strong>${escapeHtml(sid)}</strong><span class="val-detail">${escapeHtml(modHint)}</span></td>
+          <td>${m ? m.node_count : 0}</td>
+          <td class="${c.errors > 0 ? "lint-bad" : ""}">${c.errors}</td>
+          <td class="${c.warnings > 0 ? "lint-warn" : ""}">${c.warnings}</td>
+          <td class="${c.latches > 0 ? "lint-bad" : ""}">${c.latches}</td>
+          <td class="${c.undriven > 0 ? "lint-warn" : ""}">${c.undriven}</td>
+          <td class="${c.multi_driver > 0 ? "lint-bad" : ""}">${c.multi_driver}</td>
+          <td class="${c.cdc > 0 ? "lint-warn" : ""}">${c.cdc}</td>
+          <td>${c.dead_logic}</td>
+          <td class="val-detail">${escapeHtml((c.codes || []).slice(0, 4).join(", "))}</td>`;
+        tr.addEventListener("click", () => {
+          modal.style.display = "none";
+          setScope(sid);
+        });
+        tbody.appendChild(tr);
+      }
+      wrap.appendChild(tbl);
+      bodyEl.appendChild(wrap);
+
+      const issues = (ls && Array.isArray(ls.issues) && ls.issues) || [];
+      if (issues.length > 0) {
+        const hdr = document.createElement("div");
+        hdr.className = "val-detail";
+        hdr.style.fontWeight = "600";
+        hdr.style.margin = "8px 0 4px";
+        hdr.textContent = `Verilator Lint Findings (${issues.length})`;
+        bodyEl.appendChild(hdr);
+        const list = document.createElement("div");
+        list.className = "detail-list";
+        for (const it of issues.slice(0, 200)) {
+          const row = document.createElement("div");
+          row.className = "detail-row";
+          const cls = it.severity === "error" ? "lint-bad" : "lint-warn";
+          row.innerHTML = `
+            <div><span class="${cls}">[${escapeHtml(it.code)}]</span> ${escapeHtml(it.message)} <span class="val-detail">${escapeHtml(it.scope_id || basename(it.file_path))}:${it.line}</span></div>
+            ${it.file_path ? `<button class="btn-ghost">Open</button>` : ""}`;
+          row.querySelector("button")?.addEventListener("click", () => {
+            vscode.postMessage({ type: "openLocation", filePath: it.file_path, line: it.line || 1 });
+          });
+          list.appendChild(row);
+        }
+        bodyEl.appendChild(list);
+      } else if (astTot === 0) {
+        const okDiv = document.createElement("div");
+        okDiv.className = "lint-ok";
+        okDiv.style.marginTop = "6px";
+        okDiv.textContent = "Zero Verilator -Wall lint warnings or AST hazards across all scopes.";
+        bodyEl.appendChild(okDiv);
+      }
     } else if (kind === "cluster" && Array.isArray(node.cluster_members)) {
       titleEl.textContent = `Logic Cluster — ${node.label} (${node.cluster_members.length} blocks)`;
       if (node.expr_summary) {
@@ -1700,10 +1863,25 @@
     if (!meta) return;
 
     const running = Boolean(meta.running);
+    const paused = running && Boolean(meta.paused);
     if ($("btnRun")) $("btnRun").disabled = running;
     if ($("btnElaborate")) $("btnElaborate").disabled = running;
     if ($("btnCleanRun")) $("btnCleanRun").disabled = running;
     if ($("btnStop")) $("btnStop").disabled = !running;
+    const pauseBtn = $("btnPauseRun");
+    if (pauseBtn) {
+      pauseBtn.disabled = !running;
+      pauseBtn.classList.toggle("active-toggle", paused);
+      pauseBtn.title = paused
+        ? "Resume Active Run (SIGCONT)"
+        : "Pause Active Run (SIGSTOP)";
+      const icon = pauseBtn.querySelector("i");
+      if (icon) {
+        icon.className = paused
+          ? "codicon codicon-debug-continue"
+          : "codicon codicon-debug-pause";
+      }
+    }
 
     const scopeCount = state.analysis
       ? state.analysis.total_scopes ||
@@ -1730,12 +1908,13 @@
       const labelMap = {
         idle: "Idle",
         running: "Running",
+        paused: "Paused",
         pass: "PASS",
         fail: "FAIL",
         stopped: "Stopped",
         error: "Error",
       };
-      const st = running ? "running" : meta.status || "idle";
+      const st = paused ? "paused" : running ? "running" : meta.status || "idle";
       pill.textContent = labelMap[st] || st;
       pill.className = `status-pill ${st}`;
     }
@@ -2879,6 +3058,7 @@
 
   function computeEffectiveHierDepth(scope) {
     if (!scope || state.hierMode === "0") return 0;
+    if (state.hierMode === "all") return 8;
     if (state.hierMode === "1") return 1;
     if (state.hierMode === "2") return 2;
     const manifest = (state.analysis && state.analysis.scope_manifest) || {};
@@ -3598,6 +3778,7 @@
           state.renderedTopModule = nextTop;
           state.renderedProjectRoot = nextRoot;
           if (projectChanged) {
+            stopPlaybackTimer();
             state.activeScopeId = "";
             state.scopeHistory = [];
             state.scopeHistIdx = -1;
@@ -3613,6 +3794,23 @@
           renderHierarchyTree();
           renderActiveSchematic(false);
           renderNetsList();
+        }
+        const lintBtn = $("btnLintMatrix");
+        if (lintBtn) {
+          const scopeCnt = state.analysis
+            ? Object.keys(state.analysis.scope_manifest || state.analysis.schematics || {}).length
+            : 0;
+          const ls = state.analysis && state.analysis.lint_summary;
+          if (scopeCnt > 0) {
+            lintBtn.style.display = "inline-block";
+            const e = (ls && ls.total_errors) || 0;
+            const w = (ls && ls.total_warnings) || 0;
+            const a = (ls && ls.total_ast_hazards) || 0;
+            lintBtn.textContent =
+              e + w + a > 0 ? `Lint (${e}E/${w}W${a ? `/${a}H` : ""})` : "Lint OK";
+          } else {
+            lintBtn.style.display = "none";
+          }
         }
         const memBtn = $("btnMemInspect");
         if (memBtn) {
@@ -3701,12 +3899,18 @@
         break;
       }
       case "liveValues": {
+        const msgSeq = typeof msg.seq === "number" ? msg.seq : undefined;
+        if (state.isPlaying && msgSeq !== undefined && msgSeq < state.pendingScrubSeq) {
+          break;
+        }
         state.liveValues = msg.values || {};
         if (typeof msg.time === "number" && Number.isFinite(msg.time)) {
           const tsInfo = parseTimescaleInfo();
           const msgNsScale = unitToNsFactor(msg.units || tsInfo.unit);
           const ticks = tsInfo.nsScale > 0 ? (msg.time * msgNsScale) / tsInfo.nsScale : msg.time;
-          updateScrubberDisplay(ticks);
+          if (!state.isPlaying || msgSeq === state.pendingScrubSeq) {
+            updateScrubberDisplay(ticks);
+          }
           state.liveCursorText = `@ ${msg.time}${msg.units || ""}`;
         }
         const badge = $("liveCursorBadge");
@@ -3721,6 +3925,9 @@
         renderWatchStrip();
         if (schematicCtrl) {
           schematicCtrl.setLiveValues(state.liveValues, state.showLiveValues);
+        }
+        if (state.isPlaying && msgSeq !== undefined && msgSeq === state.pendingScrubSeq) {
+          scheduleNextPlaybackStep();
         }
         break;
       }

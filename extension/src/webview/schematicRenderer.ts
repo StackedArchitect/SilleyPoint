@@ -87,6 +87,17 @@ export interface SchematicNode {
   cluster_members?: ClusterMemberInfo[];
   fsm_graph?: FsmGraph;
   hazards?: SchematicHazard[];
+  lint_counts?: {
+    errors: number;
+    warnings: number;
+    latches: number;
+    undriven: number;
+    multi_driver: number;
+    cdc: number;
+    dead_logic: number;
+    total: number;
+    codes?: string[];
+  };
   cov_pct?: number;
   cov_hits?: number;
   cov_total?: number;
@@ -1427,7 +1438,7 @@ export class SchematicController {
     const edgesById = new Map<string, SchematicEdge>();
     const hasFilterOrCone = Boolean(this.activeCone || (options.searchQuery || "").trim());
     const targetHierDepth = hasFilterOrCone ? 0 : Math.max(0, options.hierarchyDepth ?? 0);
-    let expandedBudget = 135;
+    let expandedBudget = targetHierDepth >= 4 ? 320 : 135;
     let totalNodes = 0;
 
     const matchContainerPort = (
@@ -2270,7 +2281,46 @@ export class SchematicController {
       class: "schem-node-title",
     });
     const hdrLabel = node.subtitle ? `${node.label}  (${node.subtitle})` : node.label;
-    title.textContent = truncateText(hdrLabel, Math.max(12, Math.floor((w - badgeW - btnW - 36) / 6.7)));
+    let compoundBadgeOffset = 0;
+    const cLc = node.lint_counts;
+    if (cLc && cLc.total > 0) {
+      const cTxt =
+        cLc.errors > 0
+          ? `E:${cLc.errors} W:${cLc.warnings}`
+          : cLc.warnings > 0
+          ? `W:${cLc.warnings}`
+          : `!${cLc.total}`;
+      const cW = cTxt.length * 5.6 + 10;
+      const cColor = cLc.errors > 0 || cLc.latches > 0 || cLc.multi_driver > 0 ? "#ef4444" : "#f59e0b";
+      if (w - btnW - 18 - cW > badgeW + 64) {
+        const cRect = svgEl("rect", {
+          x: w - btnW - 16 - cW,
+          y: 7,
+          width: cW,
+          height: 14,
+          rx: 3,
+          fill: cColor,
+          "fill-opacity": "0.22",
+          stroke: cColor,
+          "stroke-width": "0.85",
+        });
+        const cTip = svgEl("title");
+        cTip.textContent = `Subtree Lint: E=${cLc.errors} W=${cLc.warnings} Latch=${cLc.latches} Undriven=${cLc.undriven} MultiDrv=${cLc.multi_driver} CDC=${cLc.cdc} Dead=${cLc.dead_logic}`;
+        cRect.appendChild(cTip);
+        const cText = svgEl("text", {
+          x: w - btnW - 16 - cW * 0.5,
+          y: 17,
+          "text-anchor": "middle",
+          fill: cColor,
+          class: "schem-node-badge-text",
+        });
+        cText.textContent = cTxt;
+        g.appendChild(cRect);
+        g.appendChild(cText);
+        compoundBadgeOffset = cW + 8;
+      }
+    }
+    title.textContent = truncateText(hdrLabel, Math.max(12, Math.floor((w - badgeW - btnW - compoundBadgeOffset - 36) / 6.7)));
     g.appendChild(title);
 
     const elkPortMap = new Map<string, ElkPortLayout>();
@@ -2488,7 +2538,49 @@ export class SchematicController {
         titleAvailPx -= dW + 4;
       }
     }
-    if (hazList.length > 0 && node.node_type !== "port_in" && node.node_type !== "port_out") {
+    const lc = node.lint_counts;
+    const lcTotal = lc ? lc.total : 0;
+    const lcErr = lc ? lc.errors : 0;
+    if (lcTotal > 0 && node.node_type !== "port_in" && node.node_type !== "port_out") {
+      const parts: string[] = [];
+      if (lc!.errors > 0) parts.push(`E:${lc!.errors}`);
+      if (lc!.warnings > 0) parts.push(`W:${lc!.warnings}`);
+      if (lc!.latches > 0) parts.push(`L:${lc!.latches}`);
+      if (lc!.undriven > 0) parts.push(`U:${lc!.undriven}`);
+      if (lc!.cdc > 0) parts.push(`CDC:${lc!.cdc}`);
+      if (parts.length === 0) parts.push(`!${lcTotal}`);
+      const lcTxt = parts.slice(0, 3).join(" ");
+      const lcW = lcTxt.length * 5.6 + 10;
+      const lcColor = lcErr > 0 || lc!.multi_driver > 0 || lc!.latches > 0 ? "#ef4444" : lc!.cdc > 0 ? "#f97316" : "#f59e0b";
+      if (w - rightOffset - lcW > badgeW + 52) {
+        const lcRect = svgEl("rect", {
+          x: w - rightOffset - lcW,
+          y: 6,
+          width: lcW,
+          height: 13,
+          rx: 3,
+          fill: lcColor,
+          "fill-opacity": "0.22",
+          stroke: lcColor,
+          "stroke-width": "0.85",
+        });
+        const tip = svgEl("title");
+        tip.textContent = `Lint/AST rollup: E=${lc!.errors} W=${lc!.warnings} Latch=${lc!.latches} Undriven=${lc!.undriven} MultiDrv=${lc!.multi_driver} CDC=${lc!.cdc} Dead=${lc!.dead_logic}${(lc!.codes || []).length ? " [" + lc!.codes!.join(", ") + "]" : ""}`;
+        lcRect.appendChild(tip);
+        const lcText = svgEl("text", {
+          x: w - rightOffset - lcW * 0.5,
+          y: 15,
+          "text-anchor": "middle",
+          fill: lcColor,
+          class: "schem-node-badge-text",
+        });
+        lcText.textContent = lcTxt;
+        g.appendChild(lcRect);
+        g.appendChild(lcText);
+        rightOffset += lcW + 4;
+        titleAvailPx -= lcW + 4;
+      }
+    } else if (hazList.length > 0 && node.node_type !== "port_in" && node.node_type !== "port_out") {
       const hzTxt = hasCdcHaz ? `CDC!${hazList.length}` : `!${hazList.length}`;
       const hzW = hzTxt.length * 5.6 + 8;
       const hzColor = hasSeriousHaz ? "#ef4444" : hasCdcHaz ? "#f97316" : "#f59e0b";

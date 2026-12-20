@@ -128,6 +128,8 @@ pub struct SchematicNode {
     pub fsm_graph: Option<FsmGraph>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub hazards: Vec<SchematicHazard>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub lint_counts: Option<crate::lint::ModuleLintCounts>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub cov_pct: Option<f64>,
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -176,6 +178,8 @@ pub struct SchematicScope {
     pub edges: Vec<SchematicEdge>,
     pub structural_nodes: Vec<SchematicNode>,
     pub structural_edges: Vec<SchematicEdge>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub lint_counts: Option<crate::lint::ModuleLintCounts>,
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -193,6 +197,8 @@ pub struct ScopeManifestEntry {
     pub rel_path: Option<String>,
     #[serde(default)]
     pub clock_domains: Vec<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub lint_counts: Option<crate::lint::ModuleLintCounts>,
 }
 
 pub fn classify_net_kind(name: &str, is_clock: bool, is_reset: bool, width: u32) -> String {
@@ -803,6 +809,7 @@ fn build_interface_scope_schematic(
             cluster_members: None,
             fsm_graph: None,
             hazards: Vec::new(),
+            lint_counts: None,
             cov_pct: None,
             cov_hits: None,
             cov_total: None,
@@ -828,6 +835,7 @@ fn build_interface_scope_schematic(
             cluster_members: None,
             fsm_graph: None,
             hazards: Vec::new(),
+            lint_counts: None,
             cov_pct: None,
             cov_hits: None,
             cov_total: None,
@@ -848,6 +856,7 @@ fn build_interface_scope_schematic(
         clustered_blocks: 0,
         structural_nodes: nodes.clone(),
         structural_edges: Vec::new(),
+        lint_counts: None,
         nodes,
         edges: Vec::new(),
     }
@@ -1085,6 +1094,7 @@ fn build_logic_block_node(
         cluster_members: None,
         fsm_graph,
         hazards,
+        lint_counts: None,
         cov_pct: None,
         cov_hits: None,
         cov_total: None,
@@ -1288,6 +1298,7 @@ fn build_clustered_logic_nodes(
                 cluster_members: Some(members_info),
                 fsm_graph: None,
                 hazards: Vec::new(),
+            lint_counts: None,
                 cov_pct: None,
                 cov_hits: None,
                 cov_total: None,
@@ -1474,6 +1485,7 @@ pub fn build_scope_schematic(
             cluster_members: None,
             fsm_graph: None,
             hazards: Vec::new(),
+            lint_counts: None,
             cov_pct: None,
             cov_hits: None,
             cov_total: None,
@@ -1719,6 +1731,7 @@ pub fn build_scope_schematic(
             cluster_members: None,
             fsm_graph: None,
             hazards: Vec::new(),
+            lint_counts: None,
             cov_pct: child_cov,
             cov_hits: None,
             cov_total: None,
@@ -1976,6 +1989,7 @@ pub fn build_scope_schematic(
             cluster_members: if comb_members.len() > 1 { Some(comb_members) } else { None },
             fsm_graph: None,
             hazards: Vec::new(),
+            lint_counts: None,
             cov_pct: None,
             cov_hits: None,
             cov_total: None,
@@ -2004,6 +2018,7 @@ pub fn build_scope_schematic(
             cluster_members: None,
             fsm_graph: None,
             hazards: Vec::new(),
+            lint_counts: None,
             cov_pct: None,
             cov_hits: None,
             cov_total: None,
@@ -2264,7 +2279,7 @@ pub fn build_scope_schematic(
             continue;
         }
         if let Some(md_nets) = multi_driver_nodes.get(&node.id) {
-            for net in md_nets.iter().take(2) {
+            for net in md_nets.iter().take(16) {
                 node.hazards.push(SchematicHazard {
                     kind: "multi_driver".to_string(),
                     message: format!("Multiple drivers on net '{net}'"),
@@ -2284,7 +2299,7 @@ pub fn build_scope_schematic(
                     && !driven_ports.map(|s| s.contains(&p.port_id)).unwrap_or(false)
                 {
                     undriven_cnt += 1;
-                    if undriven_cnt <= 2 {
+                    if undriven_cnt <= 16 {
                         node.hazards.push(SchematicHazard {
                             kind: "undriven".to_string(),
                             message: format!("Undriven input '{}'", p.name),
@@ -2358,7 +2373,7 @@ pub fn build_scope_schematic(
                     || dst_lc.contains("fifo");
                 if !looks_sync {
                     let list = cdc_hazards_by_target.entry(e.target_node.clone()).or_default();
-                    if list.len() < 2 {
+                    if list.len() < 16 {
                         list.push(SchematicHazard {
                             kind: "cdc".to_string(),
                             message: format!("Clock-domain crossing '{}' ({sc} -> {dc})", e.net_name),
@@ -2392,6 +2407,7 @@ pub fn build_scope_schematic(
         edges,
         structural_nodes,
         structural_edges,
+        lint_counts: None,
     }
 }
 

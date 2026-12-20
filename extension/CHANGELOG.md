@@ -2,6 +2,13 @@
 
 All notable changes to **SilleyPoint** are documented in this file.
 
+## [0.7.0] - 2026-12-20
+
+- **Dual Pause/Play & Process-Group Pause/Resume**: Fixed the Schematic time-scrubber Play/Pause loop (serialized async stepping, VaporView self-echo suppression, `units` passed to `queryValuesAtTime`, clean stops at end-of-trace/tab switch/project switch) and added real `SIGSTOP`/`SIGCONT` simulation Run Pause/Resume (`#btnPauseRun`, active child `proc.pid` PGID tracking in `run_sim.py`).
+- **Detailed Block-Level Schematic Lint (`lint.rs`, `run_sim.py`, `schematicRenderer.ts`)**: Defaulted hierarchy view to **Full Hier** (all modules & submodules expanded inline with scalable 320-node budget), mapped full `verilator --lint-only -Wall` diagnostics onto module/submodule blocks alongside raised AST hazard caps (16/node), rolled up subtree counts (`E/W/L/U/MDrv/CDC/Dead`), and added a click-to-drill **Block-Level Module & Lint Summary** table (`#btnLintMatrix`).
+- **Build Speedups & External IP Hardening**: Fixed un-ccached `--binary` double compilation (using `--cc --exe --main` + parallel `make -j{jobs} OBJCACHE=ccache`), overlapped `--json-only` AST export in parallel with C++ compilation, eliminated duplicate `--timing` flags, added `silleypoint.bboxUnsupported` (`--bbox-sys --bbox-unsup`) for large FPGA/RF IP cores, raised drag-drop cap (`64 -> 512`), added `.vc` filelist dialog filter, and improved preset isolation across switching.
+- **Pre-Launch Portability & Baseline Update**: Added platform/arch-aware `verif-analyzer` binary lookup (`darwin`/`linux`/`win32`), upgraded `examples/riscv_6stage_pipeline/` to pure IEEE 1364-2001 Verilog RV32I + Zicsr + M-mode Trap/ISR with dual lock-step SV & `pyuvm`/`cocotb` testbenches, and updated docs for `v0.7.0`.
+
 ## [0.6.1] - 2026-12-18
 
 - **Vivado-Style Inline Hierarchy & Pipeline Register Routing (`schematicRenderer.ts`, `verif-analyzer 0.6.1`)**: Render nested sub-instances and sequential registers inline inside framed compound containers (`Inline Auto / +1 / +2 / Flat`) with `[+]`/`[-]` toggles, preserve `always_ff`/`always_latch`/`fsm` registers in **Structural** mode, split independent `always_comb` paths in `ast.rs`, fix sibling ELK port-ID collisions (`makeElkPortId`), and prevent overlapping staircase wire labels.

@@ -2,7 +2,7 @@
   "name": "silleypoint",
   "displayName": "SilleyPoint — RTL-to-GDS Verification Studio",
   "description": "Zero-CLI SystemVerilog/Verilog verification studio inside VS Code: Verilator + cocotb/pyuvm execution, native Rust AST/waveform analyzer, interactive ELK block schematic, grouped VaporView wave sync, and live cursor back-annotation.",
-  "version": "0.6.1",
+  "version": "0.7.0",
   "publisher": "StackedArchitect",
   "license": "MIT",
   "icon": "media/icon.png",
@@ -296,6 +296,11 @@
           "minimum": 50,
           "maximum": 5000,
           "description": "Initial paginated row limit rendered inside the Nets & Watch panel before Load More."
+        },
+        "silleypoint.bboxUnsupported": {
+          "type": "boolean",
+          "default": false,
+          "description": "Black-box unsupported or FPGA vendor primitives (--bbox-sys --bbox-unsup) during Verilator simulation for large external RF/DSP and SoC IP cores."
         }
       }
     }

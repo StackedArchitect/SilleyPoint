@@ -55,6 +55,7 @@ export interface VaporViewExtensionApi {
   getValuesAtTime?: (args: {
     uri?: string;
     time?: number;
+    units?: string;
     instancePaths: string[];
   }) => Promise<Array<{ instancePath: string; value: string | string[] }>>;
   setMarker?: (args: {
@@ -933,17 +934,27 @@ export async function jumpVaporViewToTime(
 export async function queryValuesAtTime(
   uriStr: string,
   time: number,
-  instancePaths: string[]
+  instancePaths: string[],
+  units?: string
 ): Promise<Record<string, string>> {
   if (!instancePaths.length) return {};
   const vvApi = await getVaporViewApi();
   if (!vvApi?.getValuesAtTime) return {};
   try {
-    const res = await vvApi.getValuesAtTime({
+    const payload: {
+      uri?: string;
+      time?: number;
+      units?: string;
+      instancePaths: string[];
+    } = {
       uri: uriStr,
       time,
       instancePaths,
-    });
+    };
+    if (units) {
+      payload.units = units;
+    }
+    const res = await vvApi.getValuesAtTime(payload);
     const out: Record<string, string> = {};
     for (const item of res || []) {
       if (!item?.instancePath) continue;

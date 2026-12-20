@@ -8,10 +8,14 @@ tsconfig.json
 tsconfig.test.json
 esbuild.js
 **/*.ts
-**/*.map
-!dist/**
+!dist/extension.js
 !media/**
-!resources/**
+!resources/run_sim.py
+!resources/setup_toolchain.sh
+!resources/bin/verif-analyzer*
+!resources/demos/**
+dist/*.map
+**/*.map
 resources/bin/.gitkeep
 **/__pycache__/**
 resources/__pycache__/**

@@ -84,6 +84,7 @@ export class SilleyPointController implements vscode.WebviewViewProvider, vscode
   private vaporViewDisposables: vscode.Disposable[] = [];
   private markerPollAttached = false;
   private markerDebounce?: NodeJS.Timeout;
+  private lastProgrammaticCursor: { time: number; units: string; untilMs: number } | null = null;
 
   private scanResult: WorkspaceScanResult = {
     workspaceRoot: "",
@@ -394,7 +395,7 @@ export class SilleyPointController implements vscode.WebviewViewProvider, vscode
     const vsCfg = vscode.workspace.getConfiguration("silleypoint");
     const distro = vsCfg.get<string>("wslDistro", "Ubuntu") || "Ubuntu";
     const existing = await loadAnalysisJsonAsync(path.join(projectRoot, "sim_out", "analysis.json"), distro);
-    if (existing) {
+    if (existing && (!this.config.topModule || existing.top_module === this.config.topModule)) {
       this.analysis = existing;
       this.analysisVersion++;
       this.applyCoverageDecorations();
@@ -446,6 +447,15 @@ export class SilleyPointController implements vscode.WebviewViewProvider, vscode
       if (vvApi.onDidSetMarker) {
         this.markerPollAttached = true;
         const sub = vvApi.onDidSetMarker((ev) => {
+          const prog = this.lastProgrammaticCursor;
+          if (
+            prog &&
+            Date.now() < prog.untilMs &&
+            Math.abs((ev.time ?? -1) - prog.time) < 0.001 &&
+            (!ev.units || !prog.units || ev.units.toLowerCase() === prog.units.toLowerCase())
+          ) {
+            return;
+          }
           if (this.markerDebounce) clearTimeout(this.markerDebounce);
           this.markerDebounce = setTimeout(() => {
             void this.handleVaporViewMarkerUpdate(ev.uri, ev.time, ev.units);
@@ -479,9 +489,15 @@ export class SilleyPointController implements vscode.WebviewViewProvider, vscode
   private async handleVaporViewMarkerUpdate(
     uriStr: string,
     time: number,
-    units: string
+    units: string,
+    seq?: number
   ): Promise<void> {
-    if (!this.analysis) return;
+    if (!this.analysis) {
+      if (seq !== undefined) {
+        this.broadcast({ type: "liveValues", time, units, values: {}, seq });
+      }
+      return;
+    }
     const schematics = this.analysis.schematics || {};
     const manifest = this.analysis.scope_manifest || {};
     const scopeId =
@@ -492,10 +508,20 @@ export class SilleyPointController implements vscode.WebviewViewProvider, vscode
           (schematics[this.analysis.top_module] || manifest[this.analysis.top_module])
         ? this.analysis.top_module
         : Object.keys(schematics)[0] || Object.keys(manifest)[0];
-    if (!scopeId) return;
+    if (!scopeId) {
+      if (seq !== undefined) {
+        this.broadcast({ type: "liveValues", time, units, values: {}, seq });
+      }
+      return;
+    }
 
     const scope = await this.resolveScope(scopeId);
-    if (!scope) return;
+    if (!scope) {
+      if (seq !== undefined) {
+        this.broadcast({ type: "liveValues", time, units, values: {}, seq });
+      }
+      return;
+    }
     const paths = new Set<string>();
     for (const e of scope.edges || []) {
       if (e.instance_path) paths.add(e.instance_path);
@@ -509,7 +535,12 @@ export class SilleyPointController implements vscode.WebviewViewProvider, vscode
       }
     }
     const allPaths = Array.from(new Set([...paths, ...this.pinnedWatchlist.slice(0, 64)]));
-    if (allPaths.length === 0) return;
+    if (allPaths.length === 0) {
+      if (seq !== undefined) {
+        this.broadcast({ type: "liveValues", time, units, values: {}, seq });
+      }
+      return;
+    }
 
     const mergedValues: Record<string, string> = {};
     const CHUNK = 180;
@@ -517,16 +548,19 @@ export class SilleyPointController implements vscode.WebviewViewProvider, vscode
     for (let i = 0; i < Math.min(allPaths.length, 900); i += CHUNK) {
       slices.push(allPaths.slice(i, i + CHUNK));
     }
-    const chunkResults = await Promise.all(slices.map((s) => queryValuesAtTime(uriStr, time, s)));
+    const chunkResults = await Promise.all(
+      slices.map((s) => queryValuesAtTime(uriStr, time, s, units))
+    );
     for (const res of chunkResults) {
       Object.assign(mergedValues, res);
     }
-    if (Object.keys(mergedValues).length > 0 || Number.isFinite(time)) {
+    if (Object.keys(mergedValues).length > 0 || Number.isFinite(time) || seq !== undefined) {
       this.broadcast({
         type: "liveValues",
         time,
         units,
         values: mergedValues,
+        seq,
       });
     }
   }
@@ -1030,9 +1064,18 @@ export class SilleyPointController implements vscode.WebviewViewProvider, vscode
     this.config.rtlFiles = [];
     this.config.includeDirs = [];
     this.config.libDirs = [];
+    this.config.libExts = [".v", ".sv", ".vh", ".svh"];
     this.config.defines = [];
     this.config.parameters = [];
+    this.config.extraVerilatorArgs = [];
+    this.config.plusargs = [];
     this.config.dataFiles = [];
+    this.config.regressionSpec = undefined;
+    this.config.verilatorThreads = vsCfg.get<number>("verilatorThreads", 0);
+    this.config.traceOnFailOnly = vsCfg.get<boolean>("traceOnFailOnly", false);
+    this.config.enableCoverage = false;
+    this.config.enableAssertions = true;
+    this.config.pruneUninstantiated = true;
     this.config.topModule = "";
     this.config.topModuleAuto = true;
     this.config.simMode = vsCfg.get<SimRunnerMode>("defaultSimMode", "auto");
@@ -1210,7 +1253,16 @@ export class SilleyPointController implements vscode.WebviewViewProvider, vscode
       this.analysis = res.analysis;
       this.analysisVersion++;
       this.applyCoverageDecorations();
-    } else if (this.analysis && this.analysis.top_module !== this.config.topModule) {
+    } else if (
+      this.analysis &&
+      (this.analysis.top_module !== this.config.topModule ||
+        (projectRoot &&
+          this.analysis.analysisDirHost &&
+          !path
+            .normalize(this.analysis.analysisDirHost)
+            .toLowerCase()
+            .startsWith(path.normalize(projectRoot).toLowerCase())))
+    ) {
       this.invalidateAnalysisForProjectSwitch(false);
     }
     this.status = res.cancelled ? "stopped" : res.passed ? "pass" : "fail";
@@ -1450,8 +1502,27 @@ export class SilleyPointController implements vscode.WebviewViewProvider, vscode
       this.runner.stop();
       this.status = "stopped";
       this.stage = "idle";
+      this.stageDetail = "Stopped by user";
       this.postMetaState();
     }
+  }
+
+  public togglePauseSimulation(): void {
+    if (!this.runner.isRunning()) return;
+    if (this.runner.isPaused()) {
+      if (this.runner.resume()) {
+        this.stageDetail = this.stageDetail.replace(/^Paused\s*—\s*/i, "");
+        this.broadcast({ type: "log", line: "[INFO] Resumed active process group (SIGCONT)." });
+      }
+    } else {
+      if (this.runner.pause()) {
+        if (!/^Paused/i.test(this.stageDetail)) {
+          this.stageDetail = this.stageDetail ? `Paused — ${this.stageDetail}` : "Paused by user";
+        }
+        this.broadcast({ type: "log", line: "[INFO] Paused active process group (SIGSTOP)." });
+      }
+    }
+    this.postMetaState();
   }
 
   public async runRegression(): Promise<void> {
@@ -1974,10 +2045,9 @@ export class SilleyPointController implements vscode.WebviewViewProvider, vscode
 
       if (alreadyInsideRoot || (!copyIntoProject && existsOnDisk)) {
         finalPath = item.srcPath!;
+        this.removeHiddenFile(finalPath);
         if (!alreadyInsideRoot) {
           this.addExternalFile(finalPath);
-        } else {
-          this.removeHiddenFile(finalPath);
         }
       } else {
         const { destDir, candidate, safe, isSvTbHint } = resolveTargetDest(
@@ -2493,6 +2563,9 @@ export class SilleyPointController implements vscode.WebviewViewProvider, vscode
         case "stopSimulation":
           this.stopSimulation();
           break;
+        case "togglePauseRun":
+          this.togglePauseSimulation();
+          break;
         case "runDoctor":
           await this.runHealthDoctor(true);
           break;
@@ -2529,9 +2602,7 @@ export class SilleyPointController implements vscode.WebviewViewProvider, vscode
             this.saveConfig();
             this.recomputeValidation();
             if (prevTop && prevTop !== this.config.topModule && this.analysis) {
-              this.analysis = null;
-              this.analysisVersion++;
-              this.applyCoverageDecorations();
+              this.invalidateAnalysisForProjectSwitch(true);
               this.postAnalysisState();
             }
             this.postMetaState();
@@ -2546,9 +2617,7 @@ export class SilleyPointController implements vscode.WebviewViewProvider, vscode
           this.saveConfig();
           this.recomputeValidation();
           if (prevTop && prevTop !== this.config.topModule && this.analysis) {
-            this.analysis = null;
-            this.analysisVersion++;
-            this.applyCoverageDecorations();
+            this.invalidateAnalysisForProjectSwitch(true);
             this.postAnalysisState();
           }
           this.postMetaState();
@@ -2573,6 +2642,7 @@ export class SilleyPointController implements vscode.WebviewViewProvider, vscode
               if (this.config.simMode === "auto") {
                 this.config.simMode = "sv_binary";
               }
+              this.config.timing = true;
             }
             this.syncCheckedModulesAndTop();
             this.saveCurrentPresetSnapshot();
@@ -2602,13 +2672,21 @@ export class SilleyPointController implements vscode.WebviewViewProvider, vscode
           const wavePath = this.findLatestWaveformPath();
           const tVal = Number(msg.rawTime !== undefined ? msg.rawTime : msg.timeNs);
           const units = typeof msg.units === "string" && msg.units ? msg.units : "ns";
+          const seq = typeof msg.seq === "number" ? msg.seq : undefined;
           if (wavePath && Number.isFinite(tVal)) {
-            await setVaporViewCursorTime(wavePath, tVal, units);
+            this.lastProgrammaticCursor = { time: tVal, units, untilMs: Date.now() + 350 };
+            await Promise.race([
+              setVaporViewCursorTime(wavePath, tVal, units),
+              new Promise((r) => setTimeout(r, 250)),
+            ]);
             await this.handleVaporViewMarkerUpdate(
               vscode.Uri.file(wavePath).toString(),
               tVal,
-              units
+              units,
+              seq
             );
+          } else if (seq !== undefined) {
+            this.broadcast({ type: "liveValues", time: tVal, units, values: {}, seq });
           }
           break;
         }
@@ -2705,6 +2783,7 @@ export class SilleyPointController implements vscode.WebviewViewProvider, vscode
                 pinnedWatchlist: this.pinnedWatchlist,
               });
               this.vaporviewSync = outcome;
+              void this.attachVaporViewMarkerWatcher();
               this.postMetaState();
             }
           } else {
@@ -2904,8 +2983,8 @@ export class SilleyPointController implements vscode.WebviewViewProvider, vscode
         case "importFilelist": {
           const picked = await vscode.window.showOpenDialog({
             canSelectMany: false,
-            filters: { Filelists: ["f", "txt"] },
-            openLabel: "Import .f Filelist",
+            filters: { Filelists: ["f", "vc", "txt"] },
+            openLabel: "Import .f / .vc Filelist",
           });
           if (picked && picked.length > 0) {
             await this.importLocalFiles(
@@ -2993,7 +3072,12 @@ export class SilleyPointController implements vscode.WebviewViewProvider, vscode
           const normalized: Array<{ name: string; srcPath?: string; content?: string }> = [];
           const seenSrc = new Set<string>();
           if (Array.isArray(msg.uris)) {
-            for (const rawUri of msg.uris.slice(0, 64)) {
+            if (msg.uris.length > 512) {
+              vscode.window.showWarningMessage(
+                `Drop contained ${msg.uris.length} items; importing the first 512. Use a .f/.vc filelist for larger trees.`
+              );
+            }
+            for (const rawUri of msg.uris.slice(0, 512)) {
               if (typeof rawUri !== "string" || !rawUri.trim()) continue;
               try {
                 const parsed = vscode.Uri.parse(rawUri.trim());
@@ -3010,7 +3094,7 @@ export class SilleyPointController implements vscode.WebviewViewProvider, vscode
             }
           }
           const files = Array.isArray(msg.files) ? msg.files : [];
-          for (const f of files.slice(0, 64)) {
+          for (const f of files.slice(0, 512)) {
             if (f && typeof f.name === "string") {
               const sp = typeof f.path === "string" && f.path ? f.path : undefined;
               if (sp && seenSrc.has(this.normPathKey(sp))) continue;
@@ -3054,6 +3138,7 @@ export class SilleyPointController implements vscode.WebviewViewProvider, vscode
       workspaceRoot: this.getWorkspaceRoot(),
       activeProjectRoot: this.getActiveProjectRoot(),
       running: this.runner.isRunning(),
+      paused: this.runner.isPaused(),
       status: this.status,
       stage: this.stage,
       stageDetail: this.stageDetail,
@@ -3138,7 +3223,7 @@ export class SilleyPointController implements vscode.WebviewViewProvider, vscode
               <i class="codicon codicon-list-tree"></i><span>Tree</span>
             </button>
             <button id="btnSchemMode" class="btn-ghost" title="Toggle Detailed RTL Blocks vs Structural Architecture (Instances & Registers)">Detailed RTL</button>
-            <button id="btnHierExpand" class="btn-ghost active-toggle" title="Cycle Vivado-style inline sub-instance expansion (Auto / +1 / +2 / Flat)">Inline Auto</button>
+            <button id="btnHierExpand" class="btn-ghost active-toggle" title="Cycle inline hierarchy expansion (Full Hier / Auto / +1 / +2 / Flat)">Full Hier</button>
             <button id="btnClkStubs" class="btn-ghost" title="Show clock & reset as compact domain badges instead of long crossing wires">Clk Stubs</button>
             <button id="btnBundles" class="btn-ghost active-toggle" title="Collapse interface, struct & protocol bus pins into expandable groups">Bundles</button>
             <button id="btnArrayFold" class="btn-ghost active-toggle" title="Collapse generated module arrays (e.g. gen_lane[0..3]) into stacked blocks">Array Fold</button>
@@ -3152,6 +3237,7 @@ export class SilleyPointController implements vscode.WebviewViewProvider, vscode
             <button id="btnZoomOut" class="btn-ghost" title="Zoom Out">-</button>
             <button id="btnZoomFit" class="btn-ghost" title="Fit to View">Fit</button>
             <button id="btnWaveGroup" class="btn-ghost" title="Push all signals of current scope into VaporView">+ Wave Group</button>
+            <button id="btnLintMatrix" class="btn-ghost" style="display:none;" title="Open Block-Level Module &amp; Submodule Lint Summary">Lint</button>
             <button id="btnMemInspect" class="btn-ghost" style="display:none;" title="Inspect live @cursor register files &amp; memory arrays">Arrays</button>
             <button id="btnExportSchem" class="btn-ghost" title="Export Schematic as SVG or PNG">Export</button>
             ${mode === "full" ? `<button id="btnPopOutTab" class="btn-ghost" title="Open Schematic in Editor Tab">Pop Out</button>` : ""}
@@ -3280,6 +3366,9 @@ export class SilleyPointController implements vscode.WebviewViewProvider, vscode
         </button>
         <button id="btnElaborate" class="icon-btn" title="Elaborate &amp; Lint Design (Fast Pre-Sim AST Schematic)">
           <i class="codicon codicon-checklist"></i>
+        </button>
+        <button id="btnPauseRun" class="icon-btn" disabled title="Pause / Resume Active Run (SIGSTOP/SIGCONT)">
+          <i class="codicon codicon-debug-pause"></i>
         </button>
         <button id="btnStop" class="icon-btn danger" disabled title="Stop Active Job">
           <i class="codicon codicon-debug-stop"></i>

@@ -1581,6 +1581,50 @@ export function computeReachableCompileFiles(
     }
   }
 
+  // Keep SVA bind monitors reachable whenever any bound target module is in the compiled hierarchy
+  let foundNewBind = true;
+  while (foundNewBind) {
+    foundNewBind = false;
+    for (const fp of checkedFiles) {
+      if (reachableFileSet.has(norm(fp))) continue;
+      let raw = "";
+      try {
+        raw = stripVerilogCommentsPreserveLines(fs.readFileSync(fp, "utf-8"));
+      } catch {
+        continue;
+      }
+      const bindRe = /\bbind\s+([A-Za-z_]\w*)(?:\s*:\s*[^\s;]+)?\s+([A-Za-z_]\w*)/g;
+      let bm: RegExpExecArray | null;
+      while ((bm = bindRe.exec(raw)) !== null) {
+        const targetMod = bm[1];
+        const checkerMod = bm[2];
+        if (visitedModNames.has(targetMod)) {
+          reachableFileSet.add(norm(fp));
+          foundNewBind = true;
+          if (checkerMod && !visitedModNames.has(checkerMod) && modsByName.has(checkerMod)) {
+            modQueue.push(checkerMod);
+          }
+        }
+      }
+    }
+    while (modQueue.length > 0) {
+      const cur = modQueue.shift()!;
+      if (visitedModNames.has(cur)) continue;
+      visitedModNames.add(cur);
+      for (const def of modsByName.get(cur) || []) {
+        reachableFileSet.add(norm(def.filePath));
+        for (const pkg of def.importedPackages || []) {
+          pkgQueue.push(pkg);
+        }
+        for (const ch of def.instantiatedModules || []) {
+          if (ch && !visitedModNames.has(ch) && modsByName.has(ch)) {
+            modQueue.push(ch);
+          }
+        }
+      }
+    }
+  }
+
   const visitedPkgs = new Set<string>();
   while (pkgQueue.length > 0) {
     const curPkg = pkgQueue.shift()!;

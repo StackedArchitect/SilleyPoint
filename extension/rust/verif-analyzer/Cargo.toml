@@ -1,6 +1,6 @@
 [package]
 name = "verif-analyzer"
-version = "0.6.1"
+version = "0.7.0"
 edition = "2021"
 description = "Fast parallel SV/Verilog workspace indexer, Verilator JSON AST schematic extractor, and wellen FST/VCD signal-relevance analyzer"
 

@@ -49,6 +49,8 @@ export function wslToHostPath(wslPath: string, distro: string): string {
 
 export interface ProcessController {
   stop: () => void;
+  pause: () => void;
+  resume: () => void;
 }
 
 export function spawnWslOrLocal(
@@ -67,7 +69,7 @@ export function spawnWslOrLocal(
     });
   } else {
     const [exe, ...rest] = commandArgs;
-    child = cp.spawn(exe, rest);
+    child = cp.spawn(exe, rest, { detached: true });
   }
 
   let stdoutBuf = "";
@@ -108,7 +110,32 @@ export function spawnWslOrLocal(
         // Kill the wsl.exe wrapper tree cleanly using argument array (no shell interpolation)
         cp.spawnSync("taskkill", ["/PID", String(child.pid), "/T", "/F"], { windowsHide: true });
       } else {
-        child.kill("SIGTERM");
+        try {
+          process.kill(-child.pid, "SIGCONT");
+        } catch {
+          // ignore if not paused
+        }
+        try {
+          process.kill(-child.pid, "SIGTERM");
+        } catch {
+          child.kill("SIGTERM");
+        }
+      }
+    },
+    pause: () => {
+      if (!child.pid || isWindowsHost()) return;
+      try {
+        process.kill(-child.pid, "SIGSTOP");
+      } catch {
+        child.kill("SIGSTOP");
+      }
+    },
+    resume: () => {
+      if (!child.pid || isWindowsHost()) return;
+      try {
+        process.kill(-child.pid, "SIGCONT");
+      } catch {
+        child.kill("SIGCONT");
       }
     },
   };

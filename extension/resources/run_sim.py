@@ -1,10 +1,12 @@
 #!/usr/bin/env python3
 """Execution helper invoked inside WSL2/Linux for Doctor, Fast Elaborate & Lint, Simulation, and Rust analysis."""
 
+import concurrent.futures
 import hashlib
 import json
 import os
 import pathlib
+import platform
 import re
 import shlex
 import shutil
@@ -90,12 +92,25 @@ def compute_build_signature(cfg: dict) -> str:
     return h.hexdigest()
 
 
+_ACTIVE_PGID_FILE: str | None = None
+
+
+def _write_pgid_file(pgid_val: int) -> None:
+    if not _ACTIVE_PGID_FILE:
+        return
+    try:
+        pathlib.Path(_ACTIVE_PGID_FILE).write_text(str(pgid_val), encoding="utf-8")
+    except OSError:
+        pass
+
+
 def run_streaming(
     cmd: list[str],
     cwd: pathlib.Path,
     env: dict[str, str],
     timeout_sec: int = 0,
     capture_lines: list[str] | None = None,
+    write_pgid: bool = True,
 ) -> tuple[int, bool]:
     print(f"[CMD] {' '.join(shlex.quote(str(c)) for c in cmd)}", flush=True)
     proc = subprocess.Popen(
@@ -108,12 +123,15 @@ def run_streaming(
         bufsize=1,
         start_new_session=True,
     )
+    if write_pgid:
+        _write_pgid_file(proc.pid)
     timed_out = False
 
     def _on_timeout() -> None:
         nonlocal timed_out
         timed_out = True
         try:
+            os.killpg(proc.pid, signal.SIGCONT)
             os.killpg(proc.pid, signal.SIGTERM)
         except OSError:
             pass
@@ -136,6 +154,8 @@ def run_streaming(
     finally:
         if timer is not None:
             timer.cancel()
+        if write_pgid:
+            _write_pgid_file(os.getpgrp())
 
     if timed_out:
         print(f"[ERROR] Process timed out after {timeout_sec}s.", flush=True)
@@ -257,6 +277,11 @@ def build_common_verilator_flags(cfg: dict) -> list[str]:
 
     if cfg.get("enable_assertions", True) and "--assert" not in flags:
         flags.append("--assert")
+    if cfg.get("bbox_unsup", False):
+        if "--bbox-sys" not in flags:
+            flags.append("--bbox-sys")
+        if "--bbox-unsup" not in flags:
+            flags.append("--bbox-unsup")
 
     return flags
 
@@ -271,10 +296,20 @@ def _is_runnable_binary(candidate: str) -> bool:
         return False
 
 
+def _platform_analyzer_suffix() -> str:
+    sys_name = platform.system().lower()
+    os_tag = "darwin" if sys_name == "darwin" else "win32" if sys_name == "windows" else "linux"
+    mach = platform.machine().lower()
+    arch_tag = "arm64" if mach in ("arm64", "aarch64") else "x64"
+    return f"verif-analyzer-{os_tag}-{arch_tag}"
+
+
 def resolve_analyzer_bin(cfg: dict) -> str:
     candidates: list[str] = []
     explicit = str(cfg.get("analyzer_bin", "") or "").strip()
     if explicit:
+        exp_path = pathlib.Path(explicit)
+        candidates.append(str(exp_path.parent / _platform_analyzer_suffix()))
         candidates.append(explicit)
     rust_dir = str(cfg.get("rust_manifest_dir", "") or "").strip()
     if rust_dir:
@@ -401,6 +436,7 @@ def run_verif_analyzer(
     wave_file: pathlib.Path | None,
     base_env: dict[str, str],
     cov_file: pathlib.Path | None = None,
+    lint_json: pathlib.Path | None = None,
 ) -> None:
     analyzer_bin = resolve_analyzer_bin(cfg)
     if not analyzer_bin:
@@ -439,6 +475,8 @@ def run_verif_analyzer(
             cmd.extend(["--vaporview-session", str(cfg["vaporview_session_path"])])
     if cov_file and cov_file.exists() and cov_file.stat().st_size > 0:
         cmd.extend(["--cov", str(cov_file)])
+    if lint_json and lint_json.exists() and lint_json.stat().st_size > 0:
+        cmd.extend(["--lint", str(lint_json)])
     baseline_raw = str(cfg.get("baseline_analysis_path", "") or "").strip()
     baseline_path = pathlib.Path(baseline_raw) if baseline_raw else None
     compare_prev = baseline_path if (baseline_path and baseline_path.exists()) else prev_analysis
@@ -906,6 +944,7 @@ def _export_verilator_ast(
     sim_build: pathlib.Path,
     out_dir: pathlib.Path,
     base_env: dict[str, str],
+    write_pgid: bool = True,
 ) -> int:
     if _supports_verilator_flag(verilator_bin, "--json-only"):
         json_cmd = [
@@ -917,9 +956,11 @@ def _export_verilator_ast(
         if _supports_verilator_flag(verilator_bin, "--json-only-meta-output"):
             json_cmd.extend(["--json-only-meta-output", str(meta_json)])
         json_cmd.extend(["--bbox-sys", "--bbox-unsup", "--top-module", top_module])
-        json_cmd.extend(common_flags)
+        for fl in common_flags:
+            if fl not in json_cmd:
+                json_cmd.append(fl)
         json_cmd.extend(rtl_files)
-        j_rc, _ = run_streaming(json_cmd, out_dir, base_env)
+        j_rc, _ = run_streaming(json_cmd, out_dir, base_env, write_pgid=write_pgid)
         if not meta_json.exists() and tree_json.exists():
             meta_json.write_text(json.dumps({"files": {}}), encoding="utf-8")
         return j_rc
@@ -946,9 +987,103 @@ def _export_verilator_ast(
     return 0
 
 
+_LINT_LINE_RE = re.compile(
+    r"^(?:\[\d+\]\s+)?%(Error|Warning)(?:-([A-Z0-9_]+))?:\s+(.+?):(\d+):(?:(\d+):)?\s*(.+)$"
+)
+
+
+def _run_verilator_lint_wall(
+    verilator_bin: str,
+    top_module: str,
+    common_flags: list[str],
+    rtl_files: list[str],
+    lint_json: pathlib.Path,
+    out_dir: pathlib.Path,
+    base_env: dict[str, str],
+) -> tuple[int, int]:
+    cmd = [verilator_bin, "--lint-only", "-Wall", "-Wno-fatal", "--bbox-sys", "--bbox-unsup", "--top-module", top_module]
+    for fl in common_flags:
+        if fl not in cmd:
+            cmd.append(fl)
+    cmd.extend(rtl_files)
+    res = subprocess.run(cmd, cwd=str(out_dir), env=base_env, capture_output=True, text=True)
+    combined = (res.stdout or "") + "\n" + (res.stderr or "")
+    issues: list[dict] = []
+    seen: set[tuple] = set()
+    err_cnt = 0
+    warn_cnt = 0
+    for line in combined.splitlines():
+        m = _LINT_LINE_RE.match(line.strip())
+        if not m:
+            continue
+        sev = "error" if m.group(1) == "Error" else "warning"
+        code = m.group(2) or ("ERROR" if sev == "error" else "WARN")
+        fp = m.group(3).strip()
+        ln = max(1, int(m.group(4) or "1"))
+        col = max(1, int(m.group(5) or "1"))
+        msg = m.group(6).strip()
+        key = (sev, code, fp, ln, msg)
+        if key in seen:
+            continue
+        seen.add(key)
+        if sev == "error":
+            err_cnt += 1
+        else:
+            warn_cnt += 1
+        issues.append(
+            {
+                "severity": sev,
+                "code": code,
+                "file_path": fp,
+                "line": ln,
+                "column": col,
+                "message": msg,
+            }
+        )
+    try:
+        lint_json.write_text(json.dumps(issues), encoding="utf-8")
+    except OSError:
+        pass
+    print(f"[LINT] {err_cnt} error(s), {warn_cnt} warning(s) mapped from verilator --lint-only -Wall", flush=True)
+    return err_cnt, warn_cnt
+
+
 def _elab_signature(cfg: dict, top_module: str, common_flags: list[str]) -> str:
-    ver_bin = str(cfg.get("verilator_bin", "verilator") or "verilator")
-    return f"{ver_bin}|{top_module}|{' '.join(common_flags)}|{compute_build_signature(cfg)}"
+    h = hashlib.sha256()
+    rtl_files: list[str] = cfg.get("rtl_files", [])
+    payload = {
+        "verilator_bin": str(cfg.get("verilator_bin", "verilator") or "verilator"),
+        "top_module": top_module,
+        "common_flags": common_flags,
+        "rtl_files": rtl_files,
+        "include_dirs": cfg.get("include_dirs", []),
+        "lib_dirs": cfg.get("lib_dirs", []),
+        "lint_v": 1,
+    }
+    h.update(json.dumps(payload, sort_keys=True).encode("utf-8"))
+    for fpath in rtl_files:
+        p = pathlib.Path(fpath)
+        if p.exists():
+            try:
+                st = p.stat()
+                h.update(f"{fpath}:{st.st_mtime_ns}:{st.st_size}".encode("utf-8"))
+            except OSError:
+                pass
+    seen_inc: set[pathlib.Path] = set()
+    for inc in list(cfg.get("include_dirs", [])) + list(cfg.get("lib_dirs", [])):
+        ip = pathlib.Path(inc)
+        if ip.is_dir():
+            for ext in ("*.svh", "*.vh", "*.v", "*.sv"):
+                for hp in sorted(ip.rglob(ext)):
+                    if hp in seen_inc:
+                        continue
+                    seen_inc.add(hp)
+                    try:
+                        st = hp.stat()
+                        h.update(f"{hp}:{st.st_mtime_ns}:{st.st_size}".encode("utf-8"))
+                    except OSError:
+                        pass
+    return h.hexdigest()
 
 
 def _ensure_venv_python(cfg: dict) -> None:
@@ -1010,6 +1145,7 @@ def run_elaborate(cfg: dict) -> int:
 
     tree_json = sim_build / "design.tree.json"
     meta_json = sim_build / "design.tree.meta.json"
+    lint_json = sim_build / "lint_diagnostics.json"
     elab_sig_file = sim_build / ".verif_elab_sig"
     verilator_bin = cfg.get("verilator_bin", "verilator") or "verilator"
     common_flags = build_common_verilator_flags(cfg)
@@ -1017,7 +1153,7 @@ def run_elaborate(cfg: dict) -> int:
     elab_sig = _elab_signature(cfg, top_module, common_flags)
 
     cached_ok = False
-    if tree_json.exists() and meta_json.exists() and elab_sig_file.exists():
+    if tree_json.exists() and meta_json.exists() and lint_json.exists() and elab_sig_file.exists():
         try:
             if elab_sig_file.read_text(encoding="utf-8").strip() == elab_sig:
                 cached_ok = True
@@ -1039,7 +1175,7 @@ def run_elaborate(cfg: dict) -> int:
                             stale.unlink()
             except OSError:
                 pass
-        emit_stage("elaborating", "Verilator quick lint & AST elaboration")
+        emit_stage("elaborating", "Verilator -Wall lint & AST elaboration")
         rc = _export_verilator_ast(
             verilator_bin,
             top_module,
@@ -1048,6 +1184,15 @@ def run_elaborate(cfg: dict) -> int:
             tree_json,
             meta_json,
             sim_build,
+            out_dir,
+            base_env,
+        )
+        _run_verilator_lint_wall(
+            verilator_bin,
+            top_module,
+            common_flags,
+            rtl_files,
+            lint_json,
             out_dir,
             base_env,
         )
@@ -1060,7 +1205,9 @@ def run_elaborate(cfg: dict) -> int:
     analysis_json = out_dir / "analysis.json"
     need_analyze = not cached_ok or not analysis_json.exists()
     if need_analyze and tree_json.exists() and meta_json.exists():
-        run_verif_analyzer(cfg, out_dir, tree_json, meta_json, None, base_env)
+        run_verif_analyzer(
+            cfg, out_dir, tree_json, meta_json, None, base_env, lint_json=lint_json
+        )
     elif analysis_json.exists():
         print(f"[ANALYSIS] {analysis_json}", flush=True)
     if rc != 0:
@@ -1293,12 +1440,11 @@ def main() -> int:
     except OSError:
         pass
 
+    global _ACTIVE_PGID_FILE
     pgid_file = cfg.get("pgid_file")
+    _ACTIVE_PGID_FILE = str(pgid_file) if pgid_file else None
     if pgid_file:
-        try:
-            pathlib.Path(pgid_file).write_text(str(os.getpgrp()), encoding="utf-8")
-        except OSError:
-            pass
+        _write_pgid_file(os.getpgrp())
 
     try:
         if mode == "elaborate":
@@ -1408,6 +1554,8 @@ def main() -> int:
                 use_auto_trace_main = trace_format in ("fst", "vcd") and not has_user_dumpfile
                 if use_auto_trace_main:
                     verilator_cmd.extend(["--cc", "--exe", "--timing"])
+                elif _supports_verilator_flag(verilator_bin, "--main"):
+                    verilator_cmd.extend(["--cc", "--exe", "--main", "--timing"])
                 else:
                     verilator_cmd.append("--binary")
             else:
@@ -1461,7 +1609,10 @@ def main() -> int:
                 if trace_max_array > 0:
                     verilator_cmd.extend(["--trace-max-array", str(trace_max_array)])
 
-            verilator_cmd.extend(common_flags)
+            for fl in common_flags:
+                if fl == "--timing" and "--timing" in verilator_cmd:
+                    continue
+                verilator_cmd.append(fl)
             if sim_runner == "sv_binary" and "--timing" not in verilator_cmd:
                 verilator_cmd.append("--timing")
             verilator_cmd.extend(rtl_files)
@@ -1490,21 +1641,37 @@ def main() -> int:
                 except OSError:
                     elab_cached = False
 
+            ccache_bin = shutil.which("ccache")
+            jobs = max(2, min(os.cpu_count() or 2, 16))
+            make_cmd = ["make", f"-j{jobs}", "-C", str(sim_build), "-f", "Vtop.mk"]
+            if ccache_bin:
+                make_cmd.append("OBJCACHE=ccache")
+                emit_stage("compiling", f"Compiling C++ simulation model (make -j{jobs} + ccache)")
+            else:
+                emit_stage("compiling", f"Compiling C++ simulation model (make -j{jobs})")
+
             if elab_cached:
                 emit_stage("elaborating", "Reusing cached AST JSON for schematic")
+                rc, _ = run_streaming(make_cmd, out_dir, base_env)
             else:
-                emit_stage("elaborating", "Extracting elaborated netlist AST for schematic")
-                j_rc = _export_verilator_ast(
-                    verilator_bin,
-                    compile_top,
-                    common_flags,
-                    rtl_files,
-                    tree_json,
-                    meta_json,
-                    sim_build,
-                    out_dir,
-                    base_env,
-                )
+                emit_stage("elaborating", "Extracting AST JSON in parallel with C++ compile")
+                with concurrent.futures.ThreadPoolExecutor(max_workers=2) as ex:
+                    ast_fut = ex.submit(
+                        _export_verilator_ast,
+                        verilator_bin,
+                        compile_top,
+                        common_flags,
+                        rtl_files,
+                        tree_json,
+                        meta_json,
+                        sim_build,
+                        out_dir,
+                        base_env,
+                        False,
+                    )
+                    make_fut = ex.submit(run_streaming, make_cmd, out_dir, base_env)
+                    j_rc = ast_fut.result()
+                    rc, _ = make_fut.result()
                 if j_rc != 0:
                     print(
                         f"[WARNING] Verilator AST export exited with {j_rc}; schematic detail may be limited.",
@@ -1516,16 +1683,6 @@ def main() -> int:
                     except OSError:
                         pass
 
-            ccache_bin = shutil.which("ccache")
-            jobs = max(2, min(os.cpu_count() or 2, 16))
-            make_cmd = ["make", f"-j{jobs}", "-C", str(sim_build), "-f", "Vtop.mk"]
-            if ccache_bin:
-                make_cmd.append("OBJCACHE=ccache")
-                emit_stage("compiling", f"Compiling C++ simulation model (make -j{jobs} + ccache)")
-            else:
-                emit_stage("compiling", f"Compiling C++ simulation model (make -j{jobs})")
-
-            rc, _ = run_streaming(make_cmd, out_dir, base_env)
             if rc != 0:
                 print(f"[ERROR] C++ compilation failed with exit code {rc}.", flush=True)
                 return rc
